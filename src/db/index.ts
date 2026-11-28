@@ -1382,7 +1382,7 @@ const CORE_DDL_STATEMENTS: Array<{ sql: string; optional?: boolean; label: strin
   },
 ];
 
-const CURRENT_SCHEMA_VERSION = 2026112401;
+const CURRENT_SCHEMA_VERSION = 2026112801;
 
 export async function ensureDatabaseSchema(): Promise<void> {
   if (!global._schemaReadyPromise) {
