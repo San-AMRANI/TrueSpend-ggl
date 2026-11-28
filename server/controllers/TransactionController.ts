@@ -3,6 +3,7 @@ import { AuthRequest } from '../../src/middleware/auth.js';
 import { transactionService } from '../services/TransactionService.js';
 import { payrollService } from '../services/PayrollService.js';
 import { parseBankNotification } from '../services/BankNotificationParser.js';
+import { formatCleanBankNotificationNotes } from '../../src/lib/transactionNotes.js';
 import { db } from '../../src/db/index.js';
 import { transactions } from '../../src/db/schema.js';
 import { and, eq } from 'drizzle-orm';
@@ -97,6 +98,11 @@ export class TransactionController {
         return;
       }
 
+      const cleanNotes = formatCleanBankNotificationNotes({
+        merchant: proposal.merchant,
+        notes: proposal.notes,
+      });
+
       const created = await transactionService.createTransaction(req.dbUser.id, {
         amount: proposal.amount,
         nativeAmount: proposal.amount,
@@ -104,7 +110,7 @@ export class TransactionController {
         type: proposal.type,
         walletId: 'Bank',
         category: proposal.category,
-        notes: `[Bank notification: ${packageName || 'unknown app'}] ${proposal.notes}${proposal.merchant ? ` | ${proposal.merchant}` : ''}`,
+        notes: cleanNotes,
         transaction_date: proposal.transactionDate,
         idempotencyKey: idempotencyKey ? `bank-${idempotencyKey}` : undefined,
       });
@@ -112,6 +118,8 @@ export class TransactionController {
         eventId: idempotencyKey,
         status: 'created',
         transactionId: created.id,
+        notes: cleanNotes,
+        cleanNotes: true,
         proposal,
       });
     } catch (e: any) {

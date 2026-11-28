@@ -7,6 +7,7 @@ import {
   MODEL_FLASH_LATEST,
 } from './GeminiClient.js';
 import { expenseCategories, normalizeCategory } from '../../src/lib/categories.js';
+import { formatCleanBankNotificationNotes } from '../../src/lib/transactionNotes.js';
 
 export interface BankNotificationProposal {
   amount: number | null;
@@ -80,7 +81,10 @@ export function fallbackParse(text: string): BankNotificationProposal {
       ? '🩺 Health & Medical'
       : '⚠️ Unexpected'
   );
-  const merchantMatch = text.match(/(?:at|chez|chez le|merchant|commercant|commerçant)\s+([^,\n.;]+)/i);
+  const merchantMatch = text.match(
+    /\b(?:at|chez(?:\s+le)?|merchant|commercant|commerçant)\b\s+([^,\n.;]+)/i
+  );
+  const merchant = merchantMatch?.[1]?.trim() || null;
   const currency = /(?:€|\bEUR\b)/i.test(text)
     ? 'EUR'
     : /(?:\$|\bUSD\b)/i.test(text)
@@ -93,10 +97,10 @@ export function fallbackParse(text: string): BankNotificationProposal {
     currency,
     type: isIncome ? 'Income' : 'Expense',
     transactionDate: new Date().toISOString().slice(0, 10),
-    merchant: merchantMatch?.[1]?.trim() || null,
+    merchant,
     category: isIncome ? '📥 Income' : category,
     confidence: amount ? 70 : 20,
-    notes: text.slice(0, 500),
+    notes: formatCleanBankNotificationNotes({ merchant, notes: text }),
   };
 }
 
@@ -114,7 +118,7 @@ Respond ONLY with valid JSON:
  "merchant": "merchant or counterparty or null",
  "category": "one of: ${expenseCategories.join(', ')}, 📥 Income",
  "confidence": 0 to 100,
- "notes": "short neutral summary"
+ "notes": "short clean merchant or description (e.g. 'Boca Oracle') without amount, currency, or app package name"
 }`;
 
   const models = isModelQuotaExhausted(PRIMARY_GEMINI_MODEL)
@@ -132,6 +136,12 @@ Respond ONLY with valid JSON:
       const amount =
         typeof parsed.amount === 'number' && parsed.amount > 0 ? parsed.amount : fallback.amount;
       const type = parsed.type === 'Income' ? 'Income' : 'Expense';
+      const merchant =
+        typeof parsed.merchant === 'string' && parsed.merchant.trim()
+          ? parsed.merchant.trim()
+          : fallback.merchant;
+      const rawNotes =
+        typeof parsed.notes === 'string' && parsed.notes.trim() ? parsed.notes.trim() : fallback.notes;
       return {
         amount,
         currency: typeof parsed.currency === 'string' ? parsed.currency.toUpperCase().slice(0, 8) : fallback.currency,
@@ -140,14 +150,12 @@ Respond ONLY with valid JSON:
           typeof parsed.transactionDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsed.transactionDate)
             ? parsed.transactionDate
             : fallback.transactionDate,
-        merchant: typeof parsed.merchant === 'string' && parsed.merchant.trim() ? parsed.merchant.trim() : fallback.merchant,
+        merchant,
         category: normalizeCategory(type === 'Income' ? '📥 Income' : (parsed.category || fallback.category)),
         confidence: typeof parsed.confidence === 'number'
           ? Math.max(0, Math.min(100, parsed.confidence))
           : fallback.confidence,
-        notes: typeof parsed.notes === 'string' && parsed.notes.trim()
-          ? parsed.notes.trim().slice(0, 500)
-          : fallback.notes,
+        notes: formatCleanBankNotificationNotes({ merchant, notes: rawNotes }),
       };
     } catch (error: any) {
       if (error?.status === 429 || String(error?.message || '').includes('429')) {

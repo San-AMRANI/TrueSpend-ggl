@@ -149,13 +149,15 @@ public class NotificationCaptureQueueWorker extends Worker {
             payload.put("packageName", event.optString("packageName"));
             payload.put("postedAt", System.currentTimeMillis());
 
-            IngestResult result = postIngestWithFallback(client, normalizedBaseUrl, accessToken, eventId, payload);
+            String activeAccessToken = accessToken;
+            IngestResult result = postIngestWithFallback(client, normalizedBaseUrl, activeAccessToken, eventId, payload);
 
             // Lazy single-retry token refresh on 401 behind TOKEN_REFRESH_LOCK.
             if (result.code == 401 && !TextUtils.isEmpty(session.getString("refreshToken", ""))) {
-                String refreshedAccess = refreshAccessTokenLocked(client, normalizedBaseUrl, accessToken, session);
+                String refreshedAccess = refreshAccessTokenLocked(client, normalizedBaseUrl, activeAccessToken, session);
                 if (!TextUtils.isEmpty(refreshedAccess)) {
-                    result = postIngestWithFallback(client, normalizedBaseUrl, refreshedAccess, eventId, payload);
+                    activeAccessToken = refreshedAccess;
+                    result = postIngestWithFallback(client, normalizedBaseUrl, activeAccessToken, eventId, payload);
                 }
             }
 
@@ -171,6 +173,15 @@ public class NotificationCaptureQueueWorker extends Worker {
                 if ("ignored".equalsIgnoreCase(serverStatus)) {
                     updateAndNotify(db, eventId, "PERMANENT_FAILED", "IGNORED", transactionId);
                 } else {
+                    if (!TextUtils.isEmpty(transactionId) && !data.optBoolean("cleanNotes", false)) {
+                        polishLegacyServerNotes(
+                            client,
+                            normalizedBaseUrl,
+                            activeAccessToken,
+                            transactionId,
+                            data.optJSONObject("proposal")
+                        );
+                    }
                     updateAndNotify(db, eventId, "SUCCEEDED", null, transactionId);
                 }
                 return Result.success();
@@ -200,6 +211,78 @@ public class NotificationCaptureQueueWorker extends Worker {
             updateAndNotify(db, eventId, "RETRYABLE_FAILED", "WORKER_ERROR", null);
             return db.getAttemptCount(eventId) >= 8 ? Result.success() : Result.retry();
         }
+    }
+
+    private void polishLegacyServerNotes(OkHttpClient client, String baseUrl, String accessToken,
+                                         String transactionId, JSONObject proposal) {
+        if (proposal == null || TextUtils.isEmpty(transactionId) || TextUtils.isEmpty(accessToken)) return;
+        try {
+            double amount = proposal.optDouble("amount", -1);
+            String currency = proposal.optString("currency", "MAD");
+            if (amount <= 0 || (!TextUtils.isEmpty(currency) && !"MAD".equalsIgnoreCase(currency))) {
+                return;
+            }
+            String cleanNote = buildCleanNoteFromProposal(proposal);
+            if (TextUtils.isEmpty(cleanNote)) return;
+
+            JSONObject updatePayload = new JSONObject();
+            updatePayload.put("amount", amount);
+            String category = proposal.optString("category");
+            if (!TextUtils.isEmpty(category)) {
+                updatePayload.put("category", category);
+            }
+            updatePayload.put("notes", cleanNote);
+
+            Request updateRequest = new Request.Builder()
+                .url(baseUrl + "/api/transactions/" + transactionId)
+                .put(RequestBody.create(updatePayload.toString(), JSON))
+                .header("Authorization", "Bearer " + accessToken)
+                .header("X-Client-Platform", "capacitor")
+                .build();
+            try (Response ignoredResponse = client.newCall(updateRequest).execute()) {
+                // Best-effort cleanup only; never fail ingestion if update is unavailable.
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private static String buildCleanNoteFromProposal(JSONObject proposal) {
+        String merchant = proposal.optString("merchant", "").trim();
+        if (!TextUtils.isEmpty(merchant) && !"null".equalsIgnoreCase(merchant)) {
+            return cleanNoteString(merchant);
+        }
+        String rawNotes = proposal.optString("notes", "").trim();
+        if (!TextUtils.isEmpty(rawNotes) && !"null".equalsIgnoreCase(rawNotes)) {
+            return cleanNoteString(rawNotes);
+        }
+        return "";
+    }
+
+    private static String cleanNoteString(String value) {
+        if (value == null) return "";
+        String cleaned = value.replaceFirst("(?i)^\\[Bank notification:[^\\]]*\\]\\s*", "").trim();
+        int pipeIdx = cleaned.lastIndexOf('|');
+        if (pipeIdx != -1) {
+            String trailing = cleaned.substring(pipeIdx + 1).trim();
+            if (trailing.length() >= 2) {
+                cleaned = trailing;
+            } else {
+                cleaned = cleaned.substring(0, pipeIdx).trim();
+            }
+        }
+        cleaned = cleaned.replaceAll(
+            "(?i)(?:\\b(?:de|d'|of|for|montant|amount|pour)\\s+)?(?:(?:MAD|DH|Dhs|EUR|€|USD|\\$|GBP|£)\\s*[0-9]+(?:[\\s.,][0-9]+)*|[0-9]+(?:[\\s.,][0-9]+)*\\s*(?:MAD|DH|Dhs|EUR|€|USD|\\$|GBP|£))",
+            " "
+        );
+        cleaned = cleaned.replaceAll("\\s+", " ").replaceAll("^[\\s\\-:|.,;]+|[\\s\\-:|.,;]+$", "").trim();
+        String withoutPrefix = cleaned.replaceFirst(
+            "(?i)^(?:(?:paiement|achat|payment|purchase|card\\s+payment|debit|d[eé]bit|transaction|op[eé]ration|retrait)\\s*(?:par\\s+carte|bancaire|carte|tpe|en\\s+ligne|online|contactless|sans\\s+contact)?\\s*(?:de|d'|of|for)?\\s*)?(?:chez(?:\\s+le)?|at|to|vers|aupr[eè]s\\s+de)\\s+",
+            ""
+        ).trim();
+        if (withoutPrefix.length() >= 2) {
+            cleaned = withoutPrefix;
+        }
+        cleaned = cleaned.replaceAll("\\s+", " ").replaceAll("^[\\s\\-:|.,;]+|[\\s\\-:|.,;]+$", "").trim();
+        return cleaned.length() > 120 ? cleaned.substring(0, 120).trim() : cleaned;
     }
 
     private IngestResult postIngestWithFallback(OkHttpClient client, String baseUrl, String accessToken,
