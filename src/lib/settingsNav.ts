@@ -72,7 +72,7 @@ export const SETTINGS_SECTIONS: SettingsSectionMeta[] = [
     group: 'Workspace',
     label: 'Payday & Automation',
     shortLabel: 'Automation',
-    description: 'Monthly payday sweeps, yearly audits, and deterministic financial rules.',
+    description: 'Bank notification auto-logging listener, payday sweeps, yearly audits, and financial rules.',
     keywords: [
       'payday',
       'payroll',
@@ -89,6 +89,14 @@ export const SETTINGS_SECTIONS: SettingsSectionMeta[] = [
       'dry-run',
       'automation',
       'trigger',
+      'listener',
+      'detector',
+      'bank',
+      'notification',
+      'auto-logging',
+      'auto-login',
+      'capture',
+      'android',
     ],
   },
   {
@@ -112,6 +120,9 @@ export const SETTINGS_SECTIONS: SettingsSectionMeta[] = [
       'do not disturb',
       'dnd',
       'test',
+      'listener',
+      'bank',
+      'auto-logging',
     ],
   },
   {
@@ -143,7 +154,7 @@ export const SETTINGS_SECTIONS: SettingsSectionMeta[] = [
     id: 'data_mobile',
     group: 'Account & System',
     label: 'Backups & Mobile',
-    shortLabel: 'Backups & Mobile',
+    shortLabel: 'Backups',
     description: 'Google Drive sync, SQL backup/restore, Android APK, and offline queue.',
     keywords: [
       'backup',

@@ -2,6 +2,8 @@ import React, { useState } from 'react';
 import { ChevronDown, ChevronUp, ShieldCheck, Sparkles } from 'lucide-react';
 import { Button } from '../../ui/Button';
 import { CycleAutomationSettingsCard } from '../CycleAutomationSettingsCard';
+import { NotificationListenerCard } from './NotificationListenerCard';
+import type { AndroidRelease } from '../../../lib/androidRelease';
 import { dashboardService } from '../../../services/api/dashboardService';
 import { parseFinancialRuleDetails } from '../../../lib/auditContracts';
 import type {
@@ -14,6 +16,9 @@ import type {
 } from '../../../types';
 
 export interface SettingsAutomationSectionProps {
+  user?: { id?: string; uid?: string } | null;
+  latestAndroidRelease: AndroidRelease | null;
+  onDataChange?: () => Promise<void> | void;
   isAdvanced: boolean;
   switchingTier: boolean;
   onSwitchTier: (tier: ExperienceTier) => void;
@@ -28,6 +33,9 @@ export interface SettingsAutomationSectionProps {
 }
 
 export const SettingsAutomationSection: React.FC<SettingsAutomationSectionProps> = ({
+  user,
+  latestAndroidRelease,
+  onDataChange,
   isAdvanced,
   switchingTier,
   onSwitchTier,
