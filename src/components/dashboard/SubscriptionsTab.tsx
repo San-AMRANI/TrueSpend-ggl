@@ -2,6 +2,8 @@ import React, { useState, useMemo, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   Subscription,
+  SubscriptionBillingType,
+  SubscriptionBaselineUpdateMode,
   SubscriptionPlanChangePayload,
   SubscriptionPlanPaymentMode,
   DetectedSubscription,
@@ -17,6 +19,7 @@ import {
   getNormalizedDailyAmount,
   shiftDateByCycle,
   computeTermProgress,
+  isVariableSubscription,
 } from '../../lib/subscriptionCycles';
 import { expenseCategories, resolveSubscriptionCategory } from '../../lib/categories';
 import {
@@ -66,7 +69,13 @@ interface SubscriptionsTabProps {
   onDeleteSubscription: (id: string) => Promise<any>;
   onPaySubscription: (
     id: string,
-    payload?: { walletId?: string; date?: string; amount?: number; updateBaselineAmount?: boolean }
+    payload?: {
+      walletId?: string;
+      date?: string;
+      amount?: number;
+      updateBaselineAmount?: boolean;
+      baselineUpdateMode?: SubscriptionBaselineUpdateMode;
+    }
   ) => Promise<any>;
   onChangeSubscriptionPlan?: (id: string, payload: SubscriptionPlanChangePayload) => Promise<any>;
   onDetectSubscriptions: () => Promise<DetectedSubscription[]>;
@@ -78,6 +87,10 @@ interface PresetItem {
   category: string;
   defaultAmount: number;
   cycle: SubscriptionBillingCycle;
+  billingType?: SubscriptionBillingType;
+  minAmount?: number;
+  maxAmount?: number;
+  autoUpdateBaseline?: boolean;
   defaultStatus?: SubscriptionStatus;
   badge?: string;
 }
@@ -109,19 +122,39 @@ const PRESETS: PresetItem[] = [
     badge: '3-Mo Pass',
   },
   {
-    name: 'Electricity & Water Utility (Variable)',
+    name: 'Electricity & Water (Utility)',
     icon: '💡',
     category: '🏢 Housing & Utilities',
     defaultAmount: 280,
     cycle: 'monthly',
+    billingType: 'variable',
+    minAmount: 180,
+    maxAmount: 450,
+    autoUpdateBaseline: true,
     badge: 'Variable Bill',
   },
   {
-    name: 'Monthly Fuel / Transport (Variable)',
+    name: 'Gas / Heating Utility',
+    icon: '🔥',
+    category: '🏢 Housing & Utilities',
+    defaultAmount: 150,
+    cycle: 'monthly',
+    billingType: 'variable',
+    minAmount: 90,
+    maxAmount: 280,
+    autoUpdateBaseline: true,
+    badge: 'Variable Bill',
+  },
+  {
+    name: 'Monthly Fuel / Transport',
     icon: '⛽',
     category: '🚗 Transportation',
     defaultAmount: 650,
     cycle: 'monthly',
+    billingType: 'variable',
+    minAmount: 450,
+    maxAmount: 950,
+    autoUpdateBaseline: true,
     badge: 'Variable Bill',
   },
   {
@@ -192,7 +225,7 @@ const PRESETS: PresetItem[] = [
 // Always target canonical TrueSpend monthly budget categories so logged payments match budgets
 const CATEGORIES: readonly string[] = expenseCategories;
 
-type CycleFilter = 'all' | '3_months' | 'monthly' | 'multi_month';
+type CycleFilter = 'all' | 'variable' | '3_months' | 'monthly' | 'multi_month';
 type SortOption = 'renewal_soon' | 'monthly_desc' | 'lump_desc' | 'name_asc';
 
 export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
@@ -217,7 +250,7 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
   const [selectedPayingWallet, setSelectedPayingWallet] = useState<string>('');
   const [paymentDateInput, setPaymentDateInput] = useState<string>(() => new Date().toISOString().slice(0, 10));
   const [paymentAmountInput, setPaymentAmountInput] = useState<string>('');
-  const [updateBaselineOnPay, setUpdateBaselineOnPay] = useState<boolean>(false);
+  const [baselineUpdateMode, setBaselineUpdateMode] = useState<SubscriptionBaselineUpdateMode>('keep');
   const [detectedCandidates, setDetectedCandidates] = useState<DetectedSubscription[]>([]);
   const [isDetecting, setIsDetecting] = useState(false);
   const [hasScanned, setHasScanned] = useState(false);
@@ -226,7 +259,8 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
   React.useEffect(() => {
     if (payingSub) {
       setPaymentAmountInput(String(parseFloat(String(payingSub.amount)) || ''));
-      setUpdateBaselineOnPay(false);
+      const isVar = isVariableSubscription(payingSub);
+      setBaselineUpdateMode(isVar && payingSub.autoUpdateBaseline ? 'rolling_avg' : 'keep');
     }
   }, [payingSub]);
 
@@ -267,6 +301,10 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
     amount: '',
     currency: 'MAD',
     billingCycle: 'monthly' as SubscriptionBillingCycle,
+    billingType: 'fixed' as SubscriptionBillingType,
+    minExpectedAmount: '',
+    maxExpectedAmount: '',
+    autoUpdateBaseline: false,
     category: '📱 Telecom & Subscriptions',
     walletId: '',
     nextBillingDate: '',
@@ -279,6 +317,9 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
   // Active & Planned sets
   const activeSubs = useMemo(() => subscriptions.filter((s) => s.status === 'active'), [subscriptions]);
   const plannedSubs = useMemo(() => subscriptions.filter((s) => s.status === 'planned'), [subscriptions]);
+  const variableSubs = useMemo(() => subscriptions.filter((s) => isVariableSubscription(s)), [subscriptions]);
+  const activeVariableSubs = useMemo(() => activeSubs.filter((s) => isVariableSubscription(s)), [activeSubs]);
+  const activeFixedSubs = useMemo(() => activeSubs.filter((s) => !isVariableSubscription(s)), [activeSubs]);
 
   const threeMonthSubs = useMemo(
     () =>
@@ -298,10 +339,29 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
     [activeSubs]
   );
 
-  // Total Monthly Normalized Burn (Active)
-  const totalMonthlyBurn = useMemo(() => {
-    return activeSubs.reduce((acc, sub) => acc + getNormalizedMonthlyAmount(sub.amount, sub.billingCycle), 0);
-  }, [activeSubs]);
+  // Total Monthly Normalized Burn (Active) — split Fixed vs Variable
+  const fixedMonthlyBurn = useMemo(
+    () => activeFixedSubs.reduce((acc, sub) => acc + getNormalizedMonthlyAmount(sub.amount, sub.billingCycle), 0),
+    [activeFixedSubs]
+  );
+  const variableMonthlyBurn = useMemo(
+    () => activeVariableSubs.reduce((acc, sub) => acc + getNormalizedMonthlyAmount(sub.amount, sub.billingCycle), 0),
+    [activeVariableSubs]
+  );
+  const variableMonthlyRange = useMemo(() => {
+    let minSum = 0;
+    let maxSum = 0;
+    activeVariableSubs.forEach((sub) => {
+      const est = parseFloat(sub.amount) || 0;
+      const minVal = sub.minExpectedAmount ? parseFloat(sub.minExpectedAmount) : est;
+      const maxVal = sub.maxExpectedAmount ? parseFloat(sub.maxExpectedAmount) : est;
+      minSum += getNormalizedMonthlyAmount(minVal, sub.billingCycle);
+      maxSum += getNormalizedMonthlyAmount(maxVal, sub.billingCycle);
+    });
+    return { min: minSum, max: maxSum };
+  }, [activeVariableSubs]);
+
+  const totalMonthlyBurn = useMemo(() => fixedMonthlyBurn + variableMonthlyBurn, [fixedMonthlyBurn, variableMonthlyBurn]);
 
   // Planned Monthly Burn addition (e.g. upcoming Gym 3-month pass)
   const plannedMonthlyAddition = useMemo(() => {
@@ -435,6 +495,7 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
       if (filterStatus !== 'all' && sub.status !== filterStatus) return false;
 
       const meta = getCycleMeta(sub.billingCycle);
+      if (filterCycle === 'variable' && !isVariableSubscription(sub)) return false;
       if (filterCycle === '3_months' && meta.months !== 3) return false;
       if (filterCycle === 'monthly' && meta.months !== 1) return false;
       if (filterCycle === 'multi_month' && !meta.isMultiMonth) return false;
@@ -549,11 +610,16 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
     setTermStartDate(todayStr);
     setRecordInitialPayment(false);
 
+    const isVarPreset = preset?.billingType === 'variable';
     setFormData({
       name: preset ? preset.name : '',
       amount: preset ? String(preset.defaultAmount) : '',
       currency: 'MAD',
       billingCycle: cycle,
+      billingType: isVarPreset ? 'variable' : 'fixed',
+      minExpectedAmount: preset?.minAmount ? String(preset.minAmount) : '',
+      maxExpectedAmount: preset?.maxAmount ? String(preset.maxAmount) : '',
+      autoUpdateBaseline: Boolean(preset?.autoUpdateBaseline),
       category: preset ? resolveSubscriptionCategory(preset.category) : '📱 Telecom & Subscriptions',
       walletId: bankWallet ? bankWallet.id : '',
       nextBillingDate: nextDateStr,
@@ -590,12 +656,17 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
 
     setTermStartDate(inferredStart.toISOString().slice(0, 10));
     setRecordInitialPayment(false);
+    const resolvedVar = isVariableSubscription(sub);
 
     setFormData({
       name: sub.name,
       amount: sub.amount,
       currency: sub.currency || 'MAD',
       billingCycle: normalizedCycle,
+      billingType: resolvedVar ? 'variable' : 'fixed',
+      minExpectedAmount: sub.minExpectedAmount ? String(sub.minExpectedAmount) : '',
+      maxExpectedAmount: sub.maxExpectedAmount ? String(sub.maxExpectedAmount) : '',
+      autoUpdateBaseline: Boolean(sub.autoUpdateBaseline),
       category: resolveSubscriptionCategory(sub.category),
       walletId: sub.walletId || '',
       nextBillingDate: sub.nextBillingDate ? new Date(sub.nextBillingDate).toISOString().slice(0, 10) : '',
@@ -616,6 +687,14 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
       ? (`every_${Math.max(1, parseInt(customIntervalCount, 10) || 1)}_${customIntervalUnit}` as SubscriptionBillingCycle)
       : formData.billingCycle;
 
+    const isVariableMode = formData.billingType === 'variable';
+    const variablePayload = {
+      billingType: formData.billingType,
+      minExpectedAmount: isVariableMode && formData.minExpectedAmount ? formData.minExpectedAmount : null,
+      maxExpectedAmount: isVariableMode && formData.maxExpectedAmount ? formData.maxExpectedAmount : null,
+      autoUpdateBaseline: isVariableMode ? formData.autoUpdateBaseline : false,
+    };
+
     try {
       if (editingSub) {
         await onUpdateSubscription(editingSub.id, {
@@ -623,6 +702,7 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
           amount: formData.amount,
           currency: formData.currency,
           billingCycle: finalCycle,
+          ...variablePayload,
           category: resolveSubscriptionCategory(formData.category),
           walletId: formData.walletId || null,
           nextBillingDate: formData.nextBillingDate ? new Date(formData.nextBillingDate).toISOString() : null,
@@ -631,13 +711,14 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
           notes: formData.notes,
           websiteUrl: formData.websiteUrl,
         });
-        showToast(`Updated "${formData.name}" (${getCycleMeta(finalCycle).shortLabel})`);
+        showToast(`Updated "${formData.name}" (${isVariableMode ? 'Variable · ' : ''}${getCycleMeta(finalCycle).shortLabel})`);
       } else {
         await onCreateSubscription({
           name: formData.name.trim(),
           amount: formData.amount,
           currency: formData.currency,
           billingCycle: finalCycle,
+          ...variablePayload,
           category: resolveSubscriptionCategory(formData.category),
           walletId: formData.walletId || null,
           nextBillingDate: formData.nextBillingDate ? new Date(formData.nextBillingDate).toISOString() : null,
@@ -651,7 +732,7 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
         showToast(
           recordInitialPayment && formData.status === 'active'
             ? `Added "${formData.name}" and logged ${formData.amount} ${formData.currency} payment!`
-            : `Added "${formData.name}" (${getCycleMeta(finalCycle).shortLabel}) to Subscriptions Radar`
+            : `Added "${formData.name}" (${isVariableMode ? 'Variable Bill · ' : ''}${getCycleMeta(finalCycle).shortLabel})`
         );
       }
       setIsCreateModalOpen(false);
@@ -663,6 +744,7 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
   const handleAddDetectedCandidate = async (candidate: DetectedSubscription) => {
     const nextDate = shiftDateByCycle(new Date(), candidate.suggestedCycle, 1);
     const bankWallet = wallets.find((w) => w.type === 'Bank' && w.isMain) || wallets[0];
+    const isVar = candidate.suggestedBillingType === 'variable';
 
     try {
       await onCreateSubscription({
@@ -670,15 +752,21 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
         amount: String(candidate.suggestedAmount),
         currency: 'MAD',
         billingCycle: candidate.suggestedCycle,
+        billingType: isVar ? 'variable' : 'fixed',
+        minExpectedAmount: isVar && candidate.suggestedMinAmount ? String(candidate.suggestedMinAmount) : null,
+        maxExpectedAmount: isVar && candidate.suggestedMaxAmount ? String(candidate.suggestedMaxAmount) : null,
+        autoUpdateBaseline: isVar,
         category: resolveSubscriptionCategory(candidate.suggestedCategory),
         walletId: bankWallet ? bankWallet.id : null,
         nextBillingDate: nextDate.toISOString(),
         status: 'active',
-        icon: (candidate as any).icon || '📱',
+        icon: candidate.icon || '📱',
         notes: `Imported from recurring charges: ${candidate.sampleTransactionNotes || ''}`,
       });
       setDetectedCandidates((prev) => prev.filter((c) => c.name !== candidate.name));
-      showToast(`Added "${candidate.name}" (${getCycleMeta(candidate.suggestedCycle).shortLabel})!`);
+      showToast(
+        `Added "${candidate.name}" (${isVar ? 'Variable · ' : ''}${getCycleMeta(candidate.suggestedCycle).shortLabel})!`
+      );
     } catch (err: any) {
       showToast(err.message || 'Failed to import subscription');
     }
@@ -696,12 +784,19 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
         walletId: selectedPayingWallet || payingSub.walletId || undefined,
         date: paymentDateInput || new Date().toISOString().slice(0, 10),
         amount: effectivePaidAmount,
-        updateBaselineAmount: updateBaselineOnPay,
+        updateBaselineAmount: baselineUpdateMode === 'exact',
+        baselineUpdateMode,
       });
+      const baselineNote =
+        baselineUpdateMode === 'rolling_avg'
+          ? ' · baseline smoothed to rolling avg'
+          : baselineUpdateMode === 'exact'
+          ? ' · baseline updated'
+          : '';
       showToast(
         wasPlanned
-          ? `Activated "${payingSub.name}", recorded ${effectivePaidAmount.toFixed(2)} MAD, and set next renewal in ${meta.shortLabel}!`
-          : `Recorded ${effectivePaidAmount.toFixed(2)} MAD for "${payingSub.name}" and rolled renewal forward by ${meta.shortLabel}!`
+          ? `Activated "${payingSub.name}", recorded ${effectivePaidAmount.toFixed(2)} MAD${baselineNote}!`
+          : `Recorded ${effectivePaidAmount.toFixed(2)} MAD for "${payingSub.name}" and rolled renewal by ${meta.shortLabel}${baselineNote}!`
       );
       setPayingSub(null);
     } catch (err: any) {
@@ -978,8 +1073,24 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
                 </span>
                 <span className="text-xs font-semibold text-gray-500 dark:text-gray-400">MAD / mo</span>
               </div>
-              <p className="mt-1.5 text-xs text-gray-500 dark:text-gray-400">
-                {activeSubs.length} active ({threeMonthSubs.length} on 3-month terms)
+              <p className="mt-1.5 text-xs text-gray-500 dark:text-gray-400 tabular-nums">
+                {activeVariableSubs.length > 0 ? (
+                  <>
+                    Fixed {fixedMonthlyBurn.toFixed(0)} +{' '}
+                    <span className="font-medium text-amber-600 dark:text-amber-400">
+                      ~{variableMonthlyBurn.toFixed(0)} variable
+                    </span>
+                    {variableMonthlyRange.max > variableMonthlyRange.min && (
+                      <span>
+                        {' '}({variableMonthlyRange.min.toFixed(0)}–{variableMonthlyRange.max.toFixed(0)})
+                      </span>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    {activeSubs.length} active ({threeMonthSubs.length} on 3-month terms)
+                  </>
+                )}
                 {plannedMonthlyAddition > 0 && (
                   <span className="text-indigo-600 dark:text-indigo-400 font-medium">
                     {' '}· +{plannedMonthlyAddition.toFixed(0)} MAD/mo planned
@@ -1231,7 +1342,17 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
                     <div className="min-w-0">
                       <p className="truncate text-xs font-semibold text-gray-900 dark:text-gray-100">{c.name}</p>
                       <p className="text-[11px] text-gray-500 dark:text-gray-400 tabular-nums">
-                        {c.suggestedAmount} MAD · {cMeta.shortLabel} · {c.frequencyCount}x seen
+                        {c.suggestedBillingType === 'variable' ? '~' : ''}
+                        {c.suggestedAmount} MAD · {cMeta.shortLabel}
+                        {c.suggestedBillingType === 'variable' && (
+                          <span className="text-amber-600 dark:text-amber-400 font-medium">
+                            {' '}· Variable
+                            {c.suggestedMinAmount && c.suggestedMaxAmount
+                              ? ` (${c.suggestedMinAmount.toFixed(0)}–${c.suggestedMaxAmount.toFixed(0)})`
+                              : ''}
+                          </span>
+                        )}{' '}
+                        · {c.frequencyCount}x seen
                       </p>
                     </div>
                   </div>
@@ -1319,11 +1440,12 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
               ))}
             </div>
 
-            {/* Billing Cycle Filter */}
+            {/* Billing Cycle & Type Filter */}
             <div className="flex flex-wrap items-center gap-1 rounded-xl bg-gray-100 dark:bg-gray-800/80 p-1">
               {(
                 [
-                  { id: 'all', label: 'All Cycles' },
+                  { id: 'all', label: 'All Types' },
+                  { id: 'variable', label: `Variable Bills (${variableSubs.length})` },
                   { id: '3_months', label: `3-Month Passes (${threeMonthSubs.length})` },
                   { id: 'multi_month', label: 'Multi-Month' },
                   { id: 'monthly', label: 'Monthly' },
@@ -1430,6 +1552,10 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
               const isPrunedInSim = prunedSubIds.has(sub.id);
 
               const lumpAmount = parseFloat(sub.amount) || 0;
+              const isVariable = isVariableSubscription(sub);
+              const minExpected = sub.minExpectedAmount ? parseFloat(sub.minExpectedAmount) : null;
+              const maxExpected = sub.maxExpectedAmount ? parseFloat(sub.maxExpectedAmount) : null;
+              const varStats = sub.variableStats || null;
               const monthlyEq = getNormalizedMonthlyAmount(lumpAmount, sub.billingCycle);
               const dailyEq = getNormalizedDailyAmount(lumpAmount, sub.billingCycle);
               const accruedSinkingTarget = (lumpAmount * term.percentElapsed) / 100;
@@ -1437,7 +1563,7 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
               const linkedWallet =
                 wallets.find((w) => w.id === sub.walletId) ||
                 (sub.walletName ? wallets.find((w) => w.name === sub.walletName) : wallets.find((w) => w.isMain));
-              const isShortOnWallet = linkedWallet && linkedWallet.balance < lumpAmount;
+              const isShortOnWallet = linkedWallet && linkedWallet.balance < (maxExpected || lumpAmount);
 
               return (
                 <motion.div
@@ -1475,6 +1601,14 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
                             <span className="font-medium text-indigo-600 dark:text-indigo-400 shrink-0">
                               {meta.shortLabel}
                             </span>
+                            {isVariable && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-semibold text-amber-600 dark:text-amber-400 shrink-0">
+                                  Variable
+                                </span>
+                              </>
+                            )}
                             <span aria-hidden="true">·</span>
                             <span
                               className={`capitalize font-medium shrink-0 ${
@@ -1520,26 +1654,114 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
 
                     {/* Price & Normalized Breakdown */}
                     <div className="mt-4 border-t border-gray-100 dark:border-gray-800/80 pt-3">
-                      <div className="flex items-baseline justify-between">
+                      <div className="flex items-baseline justify-between gap-2">
                         <div className="tabular-nums">
                           <span className="text-xl font-extrabold text-gray-900 dark:text-gray-100">
+                            {isVariable ? '~' : ''}
                             {lumpAmount.toLocaleString('en-US', { minimumFractionDigits: 2 })}
                           </span>
                           <span className="ml-1 text-xs font-semibold text-gray-500 dark:text-gray-400">
                             {sub.currency || 'MAD'}
                           </span>
-                          <span className="ml-1 text-xs text-gray-400">/ {meta.shortLabel}</span>
+                          <span className="ml-1 text-xs text-gray-400">
+                            {isVariable ? `est. / ${meta.shortLabel}` : `/ ${meta.shortLabel}`}
+                          </span>
                         </div>
 
-                        <div className="text-right tabular-nums">
+                        <div className="text-right tabular-nums shrink-0">
                           <span className="text-xs font-semibold text-gray-700 dark:text-gray-300">
-                            {monthlyEq.toFixed(0)} MAD/mo
+                            {isVariable ? '~' : ''}{monthlyEq.toFixed(0)} MAD/mo
                           </span>
                           <span className="block text-[10px] text-gray-400">
                             {dailyEq.toFixed(1)} MAD/day
                           </span>
                         </div>
                       </div>
+
+                      {/* Variable Bill Range & Historical Actuals Strip */}
+                      {isVariable && (
+                        <div className="mt-2.5 rounded-xl border border-amber-200/70 dark:border-amber-900/50 bg-amber-50/40 dark:bg-amber-950/15 p-2.5 space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] font-mono tabular-nums">
+                            <span className="text-gray-600 dark:text-gray-300">
+                              {minExpected || maxExpected ? (
+                                <>
+                                  Band:{' '}
+                                  <strong className="text-gray-900 dark:text-gray-100">
+                                    {minExpected ? minExpected.toFixed(0) : '—'}–{maxExpected ? maxExpected.toFixed(0) : '—'} MAD
+                                  </strong>
+                                </>
+                              ) : (
+                                <span>Variable estimate (enter actual bill when paying)</span>
+                              )}
+                            </span>
+                            {sub.autoUpdateBaseline && (
+                              <span className="text-[10px] font-sans font-semibold text-amber-700 dark:text-amber-300">
+                                Auto-avg ON
+                              </span>
+                            )}
+                          </div>
+
+                          {varStats && varStats.paymentCount > 0 && (
+                            <div className="space-y-1.5 pt-1 border-t border-amber-200/50 dark:border-amber-900/40">
+                              <div className="flex items-center justify-between text-[10px] font-mono tabular-nums text-gray-600 dark:text-gray-300">
+                                <span>
+                                  Avg ({varStats.paymentCount}):{' '}
+                                  <strong className="text-gray-900 dark:text-gray-100">
+                                    {varStats.rollingAvgAmount?.toFixed(0)} MAD
+                                  </strong>
+                                </span>
+                                {varStats.lastPaidAmount !== null && (
+                                  <span>
+                                    Last:{' '}
+                                    <strong className="text-gray-900 dark:text-gray-100">
+                                      {varStats.lastPaidAmount.toFixed(0)} MAD
+                                    </strong>
+                                    {varStats.lastVariancePct !== null && Math.abs(varStats.lastVariancePct) >= 0.5 && (
+                                      <span
+                                        className={`ml-1 font-semibold ${
+                                          varStats.lastVariancePct > 0
+                                            ? 'text-rose-600 dark:text-rose-400'
+                                            : 'text-emerald-600 dark:text-emerald-400'
+                                        }`}
+                                      >
+                                        ({varStats.lastVariancePct > 0 ? '+' : ''}
+                                        {varStats.lastVariancePct.toFixed(0)}%)
+                                      </span>
+                                    )}
+                                  </span>
+                                )}
+                              </div>
+                              {varStats.recentPayments.length >= 2 && (() => {
+                                const maxBar = Math.max(
+                                  lumpAmount,
+                                  maxExpected || 0,
+                                  ...varStats.recentPayments.map((p) => p.amount)
+                                );
+                                return (
+                                  <div className="flex items-end gap-1 h-7 pt-1">
+                                    {varStats.recentPayments.map((pt, barIdx) => {
+                                      const pct = maxBar > 0 ? Math.max(18, Math.round((pt.amount / maxBar) * 100)) : 50;
+                                      const overEst = pt.amount > lumpAmount * 1.05;
+                                      return (
+                                        <div
+                                          key={`${pt.date}-${barIdx}`}
+                                          title={`${pt.date}: ${pt.amount.toFixed(2)} MAD`}
+                                          className={`flex-1 rounded-sm transition-all ${
+                                            overEst
+                                              ? 'bg-amber-500 dark:bg-amber-400'
+                                              : 'bg-indigo-500/80 dark:bg-indigo-400/80'
+                                          }`}
+                                          style={{ height: `${pct}%` }}
+                                        />
+                                      );
+                                    })}
+                                  </div>
+                                );
+                              })()}
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
 
                     {/* Term Progress Bar & Renewal Schedule */}
@@ -1667,7 +1889,11 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
                     >
                       <Zap className="mr-1 h-3.5 w-3.5 shrink-0" />
                       <span className="truncate">
-                        {isPlanned ? `Start (${meta.shortLabel})` : `Renew (${meta.shortLabel})`}
+                        {isPlanned
+                          ? `Start (${meta.shortLabel})`
+                          : isVariable
+                          ? 'Log Actual Bill'
+                          : `Renew (${meta.shortLabel})`}
                       </span>
                     </Button>
 
@@ -2013,11 +2239,51 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
                 </div>
               </div>
 
+              {/* Fixed vs Variable Bill Pricing Model */}
+              <div>
+                <label className="block text-xs font-medium text-gray-700 dark:text-gray-300 mb-1.5">
+                  Pricing Model *
+                </label>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setFormData({ ...formData, billingType: 'fixed', autoUpdateBaseline: false })}
+                    className={`rounded-xl border p-2.5 text-left transition-all cursor-pointer ${
+                      formData.billingType === 'fixed'
+                        ? 'border-indigo-600 bg-indigo-50/70 dark:bg-indigo-950/50 text-indigo-900 dark:text-indigo-200 ring-1 ring-indigo-600'
+                        : 'border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-700 dark:text-gray-300 hover:border-gray-300'
+                    }`}
+                  >
+                    <div className="text-xs font-bold">Fixed Amount</div>
+                    <div className="text-[10px] text-gray-500 dark:text-gray-400">
+                      Same exact price every cycle (Rent, Netflix, Fiber, Gym)
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setFormData({ ...formData, billingType: 'variable', autoUpdateBaseline: true })}
+                    className={`rounded-xl border p-2.5 text-left transition-all cursor-pointer ${
+                      formData.billingType === 'variable'
+                        ? 'border-amber-500 bg-amber-50/70 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 ring-1 ring-amber-500'
+                        : 'border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-700 dark:text-gray-300 hover:border-gray-300'
+                    }`}
+                  >
+                    <div className="text-xs font-bold">Variable / Utility Bill</div>
+                    <div className="text-[10px] text-gray-500 dark:text-gray-400">
+                      Invoice changes each cycle (Electricity, Water, Gas, Fuel)
+                    </div>
+                  </button>
+                </div>
+              </div>
+
               {/* Amount, Currency & Status (Active vs Planned) */}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-gray-700 dark:text-gray-300 mb-1">
-                    Amount for {activeModalCycleMeta.shortLabel} *
+                    {formData.billingType === 'variable'
+                      ? `Baseline Estimate (${activeModalCycleMeta.shortLabel}) *`
+                      : `Amount for ${activeModalCycleMeta.shortLabel} *`}
                   </label>
                   <input
                     type="number"
@@ -2026,7 +2292,7 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
                     required
                     value={formData.amount}
                     onChange={(e) => setFormData({ ...formData, amount: e.target.value })}
-                    placeholder="e.g. 900.00"
+                    placeholder={formData.billingType === 'variable' ? 'e.g. 280.00' : 'e.g. 900.00'}
                     className="w-full rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 px-3 py-2 text-sm text-gray-900 dark:text-gray-100 focus:ring-2 focus:ring-indigo-500"
                   />
                 </div>
@@ -2067,19 +2333,75 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
                 </div>
               </div>
 
+              {/* Variable Bill Expected Seasonal Range & Auto-Learning */}
+              {formData.billingType === 'variable' && (
+                <div className="rounded-xl border border-amber-200/80 dark:border-amber-900/50 bg-amber-50/40 dark:bg-amber-950/15 p-3.5 space-y-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-gray-700 dark:text-gray-300 mb-1">
+                        Typical Low / Min ({formData.currency})
+                      </label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        value={formData.minExpectedAmount}
+                        onChange={(e) => setFormData({ ...formData, minExpectedAmount: e.target.value })}
+                        placeholder="e.g. 180"
+                        className="w-full rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 px-3 py-1.5 text-sm font-mono tabular-nums text-gray-900 dark:text-gray-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-gray-700 dark:text-gray-300 mb-1">
+                        Peak Season High / Max ({formData.currency})
+                      </label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        value={formData.maxExpectedAmount}
+                        onChange={(e) => setFormData({ ...formData, maxExpectedAmount: e.target.value })}
+                        placeholder="e.g. 450"
+                        className="w-full rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 px-3 py-1.5 text-sm font-mono tabular-nums text-gray-900 dark:text-gray-100"
+                      />
+                    </div>
+                  </div>
+                  <label className="flex items-start gap-2 text-xs text-gray-700 dark:text-gray-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={formData.autoUpdateBaseline}
+                      onChange={(e) => setFormData({ ...formData, autoUpdateBaseline: e.target.checked })}
+                      className="mt-0.5 rounded border-gray-300 text-amber-600 focus:ring-amber-500"
+                    />
+                    <span>
+                      <strong>Auto-learn baseline from rolling average:</strong> each time you log an actual utility bill, automatically smooth the future estimate using your last 6 real invoices.
+                    </span>
+                  </label>
+                </div>
+              )}
+
               {/* Live Cost Breakdown Preview Banner */}
               {Number(formData.amount) > 0 && (
                 <div className="rounded-xl border border-indigo-100 dark:border-indigo-900/60 bg-indigo-50/50 dark:bg-indigo-950/30 p-3 flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums">
                   <div className="flex items-center gap-2 text-gray-700 dark:text-gray-200">
                     <Layers className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
                     <span>
-                      <strong>{Number(formData.amount).toFixed(2)} {formData.currency}</strong> every{' '}
+                      <strong>
+                        {formData.billingType === 'variable' ? '~' : ''}
+                        {Number(formData.amount).toFixed(2)} {formData.currency}
+                      </strong>{' '}
+                      {formData.billingType === 'variable' ? 'est. every' : 'every'}{' '}
                       <strong>{activeModalCycleMeta.shortLabel}</strong>
+                      {formData.billingType === 'variable' && (formData.minExpectedAmount || formData.maxExpectedAmount) && (
+                        <span className="text-amber-700 dark:text-amber-300 ml-1">
+                          ({formData.minExpectedAmount || '—'}–{formData.maxExpectedAmount || '—'})
+                        </span>
+                      )}
                     </span>
                   </div>
                   <div className="flex items-center gap-3 text-gray-600 dark:text-gray-300">
                     <span>
-                      Monthly eq: <strong className="text-indigo-700 dark:text-indigo-300">{modalMonthlyEq.toFixed(2)} {formData.currency}/mo</strong>
+                      Monthly eq: <strong className="text-indigo-700 dark:text-indigo-300">{formData.billingType === 'variable' ? '~' : ''}{modalMonthlyEq.toFixed(2)} {formData.currency}/mo</strong>
                     </span>
                     <span>·</span>
                     <span>
@@ -2729,71 +3051,146 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
             </div>
 
             <div className="mt-4 space-y-3">
-              <div>
-                <div className="flex items-center justify-between mb-1">
-                  <label className="block text-xs font-medium text-gray-700 dark:text-gray-300">
-                    Actual Bill Amount Paid This Cycle ({payingSub.currency || 'MAD'}):
-                  </label>
-                  {(() => {
-                    const est = parseFloat(String(payingSub.amount)) || 0;
-                    const cur = parseFloat(paymentAmountInput) || 0;
-                    const diff = cur - est;
-                    if (!cur || Math.abs(diff) < 0.01) {
-                      return (
+              {(() => {
+                const isVarPay = isVariableSubscription(payingSub);
+                const est = parseFloat(String(payingSub.amount)) || 0;
+                const cur = parseFloat(paymentAmountInput) || 0;
+                const diff = cur - est;
+                const diffPct = est > 0 ? (diff / est) * 100 : 0;
+                const maxBand = payingSub.maxExpectedAmount ? parseFloat(payingSub.maxExpectedAmount) : null;
+                const minBand = payingSub.minExpectedAmount ? parseFloat(payingSub.minExpectedAmount) : null;
+                const varStats = payingSub.variableStats;
+                const recentForAvg = [
+                  ...(varStats?.recentPayments?.slice(-5).map((p) => p.amount) || []),
+                  ...(cur > 0 ? [cur] : []),
+                ];
+                const projectedRollingAvg =
+                  recentForAvg.length > 0
+                    ? recentForAvg.reduce((s, a) => s + a, 0) / recentForAvg.length
+                    : cur || est;
+
+                return (
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="block text-xs font-medium text-gray-700 dark:text-gray-300">
+                        {isVarPay
+                          ? `Actual Utility / Variable Invoice Amount (${payingSub.currency || 'MAD'}):`
+                          : `Actual Bill Amount Paid This Cycle (${payingSub.currency || 'MAD'}):`}
+                      </label>
+                      {!cur || Math.abs(diff) < 0.01 ? (
                         <span className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
                           Matches baseline
                         </span>
-                      );
-                    }
-                    return (
-                      <span
-                        className={`text-[11px] font-semibold tabular-nums ${
-                          diff > 0
-                            ? 'text-amber-600 dark:text-amber-400'
-                            : 'text-emerald-600 dark:text-emerald-400'
-                        }`}
-                      >
-                        {diff > 0 ? `+${diff.toFixed(2)}` : diff.toFixed(2)} {payingSub.currency || 'MAD'} vs est.
-                      </span>
-                    );
-                  })()}
-                </div>
-                <input
-                  type="number"
-                  step="0.01"
-                  min="0.01"
-                  value={paymentAmountInput}
-                  onChange={(e) => setPaymentAmountInput(e.target.value)}
-                  placeholder={String(payingSub.amount)}
-                  className="w-full rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 px-3 py-2 text-sm font-semibold tabular-nums text-gray-900 dark:text-gray-100"
-                />
-                <p className="mt-1 text-[11px] text-gray-500 dark:text-gray-400">
-                  For variable bills (electricity, water, fuel), enter the exact invoice amount charged this cycle.
-                </p>
-                {(() => {
-                  const est = parseFloat(String(payingSub.amount)) || 0;
-                  const cur = parseFloat(paymentAmountInput) || 0;
-                  if (cur > 0 && Math.abs(cur - est) >= 0.01) {
-                    return (
-                      <label className="mt-2 flex items-center gap-2 rounded-lg border border-indigo-200/70 dark:border-indigo-800/50 bg-indigo-50/50 dark:bg-indigo-950/30 px-2.5 py-2 text-xs text-gray-700 dark:text-gray-300 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={updateBaselineOnPay}
-                          onChange={(e) => setUpdateBaselineOnPay(e.target.checked)}
-                          className="rounded border-gray-300 text-indigo-600 focus:ring-indigo-500"
-                        />
-                        <span>
-                          Update future cycle baseline estimate to{' '}
-                          <strong className="font-semibold text-indigo-700 dark:text-indigo-300">
-                            {cur.toFixed(2)} {payingSub.currency || 'MAD'}
-                          </strong>
+                      ) : (
+                        <span
+                          className={`text-[11px] font-semibold font-mono tabular-nums ${
+                            diff > 0
+                              ? 'text-amber-600 dark:text-amber-400'
+                              : 'text-emerald-600 dark:text-emerald-400'
+                          }`}
+                        >
+                          {diff > 0 ? `+${diff.toFixed(2)}` : diff.toFixed(2)} ({diffPct > 0 ? '+' : ''}
+                          {diffPct.toFixed(0)}%) vs est.
                         </span>
-                      </label>
-                    );
-                  }
-                  return null;
-                })()}
-              </div>
+                      )}
+                    </div>
+
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0.01"
+                      value={paymentAmountInput}
+                      onChange={(e) => setPaymentAmountInput(e.target.value)}
+                      placeholder={String(payingSub.amount)}
+                      className={`w-full rounded-lg border px-3 py-2 text-sm font-semibold font-mono tabular-nums text-gray-900 dark:text-gray-100 bg-white dark:bg-gray-800 ${
+                        isVarPay
+                          ? 'border-amber-400 dark:border-amber-700 focus:ring-2 focus:ring-amber-500'
+                          : 'border-gray-200 dark:border-gray-700'
+                      }`}
+                    />
+
+                    {/* Quick reference buttons for variable bills */}
+                    {isVarPay && (
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] font-mono tabular-nums">
+                        <button
+                          type="button"
+                          onClick={() => setPaymentAmountInput(est.toFixed(2))}
+                          className="rounded border border-gray-200 dark:border-gray-700 px-2 py-0.5 text-gray-600 dark:text-gray-300 hover:border-indigo-400 cursor-pointer"
+                        >
+                          Est: {est.toFixed(0)}
+                        </button>
+                        {varStats?.rollingAvgAmount && (
+                          <button
+                            type="button"
+                            onClick={() => setPaymentAmountInput(varStats.rollingAvgAmount!.toFixed(2))}
+                            className="rounded border border-gray-200 dark:border-gray-700 px-2 py-0.5 text-gray-600 dark:text-gray-300 hover:border-indigo-400 cursor-pointer"
+                          >
+                            Avg: {varStats.rollingAvgAmount.toFixed(0)}
+                          </button>
+                        )}
+                        {varStats?.lastPaidAmount && (
+                          <button
+                            type="button"
+                            onClick={() => setPaymentAmountInput(varStats.lastPaidAmount!.toFixed(2))}
+                            className="rounded border border-gray-200 dark:border-gray-700 px-2 py-0.5 text-gray-600 dark:text-gray-300 hover:border-indigo-400 cursor-pointer"
+                          >
+                            Last: {varStats.lastPaidAmount.toFixed(0)}
+                          </button>
+                        )}
+                        {(minBand || maxBand) && (
+                          <span className="ml-auto text-[10px] text-gray-500 dark:text-gray-400">
+                            Expected: {minBand?.toFixed(0) ?? '—'}–{maxBand?.toFixed(0) ?? '—'} MAD
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    {maxBand && cur > maxBand && (
+                      <p className="mt-1.5 text-[11px] font-medium text-rose-600 dark:text-rose-400">
+                        Above your peak ceiling ({maxBand.toFixed(0)} MAD) by +{(cur - maxBand).toFixed(0)} MAD.
+                      </p>
+                    )}
+
+                    {cur > 0 && (isVarPay || Math.abs(cur - est) >= 0.01) && (
+                      <div className="mt-2.5 rounded-xl border border-indigo-200/70 dark:border-indigo-800/50 bg-indigo-50/40 dark:bg-indigo-950/20 p-2.5 space-y-1.5 text-xs">
+                        <p className="text-[11px] font-semibold text-gray-700 dark:text-gray-300">
+                          Future Baseline Estimate Calibration:
+                        </p>
+                        {(
+                          [
+                            {
+                              id: 'rolling_avg',
+                              label: `Smooth to rolling average (${projectedRollingAvg.toFixed(2)} ${payingSub.currency || 'MAD'})`,
+                            },
+                            {
+                              id: 'keep',
+                              label: `Keep current estimate (${est.toFixed(2)} ${payingSub.currency || 'MAD'})`,
+                            },
+                            {
+                              id: 'exact',
+                              label: `Set baseline to this exact invoice (${cur.toFixed(2)} ${payingSub.currency || 'MAD'})`,
+                            },
+                          ] as const
+                        ).map((opt) => (
+                          <label
+                            key={opt.id}
+                            className="flex items-center gap-2 text-gray-700 dark:text-gray-300 cursor-pointer"
+                          >
+                            <input
+                              type="radio"
+                              name="baselineUpdateMode"
+                              checked={baselineUpdateMode === opt.id}
+                              onChange={() => setBaselineUpdateMode(opt.id)}
+                              className="text-indigo-600 focus:ring-indigo-500"
+                            />
+                            <span className="font-mono tabular-nums text-[11px]">{opt.label}</span>
+                          </label>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               <div>
                 <label className="block text-xs font-medium text-gray-700 dark:text-gray-300 mb-1">

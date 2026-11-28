@@ -388,6 +388,20 @@ export type SubscriptionBillingCycle =
   | 'biweekly'
   | (string & {});
 export type SubscriptionStatus = 'active' | 'planned' | 'paused' | 'reviewing' | 'cancelled';
+export type SubscriptionBillingType = 'fixed' | 'variable';
+export type SubscriptionBaselineUpdateMode = 'keep' | 'exact' | 'rolling_avg';
+
+export interface SubscriptionVariableStats {
+  paymentCount: number;
+  lastPaidAmount: number | null;
+  lastPaidDate: string | null;
+  rollingAvgAmount: number | null;
+  actualMinAmount: number | null;
+  actualMaxAmount: number | null;
+  lastVarianceMad: number | null;
+  lastVariancePct: number | null;
+  recentPayments: Array<{ date: string; amount: number }>;
+}
 
 export interface Subscription {
   id: string;
@@ -396,6 +410,10 @@ export interface Subscription {
   amount: string;
   currency: string;
   billingCycle: SubscriptionBillingCycle;
+  billingType?: SubscriptionBillingType;
+  minExpectedAmount?: string | null;
+  maxExpectedAmount?: string | null;
+  autoUpdateBaseline?: boolean;
   category: string;
   walletId?: string | null;
   walletName?: string | null;
@@ -404,6 +422,7 @@ export interface Subscription {
   notes?: string | null;
   icon?: string | null;
   websiteUrl?: string | null;
+  variableStats?: SubscriptionVariableStats | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -453,10 +472,14 @@ export interface DetectedSubscription {
   suggestedAmount: number;
   suggestedCycle: SubscriptionBillingCycle;
   suggestedCategory: string;
+  suggestedBillingType?: SubscriptionBillingType;
+  suggestedMinAmount?: number | null;
+  suggestedMaxAmount?: number | null;
   frequencyCount: number;
   lastSeenDate: string;
   sampleTransactionNotes?: string;
   confidence: 'high' | 'medium';
+  icon?: string;
 }
 
 export interface CategoryBudget {

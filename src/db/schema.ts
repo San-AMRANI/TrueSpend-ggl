@@ -555,6 +555,10 @@ export const subscriptions = pgTable('subscriptions', {
   amount: decimal('amount').notNull(),
   currency: text('currency').default('MAD').notNull(),
   billingCycle: text('billing_cycle').default('monthly').notNull(), // 'monthly' | 'yearly' | 'quarterly' | 'weekly'
+  billingType: text('billing_type').default('fixed').notNull(), // 'fixed' | 'variable'
+  minExpectedAmount: decimal('min_expected_amount'),
+  maxExpectedAmount: decimal('max_expected_amount'),
+  autoUpdateBaseline: boolean('auto_update_baseline').default(false).notNull(),
   category: text('category').default('📱 Telecom & Subscriptions').notNull(),
   walletId: uuid('wallet_id').references(() => wallets.id, { onDelete: 'set null' }),
   nextBillingDate: timestamp('next_billing_date'),

@@ -56,6 +56,7 @@ import {
   buildMultiWalletComparisonSeries,
   type WalletRangeKey,
 } from '../../lib/walletAnalytics';
+import { isVariableSubscription } from '../../lib/subscriptionCycles';
 import { WalletAnalyticsPanel, WalletCardSparkline } from './WalletAnalyticsPanel';
 
 const toSafeNum = (value: unknown, fallback = 0): number => {
@@ -75,7 +76,16 @@ interface WalletsManagerProps {
   initialSection?: WalletsWorkbenchSection;
   onSectionChange?: (section: WalletsWorkbenchSection) => void;
   onOpenInvestments?: () => void;
-  onPaySubscription?: (id: string, payload?: { walletId?: string; date?: string }) => Promise<any>;
+  onPaySubscription?: (
+    id: string,
+    payload?: {
+      walletId?: string;
+      date?: string;
+      amount?: number;
+      updateBaselineAmount?: boolean;
+      baselineUpdateMode?: 'keep' | 'exact' | 'rolling_avg';
+    }
+  ) => Promise<any>;
   onCreateWallet: (payload: any) => Promise<any>;
   onUpdateWallet: (id: string, payload: any) => Promise<any>;
   onDeleteWallet: (id: string, reassignToWalletId?: string) => Promise<any>;
@@ -112,6 +122,8 @@ export const WalletsManager: React.FC<WalletsManagerProps> = ({
   const [reassignTargetId, setReassignTargetId] = useState<string>('');
   const [expandedWalletBills, setExpandedWalletBills] = useState<Record<string, boolean>>({});
   const [payingSubId, setPayingSubId] = useState<string | null>(null);
+  const [varBillPromptId, setVarBillPromptId] = useState<string | null>(null);
+  const [varBillAmount, setVarBillAmount] = useState<string>('');
   const [selectedGraphWalletId, setSelectedGraphWalletId] = useState<string | null>(null);
   const [graphRange, setGraphRange] = useState<WalletRangeKey>('30d');
   const graphPanelRef = useRef<HTMLDivElement | null>(null);
@@ -2258,40 +2270,103 @@ export const WalletsManager: React.FC<WalletsManagerProps> = ({
                         </button>
 
                         {isExpanded && (
-                          <div className="mt-1 space-y-1.5 max-h-36 overflow-y-auto pr-0.5 animate-in fade-in">
-                            {assignedSubs.map((sub) => (
-                              <div
-                                key={sub.id}
-                                className="flex items-center justify-between p-1.5 rounded-md bg-white dark:bg-gray-800 border border-gray-100 dark:border-gray-700 text-xs"
-                              >
-                                <div className="flex items-center gap-1.5 min-w-0">
-                                  <span className="text-sm">{sub.icon || '📱'}</span>
-                                  <span className="font-medium truncate max-w-[100px] text-gray-800 dark:text-gray-200">{sub.name}</span>
+                          <div className="mt-1 space-y-1.5 max-h-44 overflow-y-auto pr-0.5 animate-in fade-in">
+                            {assignedSubs.map((sub) => {
+                              const isVarSub = isVariableSubscription(sub);
+                              const isPrompting = varBillPromptId === sub.id;
+                              return (
+                                <div
+                                  key={sub.id}
+                                  className="flex flex-wrap items-center justify-between gap-1.5 p-1.5 rounded-md bg-white dark:bg-gray-800 border border-gray-100 dark:border-gray-700 text-xs"
+                                >
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    <span className="text-sm">{sub.icon || '📱'}</span>
+                                    <span className="font-medium truncate max-w-[100px] text-gray-800 dark:text-gray-200">
+                                      {sub.name}
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    {!isPrompting ? (
+                                      <>
+                                        <span className="font-bold font-mono tabular-nums text-gray-900 dark:text-gray-100">
+                                          {isVarSub ? '~' : ''}{fmtFixed(sub.amount, 0)} MAD
+                                        </span>
+                                        {onPaySubscription && (
+                                          <Button
+                                            size="sm"
+                                            variant="ghost"
+                                            disabled={payingSubId === sub.id}
+                                            onClick={async (e) => {
+                                              e.stopPropagation();
+                                              if (isVarSub) {
+                                                setVarBillPromptId(sub.id);
+                                                setVarBillAmount(fmtFixed(sub.amount, 2));
+                                                return;
+                                              }
+                                              setPayingSubId(sub.id);
+                                              try {
+                                                await onPaySubscription(sub.id, { walletId: wallet.id });
+                                              } finally {
+                                                setPayingSubId(null);
+                                              }
+                                            }}
+                                            className="h-6 px-1.5 text-[10px] text-purple-600 dark:text-purple-400 hover:bg-purple-50"
+                                          >
+                                            {isVarSub ? 'Log' : 'Pay'}
+                                          </Button>
+                                        )}
+                                      </>
+                                    ) : (
+                                      <>
+                                        <input
+                                          type="number"
+                                          step="0.01"
+                                          min="0.01"
+                                          value={varBillAmount}
+                                          onChange={(e) => setVarBillAmount(e.target.value)}
+                                          onClick={(e) => e.stopPropagation()}
+                                          className="w-16 h-6 rounded border border-amber-400 dark:border-amber-700 bg-white dark:bg-gray-900 px-1.5 text-[11px] font-mono tabular-nums text-gray-900 dark:text-gray-100"
+                                        />
+                                        <Button
+                                          size="sm"
+                                          variant="ghost"
+                                          disabled={payingSubId === sub.id}
+                                          onClick={async (e) => {
+                                            e.stopPropagation();
+                                            const parsed = parseFloat(varBillAmount);
+                                            if (!Number.isFinite(parsed) || parsed <= 0 || !onPaySubscription) return;
+                                            setPayingSubId(sub.id);
+                                            try {
+                                              await onPaySubscription(sub.id, {
+                                                walletId: wallet.id,
+                                                amount: parsed,
+                                                baselineUpdateMode: sub.autoUpdateBaseline ? 'rolling_avg' : 'keep',
+                                              });
+                                              setVarBillPromptId(null);
+                                            } finally {
+                                              setPayingSubId(null);
+                                            }
+                                          }}
+                                          className="h-6 px-1.5 text-[10px] text-amber-700 dark:text-amber-300 font-semibold"
+                                        >
+                                          OK
+                                        </Button>
+                                        <button
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            setVarBillPromptId(null);
+                                          }}
+                                          className="text-gray-400 hover:text-gray-600"
+                                        >
+                                          <X className="h-3 w-3" />
+                                        </button>
+                                      </>
+                                    )}
+                                  </div>
                                 </div>
-                                <div className="flex items-center gap-2 shrink-0">
-                                  <span className="font-bold font-mono tabular-nums text-gray-900 dark:text-gray-100">{fmtFixed(sub.amount, 0)} MAD</span>
-                                  {onPaySubscription && (
-                                    <Button
-                                      size="sm"
-                                      variant="ghost"
-                                      disabled={payingSubId === sub.id}
-                                      onClick={async (e) => {
-                                        e.stopPropagation();
-                                        setPayingSubId(sub.id);
-                                        try {
-                                          await onPaySubscription(sub.id, { walletId: wallet.id });
-                                        } finally {
-                                          setPayingSubId(null);
-                                        }
-                                      }}
-                                      className="h-6 px-1.5 text-[10px] text-purple-600 dark:text-purple-400 hover:bg-purple-50"
-                                    >
-                                      Pay
-                                    </Button>
-                                  )}
-                                </div>
-                              </div>
-                            ))}
+                              );
+                            })}
                           </div>
                         )}
                       </div>

@@ -590,6 +590,10 @@ const CORE_DDL_STATEMENTS: Array<{ sql: string; optional?: boolean; label: strin
       "amount" numeric NOT NULL,
       "currency" text NOT NULL DEFAULT 'MAD',
       "billing_cycle" text NOT NULL DEFAULT 'monthly',
+      "billing_type" text NOT NULL DEFAULT 'fixed',
+      "min_expected_amount" numeric,
+      "max_expected_amount" numeric,
+      "auto_update_baseline" boolean NOT NULL DEFAULT false,
       "category" text NOT NULL DEFAULT '📱 Telecom & Subscriptions',
       "wallet_id" uuid REFERENCES "wallets"("id") ON DELETE SET NULL,
       "next_billing_date" timestamp,
@@ -604,6 +608,10 @@ const CORE_DDL_STATEMENTS: Array<{ sql: string; optional?: boolean; label: strin
   },
   { label: 'idx subscriptions_user_id_idx', sql: `CREATE INDEX IF NOT EXISTS "subscriptions_user_id_idx" ON "subscriptions"("user_id")` },
   { label: 'subscriptions.counterparty_id', sql: `ALTER TABLE "subscriptions" ADD COLUMN IF NOT EXISTS "counterparty_id" uuid` },
+  { label: 'subscriptions.billing_type', sql: `ALTER TABLE "subscriptions" ADD COLUMN IF NOT EXISTS "billing_type" text NOT NULL DEFAULT 'fixed'` },
+  { label: 'subscriptions.min_expected_amount', sql: `ALTER TABLE "subscriptions" ADD COLUMN IF NOT EXISTS "min_expected_amount" numeric` },
+  { label: 'subscriptions.max_expected_amount', sql: `ALTER TABLE "subscriptions" ADD COLUMN IF NOT EXISTS "max_expected_amount" numeric` },
+  { label: 'subscriptions.auto_update_baseline', sql: `ALTER TABLE "subscriptions" ADD COLUMN IF NOT EXISTS "auto_update_baseline" boolean NOT NULL DEFAULT false` },
 
   {
     label: 'table stock_positions',

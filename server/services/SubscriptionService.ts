@@ -9,6 +9,10 @@ export interface CreateSubscriptionDTO {
   amount: number;
   currency?: string;
   billingCycle?: string;
+  billingType?: 'fixed' | 'variable';
+  minExpectedAmount?: number | string | null;
+  maxExpectedAmount?: number | string | null;
+  autoUpdateBaseline?: boolean;
   category?: string;
   walletId?: string | null;
   nextBillingDate?: string | null;
@@ -25,6 +29,10 @@ export interface UpdateSubscriptionDTO {
   amount?: number;
   currency?: string;
   billingCycle?: string;
+  billingType?: 'fixed' | 'variable';
+  minExpectedAmount?: number | string | null;
+  maxExpectedAmount?: number | string | null;
+  autoUpdateBaseline?: boolean;
   category?: string;
   walletId?: string | null;
   nextBillingDate?: string | null;
@@ -125,20 +133,102 @@ function advanceDateByCycle(baseDate: Date, cycleRaw?: string | null): Date {
   return result;
 }
 
+function normalizeOptionalPositiveDecimal(value: unknown): string | null {
+  if (value === undefined || value === null || value === '') return null;
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  return num.toFixed(2);
+}
+
+function normalizeBillingType(raw?: string | null, name?: string | null): 'fixed' | 'variable' {
+  const val = (raw || '').trim().toLowerCase();
+  if (val === 'variable') return 'variable';
+  if (val === 'fixed') return 'fixed';
+  return /\(variable\)/i.test(name || '') ? 'variable' : 'fixed';
+}
+
+function matchSubscriptionTransactions(subName: string, expenses: any[]) {
+  const normalizedTarget = subName.trim().toLowerCase();
+  if (!normalizedTarget) return [];
+  const prefix = `subscription: ${normalizedTarget}`;
+  return expenses
+    .filter((tx) => {
+      const note = String(tx.notes || '').trim().toLowerCase();
+      if (!note) return false;
+      return (
+        note === prefix ||
+        note.startsWith(`${prefix} (`) ||
+        note.startsWith(`${prefix} -`) ||
+        note.startsWith(`subscription upgrade: ${normalizedTarget}`) ||
+        note.startsWith(`subscription downgrade: ${normalizedTarget}`) ||
+        note.startsWith(`subscription plan switch: ${normalizedTarget}`)
+      );
+    })
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+}
+
 export class SubscriptionService {
   async getSubscriptionsForUser(userId: string, preloadedWallets?: any[]) {
-    const [subs, wallets] = await Promise.all([
+    const [subs, wallets, allTxs] = await Promise.all([
       subscriptionRepository.findAllByUserId(userId),
       preloadedWallets ? Promise.resolve(preloadedWallets) : walletRepository.findAllByUserId(userId),
+      transactionRepository.findAllByUserId(userId),
     ]);
     const walletMap = new Map<string, string>();
     wallets.forEach((w: any) => walletMap.set(w.id, w.name));
 
-    return subs.map((s) => ({
-      ...s,
-      category: resolveSubscriptionCategory(s.category),
-      walletName: s.walletId ? walletMap.get(s.walletId) || null : null,
-    }));
+    const expenseTxs = allTxs.filter((t: any) => t.type === 'Expense');
+
+    return subs.map((s) => {
+      const billingType = normalizeBillingType((s as any).billingType, s.name);
+      const baseline = parseFloat(String(s.amount)) || 0;
+      const matched = matchSubscriptionTransactions(s.name, expenseTxs);
+
+      let variableStats = null;
+      if (matched.length > 0) {
+        const recentDesc = matched.slice(0, 6).map((tx: any) => ({
+          date: tx.createdAt ? new Date(tx.createdAt).toISOString().slice(0, 10) : '',
+          amount: Math.round((parseFloat(String(tx.amount)) || 0) * 100) / 100,
+        }));
+        const allAmounts = matched
+          .map((tx: any) => parseFloat(String(tx.amount)) || 0)
+          .filter((a) => a > 0);
+        const recentAmounts = recentDesc.map((r) => r.amount).filter((a) => a > 0);
+        const rollingAvg =
+          recentAmounts.length > 0
+            ? Math.round((recentAmounts.reduce((acc, v) => acc + v, 0) / recentAmounts.length) * 100) / 100
+            : null;
+        const lastPaidAmount = recentDesc[0]?.amount ?? null;
+        const lastVarianceMad =
+          lastPaidAmount !== null && baseline > 0
+            ? Math.round((lastPaidAmount - baseline) * 100) / 100
+            : null;
+        const lastVariancePct =
+          lastVarianceMad !== null && baseline > 0
+            ? Math.round((lastVarianceMad / baseline) * 1000) / 10
+            : null;
+
+        variableStats = {
+          paymentCount: matched.length,
+          lastPaidAmount,
+          lastPaidDate: recentDesc[0]?.date || null,
+          rollingAvgAmount: rollingAvg,
+          actualMinAmount: allAmounts.length > 0 ? Math.min(...allAmounts) : null,
+          actualMaxAmount: allAmounts.length > 0 ? Math.max(...allAmounts) : null,
+          lastVarianceMad,
+          lastVariancePct,
+          recentPayments: [...recentDesc].reverse(),
+        };
+      }
+
+      return {
+        ...s,
+        billingType,
+        category: resolveSubscriptionCategory(s.category),
+        walletName: s.walletId ? walletMap.get(s.walletId) || null : null,
+        variableStats,
+      };
+    });
   }
 
   async getSubscriptionById(id: string, userId: string) {
@@ -163,6 +253,14 @@ export class SubscriptionService {
 
     const nextBillingDate = dto.nextBillingDate ? new Date(dto.nextBillingDate) : null;
     const canonicalCategory = resolveSubscriptionCategory(dto.category);
+    const billingType = normalizeBillingType(dto.billingType, name);
+    let minExpected = normalizeOptionalPositiveDecimal(dto.minExpectedAmount);
+    let maxExpected = normalizeOptionalPositiveDecimal(dto.maxExpectedAmount);
+    if (minExpected && maxExpected && parseFloat(minExpected) > parseFloat(maxExpected)) {
+      const tmp = minExpected;
+      minExpected = maxExpected;
+      maxExpected = tmp;
+    }
 
     const createdSub = await subscriptionRepository.create({
       userId,
@@ -170,6 +268,10 @@ export class SubscriptionService {
       amount: amountNum.toFixed(2),
       currency: dto.currency || 'MAD',
       billingCycle: dto.billingCycle || 'monthly',
+      billingType,
+      minExpectedAmount: billingType === 'variable' ? minExpected : null,
+      maxExpectedAmount: billingType === 'variable' ? maxExpected : null,
+      autoUpdateBaseline: billingType === 'variable' ? Boolean(dto.autoUpdateBaseline) : false,
       category: canonicalCategory,
       walletId,
       nextBillingDate,
@@ -227,6 +329,32 @@ export class SubscriptionService {
 
     if (dto.currency !== undefined) updateData.currency = dto.currency;
     if (dto.billingCycle !== undefined) updateData.billingCycle = dto.billingCycle;
+    if (dto.billingType !== undefined) {
+      updateData.billingType = normalizeBillingType(dto.billingType, dto.name);
+      if (updateData.billingType === 'fixed') {
+        updateData.minExpectedAmount = null;
+        updateData.maxExpectedAmount = null;
+        updateData.autoUpdateBaseline = false;
+      }
+    }
+    if (dto.minExpectedAmount !== undefined && updateData.billingType !== 'fixed') {
+      updateData.minExpectedAmount = normalizeOptionalPositiveDecimal(dto.minExpectedAmount);
+    }
+    if (dto.maxExpectedAmount !== undefined && updateData.billingType !== 'fixed') {
+      updateData.maxExpectedAmount = normalizeOptionalPositiveDecimal(dto.maxExpectedAmount);
+    }
+    if (
+      updateData.minExpectedAmount &&
+      updateData.maxExpectedAmount &&
+      parseFloat(updateData.minExpectedAmount) > parseFloat(updateData.maxExpectedAmount)
+    ) {
+      const tmp = updateData.minExpectedAmount;
+      updateData.minExpectedAmount = updateData.maxExpectedAmount;
+      updateData.maxExpectedAmount = tmp;
+    }
+    if (dto.autoUpdateBaseline !== undefined && updateData.billingType !== 'fixed') {
+      updateData.autoUpdateBaseline = Boolean(dto.autoUpdateBaseline);
+    }
     if (dto.category !== undefined) updateData.category = resolveSubscriptionCategory(dto.category);
     if (dto.status !== undefined) updateData.status = dto.status;
     if (dto.notes !== undefined) updateData.notes = dto.notes;
@@ -262,7 +390,8 @@ export class SubscriptionService {
     overrideWalletId?: string,
     paymentDate?: string,
     overrideAmount?: number,
-    updateBaselineAmount?: boolean
+    updateBaselineAmount?: boolean,
+    baselineUpdateMode?: 'keep' | 'exact' | 'rolling_avg'
   ) {
     const sub = await this.getSubscriptionById(id, userId);
     const baselineAmountNum = parseFloat(sub.amount as string) || 0;
@@ -271,6 +400,7 @@ export class SubscriptionService {
         ? Number(overrideAmount)
         : baselineAmountNum;
     const hasVariance = Math.abs(paidAmount - baselineAmountNum) >= 0.01;
+    const isVariable = normalizeBillingType((sub as any).billingType, sub.name) === 'variable';
 
     // Determine target wallet
     let walletId = overrideWalletId || sub.walletId;
@@ -304,10 +434,37 @@ export class SubscriptionService {
 
     const rolledDate = advanceDateByCycle(baseDate, sub.billingCycle);
 
+    // 3. Calibrate future baseline estimate ('keep' | 'exact' | 'rolling_avg')
+    const resolvedMode: 'keep' | 'exact' | 'rolling_avg' =
+      baselineUpdateMode ||
+      (updateBaselineAmount
+        ? 'exact'
+        : isVariable && (sub as any).autoUpdateBaseline
+        ? 'rolling_avg'
+        : 'keep');
+
+    let nextBaselineAmount: string | undefined;
+    if (resolvedMode === 'exact' && paidAmount > 0) {
+      nextBaselineAmount = paidAmount.toFixed(2);
+    } else if (resolvedMode === 'rolling_avg' && paidAmount > 0) {
+      const allTxs = await transactionRepository.findAllByUserId(userId);
+      const expenseTxs = allTxs.filter((t: any) => t.type === 'Expense');
+      const matched = matchSubscriptionTransactions(sub.name, expenseTxs);
+      const recentAmounts = matched
+        .slice(0, 6)
+        .map((t: any) => parseFloat(String(t.amount)) || 0)
+        .filter((a) => a > 0);
+      const avg =
+        recentAmounts.length > 0
+          ? recentAmounts.reduce((sum, a) => sum + a, 0) / recentAmounts.length
+          : paidAmount;
+      nextBaselineAmount = avg.toFixed(2);
+    }
+
     const updatedSub = await subscriptionRepository.update(id, userId, {
       nextBillingDate: rolledDate,
       status: sub.status === 'planned' ? 'active' : sub.status,
-      ...(updateBaselineAmount && paidAmount > 0 ? { amount: paidAmount.toFixed(2) } : {}),
+      ...(nextBaselineAmount ? { amount: nextBaselineAmount } : {}),
     });
 
     return {
@@ -459,29 +616,36 @@ export class SubscriptionService {
     const existingNames = new Set(existingSubs.map((s) => s.name.toLowerCase().trim()));
 
     // Keywords to recognize subscription services (mapped directly to canonical TrueSpend budget categories)
-    const knownPatterns = [
-      { name: 'Netflix', category: '📱 Telecom & Subscriptions', icon: '🎬', defaultCycle: 'monthly' },
-      { name: 'Spotify', category: '📱 Telecom & Subscriptions', icon: '🎵', defaultCycle: 'monthly' },
-      { name: 'YouTube', category: '📱 Telecom & Subscriptions', icon: '▶️', defaultCycle: 'monthly' },
-      { name: 'Apple', category: '📱 Telecom & Subscriptions', icon: '🍏', defaultCycle: 'monthly' },
-      { name: 'iCloud', category: '📱 Telecom & Subscriptions', icon: '☁️', defaultCycle: 'monthly' },
-      { name: 'Google', category: '📱 Telecom & Subscriptions', icon: '🌐', defaultCycle: 'monthly' },
-      { name: 'Amazon Prime', category: '📱 Telecom & Subscriptions', icon: '📦', defaultCycle: 'monthly' },
-      { name: 'ChatGPT / OpenAI', category: '📱 Telecom & Subscriptions', icon: '🤖', defaultCycle: 'monthly' },
-      { name: 'Claude / Anthropic', category: '📱 Telecom & Subscriptions', icon: '🧠', defaultCycle: 'monthly' },
-      { name: 'GitHub', category: '📱 Telecom & Subscriptions', icon: '💻', defaultCycle: 'monthly' },
-      { name: 'Gym / Fitness', category: '🩺 Health & Medical', icon: '💪', defaultCycle: 'every_3_months' },
-      { name: 'Maroc Telecom', category: '📱 Telecom & Subscriptions', icon: '📶', defaultCycle: 'monthly' },
-      { name: 'Orange', category: '📱 Telecom & Subscriptions', icon: '📱', defaultCycle: 'monthly' },
-      { name: 'Inwi', category: '📱 Telecom & Subscriptions', icon: '📡', defaultCycle: 'monthly' },
-      { name: 'Fiber / Internet', category: '📱 Telecom & Subscriptions', icon: '🌐', defaultCycle: 'monthly' },
-      { name: 'Rent / Loyer', category: '🏢 Housing & Utilities', icon: '🏠', defaultCycle: 'monthly' },
-      { name: 'Lydec / Redal / Amendis', category: '🏢 Housing & Utilities', icon: '💡', defaultCycle: 'monthly' },
-      { name: 'Assurance / Insurance', category: '🛡️ Insurance / Annual Costs', icon: '🛡️', defaultCycle: 'every_3_months' },
-      { name: 'Adobe', category: '📱 Telecom & Subscriptions', icon: '🎨', defaultCycle: 'monthly' },
-      { name: 'Notion', category: '📱 Telecom & Subscriptions', icon: '📝', defaultCycle: 'monthly' },
-      { name: 'Canva', category: '📱 Telecom & Subscriptions', icon: '✨', defaultCycle: 'monthly' },
-      { name: 'Disney+', category: '📱 Telecom & Subscriptions', icon: '🏰', defaultCycle: 'monthly' },
+    const knownPatterns: Array<{
+      name: string;
+      category: string;
+      icon: string;
+      defaultCycle: string;
+      defaultBillingType?: 'fixed' | 'variable';
+    }> = [
+      { name: 'Netflix', category: '📱 Telecom & Subscriptions', icon: '🎬', defaultCycle: 'monthly', defaultBillingType: 'fixed' },
+      { name: 'Spotify', category: '📱 Telecom & Subscriptions', icon: '🎵', defaultCycle: 'monthly', defaultBillingType: 'fixed' },
+      { name: 'YouTube', category: '📱 Telecom & Subscriptions', icon: '▶️', defaultCycle: 'monthly', defaultBillingType: 'fixed' },
+      { name: 'Apple', category: '📱 Telecom & Subscriptions', icon: '🍏', defaultCycle: 'monthly', defaultBillingType: 'fixed' },
+      { name: 'iCloud', category: '📱 Telecom & Subscriptions', icon: '☁️', defaultCycle: 'monthly', defaultBillingType: 'fixed' },
+      { name: 'Google', category: '📱 Telecom & Subscriptions', icon: '🌐', defaultCycle: 'monthly', defaultBillingType: 'fixed' },
+      { name: 'Amazon Prime', category: '📱 Telecom & Subscriptions', icon: '📦', defaultCycle: 'monthly', defaultBillingType: 'fixed' },
+      { name: 'ChatGPT / OpenAI', category: '📱 Telecom & Subscriptions', icon: '🤖', defaultCycle: 'monthly', defaultBillingType: 'fixed' },
+      { name: 'Claude / Anthropic', category: '📱 Telecom & Subscriptions', icon: '🧠', defaultCycle: 'monthly', defaultBillingType: 'fixed' },
+      { name: 'GitHub', category: '📱 Telecom & Subscriptions', icon: '💻', defaultCycle: 'monthly', defaultBillingType: 'fixed' },
+      { name: 'Gym / Fitness', category: '🩺 Health & Medical', icon: '💪', defaultCycle: 'every_3_months', defaultBillingType: 'fixed' },
+      { name: 'Maroc Telecom', category: '📱 Telecom & Subscriptions', icon: '📶', defaultCycle: 'monthly', defaultBillingType: 'fixed' },
+      { name: 'Orange', category: '📱 Telecom & Subscriptions', icon: '📱', defaultCycle: 'monthly', defaultBillingType: 'fixed' },
+      { name: 'Inwi', category: '📱 Telecom & Subscriptions', icon: '📡', defaultCycle: 'monthly', defaultBillingType: 'fixed' },
+      { name: 'Fiber / Internet', category: '📱 Telecom & Subscriptions', icon: '🌐', defaultCycle: 'monthly', defaultBillingType: 'fixed' },
+      { name: 'Rent / Loyer', category: '🏢 Housing & Utilities', icon: '🏠', defaultCycle: 'monthly', defaultBillingType: 'fixed' },
+      { name: 'Lydec / Redal / Amendis / ONEE / Water / Electricity', category: '🏢 Housing & Utilities', icon: '💡', defaultCycle: 'monthly', defaultBillingType: 'variable' },
+      { name: 'Fuel / Essence / Afriquia / Shell', category: '🚗 Transportation', icon: '⛽', defaultCycle: 'monthly', defaultBillingType: 'variable' },
+      { name: 'Assurance / Insurance', category: '🛡️ Insurance / Annual Costs', icon: '🛡️', defaultCycle: 'every_3_months', defaultBillingType: 'fixed' },
+      { name: 'Adobe', category: '📱 Telecom & Subscriptions', icon: '🎨', defaultCycle: 'monthly', defaultBillingType: 'fixed' },
+      { name: 'Notion', category: '📱 Telecom & Subscriptions', icon: '📝', defaultCycle: 'monthly', defaultBillingType: 'fixed' },
+      { name: 'Canva', category: '📱 Telecom & Subscriptions', icon: '✨', defaultCycle: 'monthly', defaultBillingType: 'fixed' },
+      { name: 'Disney+', category: '📱 Telecom & Subscriptions', icon: '🏰', defaultCycle: 'monthly', defaultBillingType: 'fixed' },
     ];
 
     const detected: Array<{
@@ -489,6 +653,9 @@ export class SubscriptionService {
       suggestedAmount: number;
       suggestedCycle: string;
       suggestedCategory: string;
+      suggestedBillingType: 'fixed' | 'variable';
+      suggestedMinAmount: number | null;
+      suggestedMaxAmount: number | null;
       frequencyCount: number;
       lastSeenDate: string;
       sampleTransactionNotes?: string;
@@ -501,7 +668,13 @@ export class SubscriptionService {
 
     // 1. Scan for known keywords
     for (const pattern of knownPatterns) {
-      if (existingNames.has(pattern.name.toLowerCase())) continue;
+      const displayName =
+        pattern.name.startsWith('Lydec')
+          ? 'Electricity & Water (Utility)'
+          : pattern.name.startsWith('Fuel')
+          ? 'Monthly Fuel / Transport'
+          : pattern.name;
+      if (existingNames.has(displayName.toLowerCase()) || existingNames.has(pattern.name.toLowerCase())) continue;
 
       const matchedTxs = expenses.filter((t) => {
         const textToSearch = `${t.notes || ''} ${t.category || ''}`.toLowerCase();
@@ -514,7 +687,15 @@ export class SubscriptionService {
         if (amounts.length === 0) continue;
 
         const latestTx = matchedTxs[0];
-        const suggestedAmount = parseFloat(latestTx.amount as string) || amounts[0];
+        const minAmt = Math.min(...amounts);
+        const maxAmt = Math.max(...amounts);
+        const avgAmt = amounts.reduce((s, a) => s + a, 0) / amounts.length;
+        const spreadRatio = avgAmt > 0 ? (maxAmt - minAmt) / avgAmt : 0;
+        const inferredVariable =
+          pattern.defaultBillingType === 'variable' || (amounts.length >= 2 && spreadRatio > 0.12);
+        const suggestedAmount = inferredVariable
+          ? avgAmt
+          : parseFloat(latestTx.amount as string) || amounts[0];
 
         // Infer cycle from gap between recent transactions if >= 2 occurrences
         let inferredCycle = pattern.defaultCycle || 'monthly';
@@ -530,20 +711,82 @@ export class SubscriptionService {
         }
 
         detected.push({
-          name: pattern.name,
+          name: displayName,
           suggestedAmount: Math.round(suggestedAmount * 100) / 100,
           suggestedCycle: inferredCycle,
           suggestedCategory: pattern.category,
+          suggestedBillingType: inferredVariable ? 'variable' : 'fixed',
+          suggestedMinAmount: inferredVariable ? Math.round(minAmt * 100) / 100 : null,
+          suggestedMaxAmount: inferredVariable ? Math.round(maxAmt * 100) / 100 : null,
           frequencyCount: matchedTxs.length,
           lastSeenDate: latestTx.createdAt ? new Date(latestTx.createdAt).toISOString() : new Date().toISOString(),
-          sampleTransactionNotes: latestTx.notes || `${pattern.name} transaction`,
+          sampleTransactionNotes: latestTx.notes || `${displayName} transaction`,
           confidence: matchedTxs.length >= 2 ? 'high' : 'medium',
           icon: pattern.icon,
         });
       }
     }
 
-    // 2. Scan for repeating exact amounts with identical category or notes across different months
+    // 2. Scan for repeating variable-amount bills by normalized note + category across >= 2 distinct months
+    const variableNoteGroups = new Map<string, typeof expenses>();
+    for (const tx of expenses) {
+      const amt = parseFloat(tx.amount as string) || 0;
+      const rawNote = (tx.notes || '').trim();
+      if (amt < 25 || rawNote.length < 3 || /^subscription:/i.test(rawNote)) continue;
+      const cleanStem = rawNote
+        .toLowerCase()
+        .replace(/\d+([.,]\d+)?/g, '')
+        .replace(/[^a-z\u00c0-\u024f\s]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (cleanStem.length < 3) continue;
+      const key = `${cleanStem}__${(tx.category || '').toLowerCase()}`;
+      if (!variableNoteGroups.has(key)) variableNoteGroups.set(key, []);
+      variableNoteGroups.get(key)!.push(tx);
+    }
+
+    for (const [, group] of variableNoteGroups.entries()) {
+      const distinctMonths = new Set(
+        group
+          .filter((t) => t.createdAt)
+          .map((t) => {
+            const d = new Date(t.createdAt!);
+            return `${d.getFullYear()}-${d.getMonth()}`;
+          })
+      );
+      if (distinctMonths.size < 2) continue;
+
+      const amounts = group.map((t) => parseFloat(t.amount as string) || 0).filter((a) => a > 0);
+      if (amounts.length < 2) continue;
+      const minAmt = Math.min(...amounts);
+      const maxAmt = Math.max(...amounts);
+      const avgAmt = amounts.reduce((s, a) => s + a, 0) / amounts.length;
+      const isVariableAmt = avgAmt > 0 && (maxAmt - minAmt) / avgAmt > 0.08;
+      if (!isVariableAmt) continue;
+
+      const nameGuess = (group[0].notes || '').trim().slice(0, 35);
+      if (
+        !existingNames.has(nameGuess.toLowerCase()) &&
+        !detected.some((d) => d.name.toLowerCase() === nameGuess.toLowerCase())
+      ) {
+        detected.push({
+          name: nameGuess,
+          suggestedAmount: Math.round(avgAmt * 100) / 100,
+          suggestedCycle: 'monthly',
+          suggestedCategory: resolveSubscriptionCategory(group[0].category),
+          suggestedBillingType: 'variable',
+          suggestedMinAmount: Math.round(minAmt * 100) / 100,
+          suggestedMaxAmount: Math.round(maxAmt * 100) / 100,
+          frequencyCount: group.length,
+          lastSeenDate: group[0].createdAt ? new Date(group[0].createdAt).toISOString() : new Date().toISOString(),
+          sampleTransactionNotes: `Range ${minAmt.toFixed(0)}–${maxAmt.toFixed(0)} MAD across ${distinctMonths.size} months`,
+          confidence: distinctMonths.size >= 3 ? 'high' : 'medium',
+          icon: '💡',
+        });
+      }
+    }
+
+    // 3. Scan for repeating exact amounts with identical category or notes across different months
     const amountGroups = new Map<string, typeof expenses>();
     for (const tx of expenses) {
       const amt = parseFloat(tx.amount as string) || 0;
@@ -555,7 +798,7 @@ export class SubscriptionService {
 
     for (const [key, group] of amountGroups.entries()) {
       if (group.length >= 2) {
-        const [amtStr, cat] = key.split('_');
+        const [amtStr] = key.split('_');
         const amt = parseFloat(amtStr);
         const nameGuess = group[0].notes?.trim() || `${group[0].category || 'Recurring'} Bill`;
 
@@ -569,6 +812,9 @@ export class SubscriptionService {
             suggestedAmount: amt,
             suggestedCycle: 'monthly',
             suggestedCategory: resolveSubscriptionCategory(group[0].category),
+            suggestedBillingType: 'fixed',
+            suggestedMinAmount: null,
+            suggestedMaxAmount: null,
             frequencyCount: group.length,
             lastSeenDate: group[0].createdAt ? new Date(group[0].createdAt).toISOString() : new Date().toISOString(),
             sampleTransactionNotes: group[0].notes || `${amt} MAD charge`,
@@ -579,7 +825,7 @@ export class SubscriptionService {
       }
     }
 
-    return detected.slice(0, 8); // limit top suggestions
+    return detected.slice(0, 10); // limit top suggestions
   }
 }
 
