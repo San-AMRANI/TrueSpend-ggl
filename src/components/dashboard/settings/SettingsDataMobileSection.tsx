@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -8,6 +8,8 @@ import {
   Cloud,
   Database,
   Download,
+  RefreshCw,
+  Settings2,
   ShieldCheck,
   Smartphone,
   Sparkles,
@@ -27,6 +29,18 @@ import {
   type OfflineOutboxItem,
 } from '../../../lib/offlineOutbox';
 import { getLatestAndroidApkUrl, type AndroidRelease } from '../../../lib/androidRelease';
+import {
+  checkForAndroidUpdate,
+  clearDismissedUpdateTag,
+  downloadAndInstallAndroidUpdate,
+  formatApkBytes,
+  getInstalledAndroidInfo,
+  isAutoUpdateCheckEnabled,
+  openInstallPermissionSettings,
+  setAutoUpdateCheckEnabled,
+  type InstalledAppInfo,
+  type UpdateDownloadProgress,
+} from '../../../lib/appUpdater';
 import { dashboardService } from '../../../services/api/dashboardService';
 import { syncNativeAuthSession } from '../../../lib/bankNotificationCapture';
 import { getStoredNativeRefreshToken } from '../../../services/api/apiClient';
@@ -100,7 +114,91 @@ export const SettingsDataMobileSection: React.FC<SettingsDataMobileSectionProps>
   const [apiBaseInput, setApiBaseInput] = useState<string>(() => getCapacitorApiBaseUrl());
   const [confirmDiscardOutbox, setConfirmDiscardOutbox] = useState(false);
   const [advancedMobileOpen, setAdvancedMobileOpen] = useState(outboxItems.length > 0);
+  const [installedApp, setInstalledApp] = useState<InstalledAppInfo | null>(null);
+  const [autoUpdateEnabled, setAutoUpdateEnabled] = useState<boolean>(() => isAutoUpdateCheckEnabled());
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [checkedRelease, setCheckedRelease] = useState<AndroidRelease | null>(null);
+  const [updateAvailable, setUpdateAvailable] = useState(false);
+  const [updateStatusMsg, setUpdateStatusMsg] = useState<string | null>(null);
+  const [needsInstallPermission, setNeedsInstallPermission] = useState(false);
+  const [updatingNow, setUpdatingNow] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateDownloadProgress | null>(null);
   const outboxCount = outboxItems.length;
+  const nativeRuntime = isNativePlatform();
+
+  useEffect(() => {
+    if (!nativeRuntime) return;
+    getInstalledAndroidInfo()
+      .then((info) => {
+        if (info) setInstalledApp(info);
+      })
+      .catch(() => {});
+  }, [nativeRuntime]);
+
+  const effectiveLatestRelease = checkedRelease || latestAndroidRelease;
+
+  const handleCheckForUpdates = async () => {
+    setCheckingUpdate(true);
+    setUpdateStatusMsg(null);
+    setNeedsInstallPermission(false);
+    try {
+      const result = await checkForAndroidUpdate({ ignoreDismissed: true });
+      if (result.installed) setInstalledApp(result.installed);
+      if (result.latest) setCheckedRelease(result.latest);
+      if (!result.latest) {
+        setUpdateAvailable(false);
+        setUpdateStatusMsg('Could not reach GitHub releases right now. Please try again.');
+        return;
+      }
+      if (result.supported && result.updateAvailable) {
+        clearDismissedUpdateTag();
+        setUpdateAvailable(true);
+        setUpdateStatusMsg(`Update v${result.latest.versionName} is ready to install in-place.`);
+        showToast(`Update v${result.latest.versionName} available.`);
+      } else if (result.supported) {
+        setUpdateAvailable(false);
+        setUpdateStatusMsg(`You are up to date (v${result.installed?.versionName || result.latest.versionName}).`);
+        showToast('TrueSpend Android is up to date.');
+      } else {
+        setUpdateStatusMsg(`Latest Android release: v${result.latest.versionName} (${result.latest.tagName}).`);
+      }
+    } catch {
+      setUpdateStatusMsg('Unable to check for updates right now.');
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleInstallSeamlessUpdate = async () => {
+    if (!effectiveLatestRelease) return;
+    setUpdatingNow(true);
+    setNeedsInstallPermission(false);
+    setUpdateStatusMsg(null);
+    setUpdateProgress({
+      stage: 'starting',
+      percent: 0,
+      downloadedBytes: 0,
+      totalBytes: effectiveLatestRelease.sizeBytes || -1,
+    });
+    try {
+      const result = await downloadAndInstallAndroidUpdate(effectiveLatestRelease, (p) => {
+        setUpdateProgress(p);
+      });
+      if (result.status === 'PERMISSION_REQUIRED') {
+        setNeedsInstallPermission(true);
+        setUpdateStatusMsg('Allow TrueSpend to install app updates once in Android Settings, then tap Update Now again.');
+        return;
+      }
+      setUpdateStatusMsg('Android updater opened — tap Update to apply in-place without losing data.');
+      showToast('Android installer opened.');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Update download failed.';
+      setUpdateStatusMsg(msg);
+      showToast(msg);
+    } finally {
+      setUpdatingNow(false);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -402,33 +500,145 @@ export const SettingsDataMobileSection: React.FC<SettingsDataMobileSectionProps>
 
       {/* 2. Android Mobile App & Offline Sync */}
       <section className="rounded-xl border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 divide-y divide-gray-100 dark:divide-gray-800">
-        <div className="p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div className="space-y-1">
-            <h3 className="text-sm font-semibold text-gray-900 dark:text-white flex items-center gap-2">
-              <Smartphone className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-              TrueSpend Android App (.apk)
-            </h3>
-            <p className="text-xs text-gray-500 dark:text-gray-400">
-              Install the latest Android build directly on your phone.
-              {latestAndroidRelease
-                ? ` Latest release: ${latestAndroidRelease.name} (${latestAndroidRelease.tagName}).`
-                : ''}
-            </p>
-            <p className="text-[11px] text-gray-500 dark:text-gray-400 tabular-nums">
-              Runtime: {isNativePlatform() ? `Native (${getPlatformName()})` : 'Web Browser'} ·
-              Offline queue: {outboxCount} pending
-            </p>
+        <div className="p-4 sm:p-6 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+            <div className="space-y-1 min-w-0">
+              <h3 className="text-sm font-semibold text-gray-900 dark:text-white flex items-center gap-2">
+                <Smartphone className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                TrueSpend Android App &amp; Seamless Updates
+              </h3>
+              <p className="text-xs text-gray-500 dark:text-gray-400 leading-relaxed">
+                {nativeRuntime
+                  ? 'Updates install smoothly in-place without uninstalling or clearing your local data and bank listener rules.'
+                  : 'Install the latest Android build directly on your phone with built-in in-place auto-updates.'}
+              </p>
+              <p className="text-xs text-gray-500 dark:text-gray-400 tabular-nums">
+                {nativeRuntime && installedApp
+                  ? `Installed: v${installedApp.versionName} (build ${installedApp.versionCode})`
+                  : `Runtime: ${nativeRuntime ? `Native (${getPlatformName()})` : 'Web Browser'}`}
+                {effectiveLatestRelease
+                  ? ` · Latest: v${effectiveLatestRelease.versionName}${
+                      effectiveLatestRelease.sizeBytes
+                        ? ` (${formatApkBytes(effectiveLatestRelease.sizeBytes)})`
+                        : ''
+                    }`
+                  : ''}
+                {` · Offline queue: ${outboxCount} pending`}
+              </p>
+            </div>
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shrink-0">
+              {nativeRuntime && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={updateAvailable ? 'default' : 'outline'}
+                  disabled={checkingUpdate || updatingNow}
+                  onClick={updateAvailable ? handleInstallSeamlessUpdate : handleCheckForUpdates}
+                  className="h-11 sm:h-9 px-3.5 text-xs font-semibold whitespace-nowrap gap-1.5 justify-center"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 shrink-0 ${checkingUpdate || updatingNow ? 'animate-spin' : ''}`} />
+                  {updatingNow
+                    ? 'Updating...'
+                    : checkingUpdate
+                    ? 'Checking...'
+                    : updateAvailable && effectiveLatestRelease
+                    ? `Update to v${effectiveLatestRelease.versionName}`
+                    : 'Check for Updates'}
+                </Button>
+              )}
+              <a
+                href={effectiveLatestRelease?.directApkUrl || effectiveLatestRelease?.apkUrl || getLatestAndroidApkUrl()}
+                download="TrueSpend.apk"
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center justify-center gap-1.5 h-11 sm:h-9 px-3.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white transition-colors shrink-0 whitespace-nowrap"
+              >
+                <Download className="h-3.5 w-3.5 shrink-0" />
+                Download APK
+              </a>
+            </div>
           </div>
-          <a
-            href={latestAndroidRelease?.apkUrl || getLatestAndroidApkUrl()}
-            download="TrueSpend.apk"
-            target="_blank"
-            rel="noreferrer"
-            className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white transition-colors shrink-0 whitespace-nowrap self-start sm:self-auto"
-          >
-            <Download className="h-3.5 w-3.5" />
-            Download APK
-          </a>
+
+          {nativeRuntime && updatingNow && updateProgress && (
+            <div className="space-y-1.5 pt-2 border-t border-gray-100 dark:border-gray-800">
+              <div className="flex items-center justify-between text-xs tabular-nums">
+                <span className="font-medium text-gray-800 dark:text-gray-200">
+                  {updateProgress.stage === 'verifying'
+                    ? 'Verifying APK...'
+                    : updateProgress.stage === 'installing'
+                    ? 'Opening Android updater...'
+                    : 'Downloading update...'}
+                </span>
+                <span className="font-mono text-gray-600 dark:text-gray-300">
+                  {updateProgress.percent >= 0 ? `${updateProgress.percent}%` : '…'}
+                </span>
+              </div>
+              <div className="h-2 w-full rounded-full bg-gray-100 dark:bg-gray-800 overflow-hidden">
+                <div
+                  className="h-full bg-indigo-600 dark:bg-indigo-500 transition-[width] duration-200"
+                  style={{ width: `${Math.max(4, updateProgress.percent >= 0 ? updateProgress.percent : 15)}%` }}
+                />
+              </div>
+            </div>
+          )}
+
+          {nativeRuntime && needsInstallPermission && (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pt-2 border-t border-gray-100 dark:border-gray-800">
+              <p className="text-xs text-amber-700 dark:text-amber-300">
+                Enable &ldquo;Allow from this source&rdquo; for TrueSpend once so in-place updates can run.
+              </p>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => openInstallPermissionSettings().catch(() => {})}
+                className="h-10 sm:h-8 text-xs whitespace-nowrap gap-1.5 shrink-0"
+              >
+                <Settings2 className="h-3.5 w-3.5" />
+                Open Permission Settings
+              </Button>
+            </div>
+          )}
+
+          {updateStatusMsg && (
+            <p role="status" className="text-xs text-indigo-600 dark:text-indigo-400 font-medium">
+              {updateStatusMsg}
+            </p>
+          )}
+
+          {nativeRuntime && (
+            <div className="pt-3 border-t border-gray-100 dark:border-gray-800 flex items-center justify-between gap-4">
+              <div>
+                <p className="text-xs font-medium text-gray-900 dark:text-white">
+                  Automatic Update Prompts
+                </p>
+                <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+                  Check for new releases on launch and prompt before installing in-place.
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-label="Toggle automatic Android update checks"
+                aria-checked={autoUpdateEnabled}
+                onClick={() => {
+                  const next = !autoUpdateEnabled;
+                  setAutoUpdateEnabled(next);
+                  setAutoUpdateCheckEnabled(next);
+                  showToast(next ? 'Auto-update prompts enabled.' : 'Auto-update prompts paused.');
+                }}
+                className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 cursor-pointer ${
+                  autoUpdateEnabled ? 'bg-indigo-600' : 'bg-gray-300 dark:bg-gray-700'
+                }`}
+              >
+                <span
+                  className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-sm transition-transform ${
+                    autoUpdateEnabled ? 'translate-x-6' : 'translate-x-1'
+                  }`}
+                />
+              </button>
+            </div>
+          )}
         </div>
         {/* Quick link to Bank Notification Listener in Automation */}
         {onOpenNotificationListener && (
