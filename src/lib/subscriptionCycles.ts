@@ -277,3 +277,15 @@ export function computeTermProgress(nextBillingDateStr?: string | null, cycle?: 
     percentRemaining,
   };
 }
+
+/**
+ * Determines whether a subscription is a variable/usage-based bill (utilities, fuel, etc.),
+ * supporting both the explicit `billingType` field and legacy "(Variable)" names.
+ */
+export function isVariableSubscription(sub?: { billingType?: string | null; name?: string | null } | null): boolean {
+  if (!sub) return false;
+  if ((sub.billingType || '').trim().toLowerCase() === 'variable') return true;
+  if ((sub.billingType || '').trim().toLowerCase() === 'fixed') return false;
+  return /\(variable\)/i.test(sub.name || '');
+}
+

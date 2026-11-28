@@ -198,7 +198,20 @@ export interface Forecast {
   spendingPacePercent: number;
 }
 
-export type WalletAccountSubtype = 'Checking' | 'Savings' | 'Cash' | 'Brokerage' | 'CreditCard' | 'Overdraft';
+export type WalletAccountSubtype =
+  | 'Checking'
+  | 'PayrollHub'
+  | 'DigitalWallet'
+  | 'Cash'
+  | 'Savings'
+  | 'EmergencyVault'
+  | 'GoalVault'
+  | 'Brokerage'
+  | 'CryptoExchange'
+  | 'Retirement'
+  | 'CreditCard'
+  | 'Overdraft'
+  | 'BNPL';
 
 export interface Wallet {
   id: string;
@@ -375,6 +388,20 @@ export type SubscriptionBillingCycle =
   | 'biweekly'
   | (string & {});
 export type SubscriptionStatus = 'active' | 'planned' | 'paused' | 'reviewing' | 'cancelled';
+export type SubscriptionBillingType = 'fixed' | 'variable';
+export type SubscriptionBaselineUpdateMode = 'keep' | 'exact' | 'rolling_avg';
+
+export interface SubscriptionVariableStats {
+  paymentCount: number;
+  lastPaidAmount: number | null;
+  lastPaidDate: string | null;
+  rollingAvgAmount: number | null;
+  actualMinAmount: number | null;
+  actualMaxAmount: number | null;
+  lastVarianceMad: number | null;
+  lastVariancePct: number | null;
+  recentPayments: Array<{ date: string; amount: number }>;
+}
 
 export interface Subscription {
   id: string;
@@ -383,6 +410,10 @@ export interface Subscription {
   amount: string;
   currency: string;
   billingCycle: SubscriptionBillingCycle;
+  billingType?: SubscriptionBillingType;
+  minExpectedAmount?: string | null;
+  maxExpectedAmount?: string | null;
+  autoUpdateBaseline?: boolean;
   category: string;
   walletId?: string | null;
   walletName?: string | null;
@@ -391,6 +422,7 @@ export interface Subscription {
   notes?: string | null;
   icon?: string | null;
   websiteUrl?: string | null;
+  variableStats?: SubscriptionVariableStats | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -440,10 +472,14 @@ export interface DetectedSubscription {
   suggestedAmount: number;
   suggestedCycle: SubscriptionBillingCycle;
   suggestedCategory: string;
+  suggestedBillingType?: SubscriptionBillingType;
+  suggestedMinAmount?: number | null;
+  suggestedMaxAmount?: number | null;
   frequencyCount: number;
   lastSeenDate: string;
   sampleTransactionNotes?: string;
   confidence: 'high' | 'medium';
+  icon?: string;
 }
 
 export interface CategoryBudget {
@@ -1789,6 +1825,46 @@ export interface AiActionImpactSimulation {
   deltaLiquidityMad: number;
   breachesEmergencyBuffer: boolean;
   warnings: string[];
+}
+
+export type PocketSweepMode =
+  | 'bank_and_cash_recover'
+  | 'main_bank_only'
+  | 'safe_surplus_only'
+  | 'all_pocket_no_recover'
+  | 'disabled';
+
+export interface CycleAutomationSettings {
+  autoDepositPayroll: boolean;
+  sweepMode: PocketSweepMode;
+  targetSavingsWalletId: string | null;
+  targetGoalId: string | null;
+  autoRolloverBudgets: boolean;
+  autoScheduleNextPayroll: boolean;
+  autoYearlyCloseout: boolean;
+  yearlyDriveBackup: boolean;
+  updatedAt?: string;
+}
+
+export interface CycleCloseoutRunRecord {
+  id: string;
+  runType: 'monthly' | 'yearly';
+  cycleKey: string;
+  payrollId: string | null;
+  triggerSource: 'auto_payroll' | 'manual_confirm' | 'manual_run' | string;
+  status: string;
+  sweepMode: string;
+  sweptBankAmountMad: number;
+  sweptCashAmountMad: number;
+  totalSweptAmountMad: number;
+  recoveredCashAmountMad: number;
+  salaryDepositedMad: number;
+  destinationWalletId: string | null;
+  budgetsRolledCount: number;
+  nextPayrollId: string | null;
+  snapshotId: string | null;
+  summary: Record<string, any>;
+  executedAt: string;
 }
 
 

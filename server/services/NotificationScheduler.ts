@@ -1,5 +1,5 @@
 import cron from 'node-cron';
-import { db } from '../../src/db/index.js';
+import { db, ensureDatabaseSchema } from '../../src/db/index.js';
 import {
   debts,
   goals,
@@ -16,6 +16,7 @@ import { settingsService } from './SettingsService.js';
 import { decryptSecret } from './SecurityCrypto.js';
 import { investmentService } from './InvestmentService.js';
 import { coreAuditService } from './CoreAuditService.js';
+import { payrollService } from './PayrollService.js';
 
 const pushService = new PushService();
 const kpiService = new KpiService();
@@ -82,18 +83,43 @@ export class NotificationScheduler {
       }
     });
 
-    // Automated Drive Backup check run every 15 minutes
+    // Automated Drive Backup & Payday Closeout/Deposit check run every 15 minutes
     cron.schedule('*/15 * * * *', async () => {
       try {
         await this.processAutomatedBackups();
       } catch (error) {
         console.error('[NotificationScheduler] Error checking automated backups:', error);
       }
+      try {
+        await this.processAutoPayrolls();
+      } catch (error) {
+        console.error('[NotificationScheduler] Error processing automated payday closeouts:', error);
+      }
     });
+  }
+
+  async processAutoPayrolls() {
+    try {
+      await ensureDatabaseSchema();
+      const activeUsers = await db
+        .select({ id: users.id, status: users.status, emailVerifiedAt: users.emailVerifiedAt })
+        .from(users);
+
+      const now = new Date();
+      for (const user of activeUsers) {
+        if (user.status !== 'active' || !user.emailVerifiedAt) continue;
+        await payrollService.processDueAutoPayrolls(user.id, now).catch((err) => {
+          console.error(`[PayrollScheduler] Error processing auto-payroll for user ${user.id}:`, err);
+        });
+      }
+    } catch (err) {
+      console.error('[PayrollScheduler] Failed to query active users for auto-payrolls:', err);
+    }
   }
 
   async processAutomatedBackups() {
     try {
+      await ensureDatabaseSchema();
       const backupUsers = await db
         .select()
         .from(users)
@@ -140,6 +166,7 @@ export class NotificationScheduler {
   }
 
   async processNotifications() {
+    await ensureDatabaseSchema();
     const allPrefs = await db
       .select({
         prefs: notificationPreferences,

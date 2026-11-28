@@ -9,6 +9,7 @@ import { dashboardService } from '../../services/api/dashboardService';
 import { useAuth } from '../../context/AuthContext';
 import { useCommitmentOccurrences } from '../../hooks/useCommitmentOccurrences';
 import { buildPayrollConfirmPayload } from '../../lib/auditContracts';
+import { isVariableSubscription } from '../../lib/subscriptionCycles';
 
 type EventKind = 'income' | 'expense' | 'transfer' | 'debt' | 'payroll' | 'goal' | 'subscription' | 'dca' | 'investment' | 'occurrence';
 type CalendarEvent = {
@@ -43,7 +44,16 @@ interface FinancialCalendarTabProps {
   onCreatePayroll: (scheduledFor: string, amount: number, walletId?: string | null) => Promise<void>;
   onUpdatePayroll?: (id: string, payload: { scheduledFor?: string; amount?: number; walletId?: string | null }) => Promise<void>;
   onDeletePayroll: (id: string) => Promise<void>;
-  onPaySubscription?: (id: string, payload?: { walletId?: string; date?: string }) => Promise<any>;
+  onPaySubscription?: (
+    id: string,
+    payload?: {
+      walletId?: string;
+      date?: string;
+      amount?: number;
+      updateBaselineAmount?: boolean;
+      baselineUpdateMode?: 'keep' | 'exact' | 'rolling_avg';
+    }
+  ) => Promise<any>;
   onDataChange?: () => Promise<void> | void;
 }
 
@@ -66,6 +76,8 @@ export const FinancialCalendarTab: React.FC<FinancialCalendarTabProps> = ({
   const { token } = useAuth();
   const [activeSubTab, setActiveSubTab] = useState<'calendar' | 'cashflow'>('calendar');
   const [payingSubId, setPayingSubId] = useState<string | null>(null);
+  const [varPaySubId, setVarPaySubId] = useState<string | null>(null);
+  const [varPayAmount, setVarPayAmount] = useState<string>('');
   const today = dateKey(new Date());
   const now = new Date();
   const [ref, setRef] = useState({ year: now.getUTCFullYear(), month: now.getUTCMonth() });
@@ -959,6 +971,8 @@ export const FinancialCalendarTab: React.FC<FinancialCalendarTabProps> = ({
                   {selected.filter((event) => event.kind !== 'payroll').map((event) => {
                     if (event.kind === 'subscription' && event.subscription) {
                       const sub = event.subscription;
+                      const isVarBill = isVariableSubscription(sub);
+                      const isPromptingVar = varPaySubId === sub.id;
                       const linkedWallet = wallets.find((w) => w.id === sub.walletId) || wallets.find((w) => w.isMain) || wallets[0];
                       const isShort = linkedWallet && linkedWallet.balance < (event.amount || 0);
 
@@ -973,12 +987,12 @@ export const FinancialCalendarTab: React.FC<FinancialCalendarTabProps> = ({
                                 {sub.icon || '📱'}
                               </div>
                               <div className="min-w-0">
-                                <div className="flex items-center gap-2">
+                                <div className="flex items-center gap-2 flex-wrap">
                                   <h4 className="font-bold text-sm text-gray-900 dark:text-gray-100 truncate">
                                     {sub.name}
                                   </h4>
-                                  <span className="rounded-full bg-purple-100 dark:bg-purple-900/60 px-2 py-0.5 text-[10px] font-bold text-purple-700 dark:text-purple-300">
-                                    Recurring {sub.billingCycle}
+                                  <span className="text-[11px] font-medium text-purple-700 dark:text-purple-300">
+                                    {isVarBill ? `Variable · ${sub.billingCycle}` : `Recurring · ${sub.billingCycle}`}
                                   </span>
                                 </div>
                                 <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-gray-500 dark:text-gray-400">
@@ -989,7 +1003,7 @@ export const FinancialCalendarTab: React.FC<FinancialCalendarTabProps> = ({
                                     </span>
                                     {linkedWallet && (
                                       <span className={`text-[11px] font-semibold ${isShort ? 'text-rose-600 dark:text-rose-400 font-bold' : 'text-emerald-600 dark:text-emerald-400'}`}>
-                                        ({linkedWallet.balance.toFixed(2)} MAD bal {isShort ? '— ⚠️ Low Funds' : ''})
+                                        ({linkedWallet.balance.toFixed(2)} MAD bal {isShort ? '— Low Funds' : ''})
                                       </span>
                                     )}
                                   </div>
@@ -997,16 +1011,21 @@ export const FinancialCalendarTab: React.FC<FinancialCalendarTabProps> = ({
                               </div>
                             </div>
 
-                            <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0">
-                              <span className="font-bold text-base text-gray-900 dark:text-gray-100">
-                                −{event.amount?.toFixed(2)} MAD
+                            <div className="flex items-center justify-between sm:justify-end gap-2.5 shrink-0 flex-wrap">
+                              <span className="font-bold font-mono tabular-nums text-base text-gray-900 dark:text-gray-100">
+                                −{isVarBill ? '~' : ''}{event.amount?.toFixed(2)} MAD
                               </span>
-                              {onPaySubscription && (
+                              {onPaySubscription && !isPromptingVar && (
                                 <Button
                                   size="sm"
                                   disabled={payingSubId === sub.id}
                                   onClick={async (e) => {
                                     e.stopPropagation();
+                                    if (isVarBill) {
+                                      setVarPaySubId(sub.id);
+                                      setVarPayAmount((event.amount ?? parseFloat(sub.amount) ?? 0).toFixed(2));
+                                      return;
+                                    }
                                     setPayingSubId(sub.id);
                                     try {
                                       await onPaySubscription(sub.id, {
@@ -1023,8 +1042,56 @@ export const FinancialCalendarTab: React.FC<FinancialCalendarTabProps> = ({
                                   className="bg-purple-600 hover:bg-purple-700 text-white text-xs h-8 shadow-xs flex items-center gap-1"
                                 >
                                   <Zap className="h-3.5 w-3.5" />
-                                  <span>{payingSubId === sub.id ? 'Paying…' : 'Pay Now'}</span>
+                                  <span>{payingSubId === sub.id ? 'Paying…' : isVarBill ? 'Log Bill' : 'Pay Now'}</span>
                                 </Button>
+                              )}
+                              {onPaySubscription && isPromptingVar && (
+                                <div className="flex items-center gap-1.5">
+                                  <input
+                                    type="number"
+                                    step="0.01"
+                                    min="0.01"
+                                    value={varPayAmount}
+                                    onChange={(e) => setVarPayAmount(e.target.value)}
+                                    placeholder="Actual MAD"
+                                    className="w-24 h-8 rounded-lg border border-amber-400 dark:border-amber-700 bg-white dark:bg-gray-800 px-2 text-xs font-mono tabular-nums text-gray-900 dark:text-gray-100"
+                                  />
+                                  <Button
+                                    size="sm"
+                                    disabled={payingSubId === sub.id}
+                                    onClick={async (e) => {
+                                      e.stopPropagation();
+                                      const parsed = parseFloat(varPayAmount);
+                                      if (!Number.isFinite(parsed) || parsed <= 0) return;
+                                      setPayingSubId(sub.id);
+                                      try {
+                                        await onPaySubscription(sub.id, {
+                                          walletId: sub.walletId || linkedWallet?.id,
+                                          date: selectedDate,
+                                          amount: parsed,
+                                          baselineUpdateMode: sub.autoUpdateBaseline ? 'rolling_avg' : 'keep',
+                                        });
+                                        setVarPaySubId(null);
+                                        showNotice(`Logged variable bill ${sub.name} (${parsed.toFixed(2)} MAD) via ${linkedWallet?.name || 'wallet'}!`);
+                                      } catch (err: any) {
+                                        showNotice(err.message || 'Payment failed');
+                                      } finally {
+                                        setPayingSubId(null);
+                                      }
+                                    }}
+                                    className="bg-amber-600 hover:bg-amber-700 text-white text-xs h-8 px-2.5"
+                                  >
+                                    {payingSubId === sub.id ? '…' : 'Confirm'}
+                                  </Button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setVarPaySubId(null)}
+                                    className="p-1 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200"
+                                    title="Cancel"
+                                  >
+                                    <X className="h-3.5 w-3.5" />
+                                  </button>
+                                </div>
                               )}
                               <Button
                                 size="sm"

@@ -47,14 +47,15 @@ export class SubscriptionController {
 
   async logPayment(req: AuthRequest, res: Response) {
     try {
-      const { walletId, date, amount, updateBaselineAmount } = req.body || {};
+      const { walletId, date, amount, updateBaselineAmount, baselineUpdateMode } = req.body || {};
       const result = await subscriptionService.logSubscriptionPayment(
         req.dbUser.id,
         req.params.id,
         walletId,
         date,
         amount !== undefined && amount !== null ? Number(amount) : undefined,
-        Boolean(updateBaselineAmount)
+        Boolean(updateBaselineAmount),
+        baselineUpdateMode
       );
       res.status(200).json(result);
     } catch (e: any) {

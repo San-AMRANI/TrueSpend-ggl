@@ -65,7 +65,17 @@ export const dashboardService = {
     apiClient.put<Subscription>(`/api/subscriptions/${id}`, payload, token),
   deleteSubscription: (id: string, token: string | null) =>
     apiClient.delete<{ success: boolean }>(`/api/subscriptions/${id}`, token),
-  paySubscription: (id: string, payload: { walletId?: string; date?: string; amount?: number; updateBaselineAmount?: boolean }, token: string | null) =>
+  paySubscription: (
+    id: string,
+    payload: {
+      walletId?: string;
+      date?: string;
+      amount?: number;
+      updateBaselineAmount?: boolean;
+      baselineUpdateMode?: 'keep' | 'exact' | 'rolling_avg';
+    },
+    token: string | null
+  ) =>
     apiClient.post<{ subscription: Subscription; transaction: Transaction }>(`/api/subscriptions/${id}/pay`, payload, token),
   changeSubscriptionPlan: (id: string, payload: SubscriptionPlanChangePayload, token: string | null) =>
     apiClient.post<SubscriptionPlanChangeResult>(`/api/subscriptions/${id}/change-plan`, payload, token),
@@ -964,4 +974,42 @@ export const dashboardService = {
       createdResources: Array<{ kind: string; id: string; name: string }>;
       message: string;
     }>(`/api/templates/${templateId}/apply`, {}, token),
+
+  // Monthly & Yearly Cycle Closeout Automation
+  getCycleCloseoutSettings: (token: string | null) =>
+    apiClient.get<import('../../types').CycleAutomationSettings>(
+      '/api/cycle-closeout/settings',
+      token
+    ),
+  updateCycleCloseoutSettings: (
+    payload: Partial<import('../../types').CycleAutomationSettings>,
+    token: string | null
+  ) =>
+    apiClient.put<import('../../types').CycleAutomationSettings>(
+      '/api/cycle-closeout/settings',
+      payload,
+      token
+    ),
+  getCycleCloseoutRuns: (
+    token: string | null,
+    options?: { runType?: 'monthly' | 'yearly'; limit?: number }
+  ) => {
+    const params = new URLSearchParams();
+    if (options?.runType) params.set('runType', options.runType);
+    if (options?.limit) params.set('limit', String(options.limit));
+    const qs = params.toString();
+    return apiClient.get<{ runs: import('../../types').CycleCloseoutRunRecord[] }>(
+      `/api/cycle-closeout/runs${qs ? `?${qs}` : ''}`,
+      token
+    );
+  },
+  runYearlyCloseout: (
+    payload: { year?: number; forceRefresh?: boolean },
+    token: string | null
+  ) =>
+    apiClient.post<{ run: import('../../types').CycleCloseoutRunRecord }>(
+      '/api/cycle-closeout/run-yearly',
+      payload,
+      token
+    ),
 };

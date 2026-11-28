@@ -5,6 +5,7 @@ import {
   DashboardTab,
   Debt,
   ExternalWealthItem,
+  FinancialContext,
   FinancialIntegrityReport,
   FinancialReviewItem,
   Goal,
@@ -21,7 +22,6 @@ import { computeFourPillarBreakdown } from '../../lib/finance';
 import { getCurrentFinancialMonth } from '../../lib/financialMonth';
 import { useAuth } from '../../context/AuthContext';
 import { GettingStartedChecklist } from '../onboarding/GettingStartedChecklist';
-import { PaydayCycleCloseoutBanner } from './PaydayCycleCloseoutBanner';
 import {
   Banknote,
   ChevronDown,
@@ -53,6 +53,11 @@ const FinancialInsightModal = lazy(() =>
 );
 
 // Viewport-lazy lower overview bands (each chunks independently + avoids computing/rendering offscreen)
+const OverviewBandDataGameAndKpis = lazy(() =>
+  import('./overview/OverviewBandDataGameAndKpis').then((m) => ({
+    default: m.OverviewBandDataGameAndKpis,
+  })),
+);
 const OverviewBand2HealthAndCategories = lazy(() =>
   import('./overview/OverviewBand2HealthAndCategories').then((m) => ({
     default: m.OverviewBand2HealthAndCategories,
@@ -99,6 +104,7 @@ interface OverviewTabProps {
   budgets: CategoryBudget[];
   goals?: Goal[];
   subscriptions?: Subscription[];
+  contexts?: FinancialContext[];
   investmentsData?: InvestmentsData | null;
   initialOperationalRadar?: OperationalRadarPayload | null;
   isHydratingRadar?: boolean;
@@ -151,6 +157,7 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
   budgets,
   goals = [],
   subscriptions = [],
+  contexts = [],
   investmentsData = null,
   initialOperationalRadar = null,
   isHydratingRadar = false,
@@ -272,17 +279,6 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
       <GettingStartedChecklist
         onNavigateTab={setActiveTab}
         onRelaunchWizard={() => window.dispatchEvent(new CustomEvent('truespend:openOnboarding'))}
-      />
-
-      <PaydayCycleCloseoutBanner
-        kpis={kpis}
-        payrolls={payrolls}
-        budgets={budgets}
-        goals={goals}
-        wallets={kpis?.accounts || []}
-        transactions={transactions}
-        setActiveTab={setActiveTab}
-        onDataChange={onDataChange}
       />
 
       {!currentFm && (
@@ -698,6 +694,30 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
       </div>
 
       {/* ═════════════════════════════════════════════════════════════════════
+          BAND 1B — EXECUTIVE KPI MATRIX, FINANCIAL DATA GAME & CREATIVE CHARTS
+          ═════════════════════════════════════════════════════════════════════ */}
+      <ProgressiveSection
+        minHeight={420}
+        label="Executive KPI Matrix, Financial Data Game & Behavioral Charts"
+        render={() => (
+          <Suspense fallback={<BandSuspenseSkeleton heightClass="h-[420px]" />}>
+            <OverviewBandDataGameAndKpis
+              kpis={kpis}
+              transactions={transactions}
+              budgets={budgets}
+              payrolls={payrolls}
+              debts={debts}
+              goals={goals}
+              subscriptions={subscriptions}
+              investmentsData={investmentsData}
+              isPrivacyMode={isPrivacyMode}
+              setActiveTab={setActiveTab}
+            />
+          </Suspense>
+        )}
+      />
+
+      {/* ═════════════════════════════════════════════════════════════════════
           BAND 2 — CATEGORY PRESSURE, FORECAST SCENARIOS & FINANCIAL HEALTH
           ═════════════════════════════════════════════════════════════════════ */}
       <ProgressiveSection
@@ -816,6 +836,8 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
               budgets={budgets}
               payrolls={payrolls}
               goals={goals}
+              subscriptions={subscriptions}
+              contexts={contexts}
               investmentsData={investmentsData}
               isPrivacyMode={isPrivacyMode}
               setActiveTab={setActiveTab}

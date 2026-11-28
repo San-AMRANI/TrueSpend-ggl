@@ -8,6 +8,10 @@ export interface CreateSubscriptionParams {
   amount: string;
   currency?: string;
   billingCycle?: string;
+  billingType?: string;
+  minExpectedAmount?: string | null;
+  maxExpectedAmount?: string | null;
+  autoUpdateBaseline?: boolean;
   category?: string;
   walletId?: string | null;
   nextBillingDate?: Date | null;
