@@ -127,7 +127,16 @@ export const SettingsAutomationSection: React.FC<SettingsAutomationSectionProps>
 
   return (
     <div className="space-y-6">
-      {/* 1. Monthly & Yearly Payday Closeout */}
+      {/* 1. Bank Notification Auto-Logging Listener (Always visible on Android & Desktop) */}
+      <NotificationListenerCard
+        user={user}
+        token={token}
+        latestAndroidRelease={latestAndroidRelease}
+        onDataChange={onDataChange}
+        showToast={showToast}
+      />
+
+      {/* 2. Monthly & Yearly Payday Closeout */}
       <CycleAutomationSettingsCard
         wallets={wallets}
         goals={goals}

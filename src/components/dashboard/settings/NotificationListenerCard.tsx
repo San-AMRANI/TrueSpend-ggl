@@ -251,7 +251,7 @@ export const NotificationListenerCard: React.FC<NotificationListenerCardProps> =
     const now = new Date().toISOString();
     try {
       await bankNotificationCapture.saveRule({
-        id: crypto.randomUUID(),
+        id: typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : `rule-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
         enabled: true,
         packageName,
         appLabel,
@@ -732,7 +732,7 @@ export const NotificationListenerCard: React.FC<NotificationListenerCardProps> =
                         {rule.packageName}
                       </p>
                       <p className="text-xs text-gray-600 dark:text-gray-300">
-                        Keywords: {rule.keywords.join(', ')}
+                        Keywords: {(Array.isArray(rule.keywords) ? rule.keywords : []).join(', ')}
                       </p>
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
@@ -796,7 +796,7 @@ export const NotificationListenerCard: React.FC<NotificationListenerCardProps> =
                       )}
                     </div>
                     <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0 font-mono tabular-nums text-[11px]">
-                      {ev.receivedAt && (
+                      {ev.receivedAt && !Number.isNaN(new Date(ev.receivedAt).getTime()) && (
                         <span className="text-gray-400 dark:text-gray-500">
                           {new Date(ev.receivedAt).toLocaleTimeString([], {
                             hour: '2-digit',
