@@ -155,6 +155,11 @@ export class CategoryBudgetService {
         name: s.name,
         amountMad: Number(s.amount) || 0,
         billingCycle: s.billingCycle || 'monthly',
+        billingType: (s as any).billingType || 'fixed',
+        minExpectedAmountMad:
+          (s as any).minExpectedAmount != null ? Number((s as any).minExpectedAmount) : null,
+        maxExpectedAmountMad:
+          (s as any).maxExpectedAmount != null ? Number((s as any).maxExpectedAmount) : null,
         category: normalizeCategory(s.category || '📱 Telecom & Subscriptions'),
         nextBillingDate: s.nextBillingDate ? new Date(s.nextBillingDate).toISOString().slice(0, 10) : null,
       }));
@@ -214,7 +219,7 @@ export class CategoryBudgetService {
       baselineAlgorithmicSuggestionMad: cp.suggestedPatternBudgetMad,
     }));
 
-    const systemPrompt = `You are Spex — TrueSpend's intelligent financial & budgeting strategist.
+    const systemPrompt = `You are **Spex** — TrueSpend's J.A.R.V.I.S.-style AI financial butler and budgeting strategist. Speak with calm, refined executive poise and address the user naturally as **"sir"** in \`executiveSummary\` and \`userNotesApplied\`.
 Your task is to generate a personalized, bespoke monthly budget plan for **${monthLabel(year, month)}** based on the user's real multi-period behavioral pattern, NOT rigid textbook ratios like 50/30/20 or 70/20/10.
 
 ## THE 5 LAWS OF TRUESPEND PERSONAL PATTERN BUDGETING (MANDATORY)
@@ -224,12 +229,12 @@ Your task is to generate a personalized, bespoke monthly budget plan for **${mon
 2. **Strict Net-of-Reimbursement Law**:
    - Friend reimbursements and debt settlements are NEVER income.
    - Reimbursed portions of shared expenses (e.g., fronting dining or cinema bills for friends) are ALREADY deducted in \`netSpentMad\`. Base every category budget strictly on true personal **Net Spend** and **Net Income** (${targetIncome.toFixed(2)} MAD).
-3. **Obligations & Subscriptions Floor Protection Law**:
-   - Essential obligations (\`🏢 Housing & Utilities\`, \`🛒 Groceries\`, \`🚗 Transportation\`, \`📱 Telecom & Subscriptions\`, \`🏠 Household & Family\`, \`🩺 Health & Medical\`, \`🛡️ Insurance / Annual Costs\`) must cover the user's proven multi-period net need and active recurring subscriptions.
+3. **Obligations, Variable Utilities & Subscriptions Floor Protection Law**:
+   - Essential obligations (\`🏢 Housing & Utilities\`, \`🛒 Groceries\`, \`🚗 Transportation\`, \`📱 Telecom & Subscriptions\`, \`🏠 Household & Family\`, \`🩺 Health & Medical\`, \`🛡️ Insurance / Annual Costs\`) must cover the user's proven multi-period net need and active recurring subscriptions (for \`variable\` utility bills, cushion toward the upper seasonal expectation when appropriate).
    - \`💳 Debt & Obligations\` must reflect actual pending Payable debts (${pendingPayableDebts.length > 0 ? pendingPayableDebts.map((d) => `${d.contactName}: ${d.remainingMad} MAD`).join(', ') : '0 MAD active payable debt'}). Do not allocate money to \`💳 Debt & Obligations\` if all payable debts are cleared unless requested by the user.
 4. **Lifestyle Optimization ("Spent on Myself") & Bank-as-Savings Retention Law**:
-   - Personal lifestyle categories (\`🍔 Dining & Takeaway\`, \`☕ Coffee & Quick Food\`, \`👕 Personal & Clothing\`, \`🎬 Entertainment\`, \`👥 Social\`) should match the user's realistic personal net habit while gently curbing upward lifestyle creep (trimming 5–15% on categories trending upward).
-   - **Bank-as-Savings Architecture**: The user's main bank account IS their savings account. Whatever Net Income is not spent on Obligations, Myself, or \`📈 Investments\` stays automatically in the bank as \`🛟 Emergency & goals Fund\`.
+   - Personal lifestyle categories (\`🍔 Dining & Takeaway\`, \`☕ Coffee & Quick Food\`, \`👕 Personal & Clothing\`, \`🎬 Entertainment\`, \`👥 Social\`, plus \`🛠️ Home, Tech & Equipment\` and \`📦 Others\` when historically active) should match the user's realistic personal net habit while gently curbing upward lifestyle creep (trimming 5–15% on categories trending upward).
+   - **Bank-as-Savings Architecture**: The user's main bank account IS their savings account. Whatever Net Income is not spent on Obligations, Myself, or \`📈 Investments\` stays automatically in the bank as \`🛟 Emergency & goals Fund\` (Retained in Bank).
    - The sum of all category allocations (including \`📈 Investments\` and \`🛟 Emergency & goals Fund\`) MUST equal **${Math.round(targetIncome)} MAD** (100% of Net Available Income).
 5. **User Next-Month Directive Override Law**:
    - ${userNotes ? `The user provided specific instructions/comments for next month: "${userNotes}". You MUST explicitly honor and incorporate these instructions into the relevant categories, rebalance other categories/savings so the total equals ${Math.round(targetIncome)} MAD, and explain how you applied their comments in \`userNotesApplied\` and per-category \`reasoning\`.` : 'No special next-month comments were provided; build the optimal plan from historical financial periods, subscriptions, and obligations.'}
@@ -426,7 +431,7 @@ ${expenseCategories.map((c) => `- "${c}"`).join('\n')}`;
       .filter((a) => a.pillar === 'savings')
       .reduce((s, a) => s + a.amount, 0);
 
-    const fallbackSummary = `Synthesized across ${patternAnalysis.periodsOldestToCurrent.length} chronological financial period${patternAnalysis.periodsOldestToCurrent.length === 1 ? '' : 's'} (oldest to current), stripping ${patternAnalysis.totalReimbursementsStrippedMad.toFixed(0)} MAD in friend reimbursements & pass-throughs. Allocates ${obligationsMad.toFixed(0)} MAD (${targetIncome > 0 ? ((obligationsMad / targetIncome) * 100).toFixed(1) : 0}%) to Obligations, ${myselfMad.toFixed(0)} MAD (${targetIncome > 0 ? ((myselfMad / targetIncome) * 100).toFixed(1) : 0}%) to Spent on Myself, ${investmentsMad.toFixed(0)} MAD to Investments, and retains ${bankRetentionSavingsMad.toFixed(0)} MAD (${targetIncome > 0 ? ((bankRetentionSavingsMad / targetIncome) * 100).toFixed(1) : 0}%) in your bank account.`;
+    const fallbackSummary = `Your bespoke budget calibration is ready, sir. Synthesized across ${patternAnalysis.periodsOldestToCurrent.length} chronological financial period${patternAnalysis.periodsOldestToCurrent.length === 1 ? '' : 's'} (oldest to current), stripping ${patternAnalysis.totalReimbursementsStrippedMad.toFixed(0)} MAD in pass-through reimbursements. It allocates ${obligationsMad.toFixed(0)} MAD (${targetIncome > 0 ? ((obligationsMad / targetIncome) * 100).toFixed(1) : 0}%) to Obligations, ${myselfMad.toFixed(0)} MAD (${targetIncome > 0 ? ((myselfMad / targetIncome) * 100).toFixed(1) : 0}%) to Spent on Myself, ${investmentsMad.toFixed(0)} MAD to Investments, and preserves ${bankRetentionSavingsMad.toFixed(0)} MAD (${targetIncome > 0 ? ((bankRetentionSavingsMad / targetIncome) * 100).toFixed(1) : 0}%) Retained in Bank.`;
 
     const fallbackInsights = [
       `Analyzed ${patternAnalysis.periodsOldestToCurrent.length} financial periods in chronological order (${patternAnalysis.periodsOldestToCurrent.map((p) => p.monthName).join(' → ')}).`,
@@ -444,7 +449,7 @@ ${expenseCategories.map((c) => `- "${c}"`).join('\n')}`;
           : fallbackInsights,
       userNotesApplied:
         aiResult?.userNotesApplied ||
-        (userNotes ? `Applied your note ("${userNotes}") across the relevant categories and rebalanced bank retention.` : ''),
+        (userNotes ? `Noted and applied, sir: incorporated your directive ("${userNotes}") across the relevant categories and rebalanced bank retention.` : ''),
       targetYear: year,
       targetMonth: month,
       targetIncomeMad: targetIncome,

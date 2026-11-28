@@ -607,6 +607,17 @@ export async function executeApprovedAiActions(userId: string, actions: AiAction
           amount,
           currency: p.currency ? String(p.currency) : 'MAD',
           billingCycle: p.billingCycle ? String(p.billingCycle) : 'monthly',
+          billingType: p.billingType === 'variable' ? 'variable' : 'fixed',
+          minExpectedAmount:
+            p.minExpectedAmount !== undefined && p.minExpectedAmount !== null
+              ? Number(p.minExpectedAmount)
+              : null,
+          maxExpectedAmount:
+            p.maxExpectedAmount !== undefined && p.maxExpectedAmount !== null
+              ? Number(p.maxExpectedAmount)
+              : null,
+          autoUpdateBaseline:
+            p.autoUpdateBaseline !== undefined ? Boolean(p.autoUpdateBaseline) : undefined,
           category: p.category ? String(p.category) : '📱 Telecom & Subscriptions',
           walletId: p.walletId ? String(p.walletId) : null,
           nextBillingDate: p.nextBillingDate ? String(p.nextBillingDate) : null,
@@ -649,6 +660,24 @@ export async function executeApprovedAiActions(userId: string, actions: AiAction
           amount: p.amount !== undefined ? Number(p.amount) : undefined,
           currency: p.currency !== undefined ? String(p.currency) : undefined,
           billingCycle: p.billingCycle !== undefined ? String(p.billingCycle) : undefined,
+          billingType:
+            p.billingType === 'variable' || p.billingType === 'fixed'
+              ? p.billingType
+              : undefined,
+          minExpectedAmount:
+            p.minExpectedAmount !== undefined
+              ? p.minExpectedAmount !== null
+                ? Number(p.minExpectedAmount)
+                : null
+              : undefined,
+          maxExpectedAmount:
+            p.maxExpectedAmount !== undefined
+              ? p.maxExpectedAmount !== null
+                ? Number(p.maxExpectedAmount)
+                : null
+              : undefined,
+          autoUpdateBaseline:
+            p.autoUpdateBaseline !== undefined ? Boolean(p.autoUpdateBaseline) : undefined,
           category: p.category !== undefined ? String(p.category) : undefined,
           walletId: p.walletId !== undefined ? (p.walletId ? String(p.walletId) : null) : undefined,
           nextBillingDate:
