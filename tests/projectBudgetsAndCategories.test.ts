@@ -24,9 +24,10 @@ const makeTx = (overrides: Partial<Transaction> = {}): Transaction => ({
   contextId: overrides.contextId ?? null,
 });
 
-test('Home, Tech & Equipment is added as 17th canonical category without breaking existing 16', () => {
-  assert.equal(expenseCategories.length, 17);
+test('Home, Tech & Equipment and Others expand canonical categories to 18 without breaking existing 16', () => {
+  assert.equal(expenseCategories.length, 18);
   assert.ok(expenseCategories.includes('🛠️ Home, Tech & Equipment'));
+  assert.ok(expenseCategories.includes('📦 Others'));
 
   // All 16 original categories remain intact
   const legacyCategories = [

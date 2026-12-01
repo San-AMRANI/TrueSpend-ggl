@@ -1,39 +1,37 @@
 # Financial Calculation Contract
 
-## 1. Total Liquidity
-**Definition**: The total currently available liquid funds.
-**Calculation**: 
-`Bank Balance + Cash On Hand`
-*Note*: This represents the actual money available before any obligations are deducted.
+## 1. Total Liquidity & Account Reserves
+**Definition**: Combined balance of all non-credit wallets (`Bank + Cash + Savings + Investment`). Credit card & overdraft liability accounts (`accountSubtype` in `['CreditCard', 'Overdraft']`) are NEVER added to Total Liquidity; instead their negative/liability balances are tracked under liabilities and added to Pending Payables.
+- **Immediately Available Liquid Cash**: `Bank Balance + Cash On Hand`
+- **Emergency Buffer Reserve**: `Savings Wallet Total` if `Savings > 0`, otherwise the configured `userSettings.emergencyBuffer`.
+- **Protected Investment Reserve**: `Investment Wallet Total`
 
-## 2. Safe to Spend
-**Definition**: The true amount of money available for discretionary spending without jeopardizing financial stability, emergency savings, or investment capital.
-**Calculation**:
-`Total Liquidity - Emergency Buffer (Savings Wallets) - Investment Capital Reserve (Investment Wallets) - Pending Payables`
-*Note*: Just like Savings Wallets (Emergency Buffer) are protected from spending, Investment Wallets represent capital allocated to investments/brokerage and are strictly excluded from daily spending allowances and Safe to Spend calculations. Capital purchases (investments, stocks, crypto) are asset allocations and are excluded from monthly living expense totals.
+## 2. Safe to Spend & Daily Allowance
+**Definition**: The true discretionary balance available for spending before next payday without dipping into Emergency Buffer, Investment Capital, or pending obligations.
+- **Pending Payables**: Open `Payable` debt remaining balances + `creditCardLiabilityTotal`
+- **Safe to Spend**: `Total Liquidity - Emergency Buffer - Investment Reserve - Pending Payables`
+- **Daily Allowance**: `(max(0, Opening Liquidity - Opening Emergency Buffer - Opening Investment Reserve) + Today's Non-Reimbursement Income) / Days Until Payday` (0 if `daysUntilPayday === 0`).
 
 ## 3. Runway
-**Definition**: The number of days the user can sustain their current spending habits using their Safe to Spend amount.
-**Calculation**:
-`Safe to Spend / Average Daily Spend`
-where `Average Daily Spend = Monthly Expenses / Elapsed Days in current financial period`.
+**Definition**: The number of days the user can sustain their current living spending pace using Safe to Spend.
+- **Average Daily Spend**: `Monthly Living Expenses / Elapsed Days in current financial period`
+- **Runway**: `floor(Safe to Spend / Average Daily Spend)` (999 if `Average Daily Spend === 0` and `Safe to Spend > 0`, 0 if `Safe to Spend <= 0`).
 
 ## 4. End-of-Period Forecast
-**Definition**: The projected end-of-period liquidity based on current spending pace.
-**Calculation**:
-- **Expected**: `Total Liquidity - (Average Daily Spend * Days Remaining)`
-- **Best**: `Total Liquidity - (Average Daily Spend * 0.8 * Days Remaining)`
-- **Worst**: `Total Liquidity - (Average Daily Spend * 1.3 * Days Remaining)`
+**Definition**: Projected end-of-period liquidity distinguishing remaining fixed budgets from variable spending pace (`avgDailyVariableSpend = Monthly Variable Expenses / Elapsed Days`).
+- **Remaining Fixed Budget**: `max(0, Total Fixed Budget - Monthly Fixed Expenses)`
+- **Expected**: `Total Liquidity - Remaining Fixed Budget - (Avg Daily Variable Spend * Days Remaining)`
+- **Best**: `Total Liquidity - Remaining Fixed Budget - (Avg Daily Variable Spend * 0.7 * Days Remaining)`
+- **Worst**: `Total Liquidity - Remaining Fixed Budget - (Avg Daily Variable Spend * 1.5 * Days Remaining)`
 
-## 5. Financial Health Score
-**Definition**: A composite score (0-100) reflecting overall financial stability.
-**Factors**:
-- **Savings (20 pts)**: Rate of saving. `((Monthly Income - Monthly Expenses) / Monthly Income) * 100`.
-- **Emergency Buffer (20 pts)**: `Total Liquidity / (Emergency Buffer * 2)`. Max 20.
-- **Debt Load (15 pts)**: `Pending Payables / Monthly Income`. Lower ratio = higher score.
-- **Budget Control (15 pts)**: Adherence to total budget. `Spending Pace Percent` vs ideal pace.
-- **Runway (15 pts)**: `Runway Days / Days Until Payday`.
-- **Daily Discipline (15 pts)**: `Daily Usage Percent`. Below 100% is good.
+## 5. Financial Health Score (0–100)
+**Factors** (using `Reference Income = max(Salary, Monthly Income, 1)`):
+- **Cash Flow (20 pts)**: Retention rate `((Reference Income - Projected Total Expenses) / Reference Income) * 100`.
+- **Emergency Buffer (20 pts)**: `min(1, Emergency Buffer / max(Projected Total Expenses * 3, 5000)) * 20`.
+- **Debt Load (15 pts)**: `(1 - min(1, Pending Payables / Reference Income)) * 15`.
+- **Budget Control (15 pts)**: Variable spending pace (or total budget pace fallback) vs elapsed period ideal pace (10 pts neutral baseline if no budgets set).
+- **Runway (15 pts)**: `Runway Days / Days Until Payday` (>=1.0 => 15 pts).
+- **Daily Discipline (15 pts)**: `Daily Usage Percent` vs daily allowance (<=100% => 15 pts).
 
 ## 6. Goal Planning Metrics
 For each active goal:
@@ -42,4 +40,4 @@ For each active goal:
 - **Required monthly contribution**: `Remaining / max(1, Days remaining / 30.44)`.
 - **Required weekly contribution**: `Remaining / max(1, Days remaining / 7)`.
 
-These metrics are informational in v1 and do not reserve money from Safe to Spend until a future goal-aware budgeting decision is explicitly enabled.
+These metrics are informational and do not reserve money from Safe to Spend unless explicitly moved to a protected Savings wallet.

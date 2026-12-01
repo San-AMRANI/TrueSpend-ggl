@@ -5,6 +5,7 @@ import {
   getChatModels,
   resetModelCooldowns,
   getLiveVoiceCapabilities,
+  issueLiveVoiceTicketHandler,
   streamLiveVoiceTurnHandler,
 } from '../controllers/ChatController.js';
 import { approveAiActions, simulateAiActions } from '../controllers/AiActionController.js';
@@ -19,6 +20,7 @@ router.post('/actions', requireAuth, requireFeature('ai.basic'), approveAiAction
 router.post('/simulate-actions', requireAuth, requireFeature('ai.basic'), simulateAiActions as any);
 router.post('/tts', requireAuth, requireFeature('ai.basic'), speakAiText as any);
 router.get('/live-capabilities', requireAuth, requireFeature('ai.basic'), getLiveVoiceCapabilities as any);
+router.post('/live-ticket', requireAuth, requireFeature('ai.basic'), issueLiveVoiceTicketHandler as any);
 router.post('/live-turn', requireAuth, requireFeature('ai.basic'), streamLiveVoiceTurnHandler as any);
 
 export default router;

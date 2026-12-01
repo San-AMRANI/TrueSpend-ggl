@@ -1,6 +1,6 @@
 import { eq } from 'drizzle-orm';
 import { db } from '../../src/db/index.js';
-import { users, financialContexts } from '../../src/db/schema.js';
+import { users, financialContexts, investmentSettings, stockPositions } from '../../src/db/schema.js';
 import { transactionService } from './TransactionService.js';
 import { debtService } from './DebtService.js';
 import { settingsService } from './SettingsService.js';
@@ -13,6 +13,8 @@ import { subscriptionService } from './SubscriptionService.js';
 import { coreAuditService } from './CoreAuditService.js';
 import { resolveContextStatusFromDates } from '../controllers/ContextController.js';
 import { KpiService } from './KpiService.js';
+import { resolveUserPermissions } from './UserManagementService.js';
+import { hasFeatureAccess, normalizeExperienceTier } from '../../src/lib/entitlements.js';
 
 const kpiService = new KpiService();
 
@@ -141,7 +143,37 @@ export async function simulateAiActionsImpact(
     throw new Error('User not found for action simulation');
   }
 
-  const kpis = await kpiService.getKpisForUser(userRow);
+  const [kpis, fxRatesBundle, invSettingsRows, userPositions] = await Promise.all([
+    kpiService.getKpisForUser(userRow),
+    coreAuditService.getExchangeRates(userId),
+    db.select().from(investmentSettings).where(eq(investmentSettings.userId, userId)).limit(1),
+    db.select().from(stockPositions).where(eq(stockPositions.userId, userId)),
+  ]);
+  const invSettings = invSettingsRows[0];
+  const configuredUsdMadRate = Number(invSettings?.manualUsdMadRate || 0);
+  const ratesToMad = fxRatesBundle.ratesToMad || {};
+  const positionByTicker = new Map(
+    userPositions.map((pos) => [String(pos.ticker || '').toUpperCase(), pos])
+  );
+
+  const resolveOrderFxToMad = (tickerRaw: unknown, explicitCurrency?: unknown): number => {
+    const ticker = String(tickerRaw || '').toUpperCase().trim();
+    const matchedPos = positionByTicker.get(ticker);
+    const currency = String(
+      explicitCurrency ||
+        matchedPos?.currency ||
+        (ticker.endsWith('.CS') || ticker.endsWith(':CAS') ? 'MAD' : 'USD')
+    )
+      .toUpperCase()
+      .trim();
+
+    if (currency === 'MAD') return 1;
+    if (currency === 'USD' && Number.isFinite(configuredUsdMadRate) && configuredUsdMadRate > 0) {
+      return configuredUsdMadRate;
+    }
+    return ratesToMad[currency] || 1;
+  };
+
   const baselineSafeToSpend = Number(kpis.safeToSpend || 0);
   const baselineLiquidity = Number(kpis.totalLiquidity || 0);
   const daysUntilPayday = Math.max(1, Number(kpis.daysUntilPayday || 1));
@@ -185,9 +217,14 @@ export async function simulateAiActionsImpact(
         if (afterWalletBal !== undefined) afterWalletBal -= amt;
       }
     } else if (action.type === 'contribute_goal' || action.type === 'buy_stock') {
+      const fxRate = action.type === 'buy_stock' ? resolveOrderFxToMad(p.ticker, p.currency) : 1;
+      const matchedPos = action.type === 'buy_stock'
+        ? positionByTicker.get(String(p.ticker || '').toUpperCase().trim())
+        : undefined;
+      const unitPrice = Number(p.pricePerShare ?? matchedPos?.currentPrice ?? 100);
       const outlay =
         action.type === 'buy_stock'
-          ? Number(p.shares || 0) * Number(p.pricePerShare || 100) * 9.95
+          ? Number(p.shares || 0) * unitPrice * fxRate
           : amt;
       deltaSts = -outlay;
       deltaLiq = action.type === 'buy_stock' ? -outlay : 0;
@@ -196,7 +233,10 @@ export async function simulateAiActionsImpact(
       deltaSts = amt;
       if (afterWalletBal !== undefined) afterWalletBal += amt;
     } else if (action.type === 'sell_stock') {
-      const proceeds = Number(p.shares || 0) * Number(p.pricePerShare || 100) * 9.95;
+      const fxRate = resolveOrderFxToMad(p.ticker, p.currency);
+      const matchedPos = positionByTicker.get(String(p.ticker || '').toUpperCase().trim());
+      const unitPrice = Number(p.pricePerShare ?? matchedPos?.currentPrice ?? 100);
+      const proceeds = Number(p.shares || 0) * unitPrice * fxRate;
       deltaSts = proceeds;
       deltaLiq = proceeds;
       if (afterWalletBal !== undefined) afterWalletBal += proceeds;
@@ -317,9 +357,41 @@ export async function executeApprovedAiActions(userId: string, actions: AiAction
   const safe = sanitizeAiActions(actions);
   if (!safe.length) throw new Error('No valid actions to approve');
 
+  const [userRow] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
+  if (!userRow || userRow.status !== 'active') {
+    throw new Error('Account is not active for AI action execution.');
+  }
+  const role = userRow.role || 'member';
+  if (role === 'viewer') {
+    throw new Error('Read-Only Access: Viewer accounts cannot execute mutating financial actions.');
+  }
+  const permissions = resolveUserPermissions(role, userRow.permissions);
+  const experienceTier = normalizeExperienceTier(userRow.experienceTier);
+
   const results: unknown[] = [];
 
   for (const action of safe) {
+    if (
+      ['buy_stock', 'sell_stock', 'record_dividend', 'fund_investment_wallet'].includes(action.type) &&
+      (!permissions.canAccessInvestments || !hasFeatureAccess(experienceTier, 'investments'))
+    ) {
+      throw new Error(
+        'Permission Denied: Investment actions require Investment permissions and Advanced experience tier.'
+      );
+    }
+    if (action.type === 'create_wallet' && !permissions.canManageWallets) {
+      throw new Error('Permission Denied: Your role does not allow creating wallets.');
+    }
+    if (
+      (action.type === 'upsert_budget' || action.type === 'rollover_budgets') &&
+      !permissions.canManageBudgets
+    ) {
+      throw new Error('Permission Denied: Your role does not allow modifying category budgets.');
+    }
+    if (!permissions.canWriteTransactions && !['create_wallet', 'upsert_budget', 'rollover_budgets', 'update_settings'].includes(action.type)) {
+      throw new Error('Permission Denied: Your role does not allow writing financial transactions.');
+    }
+
     const p: any = { ...(action.parameters || {}) };
 
     if (action.type === 'create_transaction') {

@@ -12,6 +12,7 @@ import {
   invitationRedemptions,
 } from '../../src/db/schema.js';
 import { resolveUserPermissions } from './UserManagementService.js';
+import { invalidateAuthSessionCache, invalidateAuthUserCache } from './AuthSessionCache.js';
 import {
   getJwtSecret,
   getJwtKeyId,
@@ -963,6 +964,7 @@ export class AuthService {
             ? and(eq(authSessions.id, targetSessionId), eq(authSessions.userId, userId))
             : eq(authSessions.id, targetSessionId)
         );
+      invalidateAuthSessionCache(targetSessionId, userId || null);
     }
     return { success: true };
   }
@@ -972,6 +974,8 @@ export class AuthService {
       .update(authSessions)
       .set({ revokedAt: new Date() })
       .where(and(eq(authSessions.userId, userId), isNull(authSessions.revokedAt)));
+    invalidateAuthSessionCache(null, userId);
+    invalidateAuthUserCache(userId);
 
     await this.logSecurityEvent({
       userId,
@@ -1345,6 +1349,9 @@ export class AuthService {
         .where(and(eq(authSessions.userId, targetUser.id), isNull(authSessions.revokedAt)));
     });
 
+    invalidateAuthSessionCache(null, targetUser.id);
+    invalidateAuthUserCache(targetUser.id);
+
     await this.logSecurityEvent({
       userId: targetUser.id,
       eventType: 'PASSWORD_RESET_COMPLETED',
@@ -1425,6 +1432,9 @@ export class AuthService {
             : and(eq(authSessions.userId, user.id), isNull(authSessions.revokedAt))
         );
     });
+
+    invalidateAuthSessionCache(null, user.id);
+    invalidateAuthUserCache(user.id);
 
     await this.logSecurityEvent({
       userId: user.id,
@@ -1597,6 +1607,8 @@ export class AuthService {
     if (updated.length === 0) {
       throw new AuthError('Session not found.', 404, 'SESSION_NOT_FOUND');
     }
+
+    invalidateAuthSessionCache(sessionId, userId);
 
     await this.logSecurityEvent({
       userId,

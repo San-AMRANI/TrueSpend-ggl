@@ -30,7 +30,6 @@ export const wallets = pgTable('wallets', {
   index('wallets_user_id_idx').on(table.userId),
 ]);
 
-export const walletEnum = pgEnum('wallet_type', ['Bank', 'Cash', 'Savings', 'Investment']);
 export const accountTypeEnum = pgEnum('account_type', ['Bank', 'Cash', 'Savings', 'Credit']);
 export const debtTypeEnum = pgEnum('debt_type', ['Receivable', 'Payable']);
 export const debtStatusEnum = pgEnum('debt_status', ['Pending', 'Cleared']);

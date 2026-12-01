@@ -22,7 +22,6 @@ import {
   Search,
   Eye,
   EyeOff,
-  Palette,
   Check,
   Bell,
   CloudOff,
@@ -193,13 +192,13 @@ function AppContent() {
             isChatOnMobile ? 'hidden sm:flex' : ''
           }`}
         >
-          <div className="mx-auto w-full max-w-[1440px] flex items-center justify-between gap-3 min-w-0">
+          <div className="mx-auto w-full max-w-[1440px] flex items-center justify-between gap-2 sm:gap-3 min-w-0">
             {/* Zone 1: Brand (Mobile + Top Mode) OR Page Breadcrumb (Side Mode) */}
-            <div className="flex items-center gap-2.5 shrink-0 min-w-0">
+            <div className="flex items-center gap-2 sm:gap-2.5 min-w-0 flex-1 overflow-hidden">
               <button
                 type="button"
                 aria-label="Open menu"
-                className="md:hidden p-1.5 -ml-1 rounded-lg text-gray-600 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-gray-800 transition-colors cursor-pointer"
+                className="md:hidden p-1.5 -ml-1 rounded-lg text-gray-600 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-gray-800 transition-colors shrink-0 cursor-pointer"
                 onClick={() => setIsSidebarOpen(true)}
               >
                 <Menu className="h-5 w-5" />
@@ -208,24 +207,24 @@ function AppContent() {
               {desktopNavLayout === 'side' ? (
                 <>
                   {/* Mobile brand */}
-                  <div className="flex md:hidden items-center gap-2">
-                    <img src={appIconSrc} alt="TrueSpend Logo" className="h-7 w-7 shrink-0" />
-                    <span className="font-display text-base font-bold tracking-tight text-gray-900 dark:text-white whitespace-nowrap">
+                  <div className="flex md:hidden items-center gap-1.5 min-w-0">
+                    <img src={appIconSrc} alt="TrueSpend Logo" className="h-6 w-6 shrink-0" />
+                    <span className="font-display text-sm font-bold tracking-tight text-gray-900 dark:text-white whitespace-nowrap truncate">
                       TrueSpend
                     </span>
                   </div>
 
                   {/* Desktop contextual breadcrumb in Side Menu mode */}
-                  <div className="hidden md:flex items-center gap-2 min-w-0">
+                  <div className="hidden md:flex items-center gap-2 min-w-0 overflow-hidden">
                     {activeNavMeta && (
                       <>
-                        <span className="text-xs font-medium text-gray-400 dark:text-gray-500 whitespace-nowrap">
+                        <span className="text-xs font-medium text-gray-400 dark:text-gray-500 whitespace-nowrap truncate">
                           {activeNavMeta.groupLabel}
                         </span>
-                        <span className="text-gray-300 dark:text-gray-700">/</span>
-                        <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-gray-900 dark:text-white whitespace-nowrap">
+                        <span className="text-gray-300 dark:text-gray-700 shrink-0">/</span>
+                        <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-gray-900 dark:text-white whitespace-nowrap truncate">
                           <activeNavMeta.icon className="h-4 w-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
-                          <span>{activeNavMeta.label}</span>
+                          <span className="truncate">{activeNavMeta.label}</span>
                         </span>
                       </>
                     )}
@@ -235,10 +234,10 @@ function AppContent() {
                 <button
                   type="button"
                   onClick={() => handleSelectTab('overview')}
-                  className="flex items-center gap-2 shrink-0 cursor-pointer rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                  className="flex items-center gap-1.5 sm:gap-2 shrink-0 cursor-pointer rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
                 >
-                  <img src={appIconSrc} alt="TrueSpend Logo" className="h-7 w-7 sm:h-8 sm:w-8 shrink-0" />
-                  <span className="font-display text-base sm:text-lg font-bold tracking-tight text-gray-900 dark:text-white whitespace-nowrap">
+                  <img src={appIconSrc} alt="TrueSpend Logo" className="h-6 w-6 sm:h-8 sm:w-8 shrink-0" />
+                  <span className="font-display text-sm sm:text-lg font-bold tracking-tight text-gray-900 dark:text-white whitespace-nowrap">
                     TrueSpend
                   </span>
                 </button>
@@ -252,8 +251,8 @@ function AppContent() {
               </div>
             )}
 
-            {/* Zone 3: Right Utility Controls (Always shrink-0, spaced cleanly so never overridden) */}
-            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            {/* Zone 3: Right Utility Controls (Always fits cleanly without right-edge clipping) */}
+            <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
               {/* Quick Log & Financial Utilities Split Menu (Works in both Side and Top nav modes) */}
               <div className="relative flex items-center" ref={quickMenuRef}>
                 <div className="inline-flex items-center rounded-lg bg-indigo-600 shadow-2xs overflow-hidden">
@@ -266,7 +265,7 @@ function AppContent() {
                       );
                     }}
                     title="Quick Log Expense (N)"
-                    className="inline-flex items-center gap-1.5 pl-2.5 pr-2 py-1.5 text-white text-xs font-semibold hover:bg-indigo-700 transition-colors shrink-0 whitespace-nowrap cursor-pointer"
+                    className="inline-flex items-center gap-1.5 pl-2 pr-1.5 sm:pl-2.5 sm:pr-2 py-1.5 text-white text-xs font-semibold hover:bg-indigo-700 transition-colors shrink-0 whitespace-nowrap cursor-pointer"
                   >
                     <Plus className="h-3.5 w-3.5 shrink-0" />
                     <span className={desktopNavLayout === 'top' ? 'hidden xl:inline' : 'hidden sm:inline'}>
@@ -278,7 +277,7 @@ function AppContent() {
                     aria-label="Open quick actions menu"
                     aria-expanded={isQuickMenuOpen}
                     onClick={() => setIsQuickMenuOpen((prev) => !prev)}
-                    className="px-1.5 py-1.5 text-white/90 hover:text-white hover:bg-indigo-700 border-l border-indigo-500/70 transition-colors cursor-pointer"
+                    className="px-1 sm:px-1.5 py-1.5 text-white/90 hover:text-white hover:bg-indigo-700 border-l border-indigo-500/70 transition-colors cursor-pointer"
                     title="Log Income, Transfer, Smart Calculator & Calendar"
                   >
                     <ChevronDown
@@ -400,20 +399,20 @@ function AppContent() {
                     className="hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50/80 dark:bg-gray-800/80 hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-300 text-xs font-medium transition-colors shrink-0 whitespace-nowrap cursor-pointer"
                   >
                     <Calculator className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
-                    <span className="hidden xl:inline">Calculator</span>
+                    <span className="hidden 2xl:inline">Calculator</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => handleSelectTab('calendar')}
                     title="Financial Calendar & Payday Schedule"
-                    className={`hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors shrink-0 whitespace-nowrap cursor-pointer ${
+                    className={`hidden lg:inline-flex items-center gap-1.5 px-2 py-1.5 rounded-lg border text-xs font-medium transition-colors shrink-0 whitespace-nowrap cursor-pointer ${
                       activeTab === 'calendar'
                         ? 'border-indigo-300 dark:border-indigo-700 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300'
                         : 'border-gray-200 dark:border-gray-700 bg-gray-50/80 dark:bg-gray-800/80 hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-300'
                     }`}
                   >
                     <Calendar className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
-                    <span className="hidden xl:inline">Calendar</span>
+                    <span className="hidden 2xl:inline">Calendar</span>
                   </button>
                 </>
               )}
@@ -451,17 +450,17 @@ function AppContent() {
                     ? 'Switch to Top Navigation Bar'
                     : 'Switch to Side Navigation Menu'
                 }
-                className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50/80 dark:bg-gray-800/80 hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-300 text-xs font-medium transition-colors shrink-0 whitespace-nowrap cursor-pointer"
+                className="hidden md:inline-flex items-center gap-1.5 px-2 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50/80 dark:bg-gray-800/80 hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-300 text-xs font-medium transition-colors shrink-0 whitespace-nowrap cursor-pointer"
               >
                 {desktopNavLayout === 'side' ? (
                   <>
                     <PanelTop className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
-                    <span className="hidden xl:inline">Top Menu</span>
+                    <span className="hidden 2xl:inline">Top Menu</span>
                   </>
                 ) : (
                   <>
                     <PanelLeft className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
-                    <span className="hidden xl:inline">Side Menu</span>
+                    <span className="hidden 2xl:inline">Side Menu</span>
                   </>
                 )}
               </button>
@@ -470,15 +469,15 @@ function AppContent() {
               <div className="relative" ref={themeMenuRef}>
                 <button
                   type="button"
+                  aria-label={`Theme: ${activePreset.name}`}
                   onClick={() => setIsThemeMenuOpen((prev) => !prev)}
                   title={`Active Theme: ${activePreset.name}`}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50/80 dark:bg-gray-800/80 hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-300 text-xs font-medium transition-colors shrink-0 whitespace-nowrap cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-1.5 sm:px-2.5 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50/80 dark:bg-gray-800/80 hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-300 text-xs font-medium transition-colors shrink-0 whitespace-nowrap cursor-pointer"
                 >
                   <span
                     className="h-3 w-3 rounded-full border border-black/15 dark:border-white/20 shrink-0"
                     style={{ backgroundColor: activePreset.swatches.accent }}
                   />
-                  <Palette className="h-3.5 w-3.5 text-gray-500 dark:text-gray-400 sm:hidden shrink-0" />
                   <span
                     className={`hidden truncate max-w-[96px] ${
                       desktopNavLayout === 'top' ? '2xl:inline' : 'sm:inline'
@@ -563,6 +562,7 @@ function AppContent() {
               {/* Privacy Mode Toggle */}
               <button
                 type="button"
+                aria-label={isPrivacyMode ? 'Disable privacy mode' : 'Enable privacy mode'}
                 onClick={togglePrivacyMode}
                 aria-pressed={isPrivacyMode}
                 title={
@@ -570,7 +570,7 @@ function AppContent() {
                     ? 'Balances Hidden (Click to show amounts)'
                     : 'Hide Balances & Amounts (Privacy Mode)'
                 }
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors shrink-0 whitespace-nowrap cursor-pointer ${
+                className={`inline-flex items-center gap-1.5 px-1.5 sm:px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors shrink-0 whitespace-nowrap cursor-pointer ${
                   isPrivacyMode
                     ? 'border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/60'
                     : 'border-gray-200 dark:border-gray-700 bg-gray-50/80 dark:bg-gray-800/80 hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-300'
@@ -581,7 +581,7 @@ function AppContent() {
                     <EyeOff className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
                     <span
                       className={`hidden ${
-                        desktopNavLayout === 'top' ? '2xl:inline' : 'lg:inline'
+                        desktopNavLayout === 'top' ? '2xl:inline' : '2xl:inline'
                       }`}
                     >
                       Hidden
@@ -592,7 +592,7 @@ function AppContent() {
                     <Eye className="h-3.5 w-3.5 text-gray-500 dark:text-gray-400 shrink-0" />
                     <span
                       className={`hidden ${
-                        desktopNavLayout === 'top' ? '2xl:inline' : 'lg:inline'
+                        desktopNavLayout === 'top' ? '2xl:inline' : '2xl:inline'
                       }`}
                     >
                       Privacy
@@ -619,11 +619,12 @@ function AppContent() {
               {/* Alerts Bell */}
               <button
                 type="button"
+                aria-label={`Smart notifications${unreadNotifCount > 0 ? ` (${unreadNotifCount} unread)` : ''}`}
                 onClick={() =>
                   window.dispatchEvent(new CustomEvent('truespend:openNotifications'))
                 }
                 title="Smart Notifications & Financial Insights"
-                className="relative inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50/80 dark:bg-gray-800/80 hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-300 text-xs font-medium transition-colors shrink-0 whitespace-nowrap cursor-pointer"
+                className="relative inline-flex items-center gap-1 px-1.5 sm:px-2.5 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50/80 dark:bg-gray-800/80 hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-300 text-xs font-medium transition-colors shrink-0 whitespace-nowrap cursor-pointer"
               >
                 <Bell className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
                 <span
@@ -643,21 +644,18 @@ function AppContent() {
               {/* Search Command Palette Trigger */}
               <button
                 type="button"
+                aria-label="Open command search"
                 onClick={() =>
                   window.dispatchEvent(new CustomEvent('truespend:openCommandPalette'))
                 }
                 title="Universal Search & Command Palette (⌘K)"
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50/80 dark:bg-gray-800/80 hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-300 text-xs font-medium transition-colors shrink-0 whitespace-nowrap cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-1.5 sm:px-2.5 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50/80 dark:bg-gray-800/80 hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-300 text-xs font-medium transition-colors shrink-0 whitespace-nowrap cursor-pointer"
               >
                 <Search className="h-3.5 w-3.5 text-gray-400 shrink-0" />
-                <span
-                  className={`hidden text-gray-500 dark:text-gray-400 ${
-                    desktopNavLayout === 'top' ? '2xl:inline' : 'xl:inline'
-                  }`}
-                >
+                <span className="hidden 2xl:inline text-gray-500 dark:text-gray-400">
                   Search
                 </span>
-                <kbd className="px-1.5 py-0.5 text-[10px] font-mono bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded text-gray-500 dark:text-gray-400">
+                <kbd className="hidden sm:inline-block px-1.5 py-0.5 text-[10px] font-mono bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded text-gray-500 dark:text-gray-400">
                   ⌘K
                 </kbd>
               </button>

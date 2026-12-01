@@ -1,8 +1,8 @@
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import { db } from '../db/index.js';
-import { users } from '../db/schema.js';
+import { authSessions, users } from '../db/schema.js';
 import { resolveUserPermissions } from '../../server/services/UserManagementService.js';
 import { getJwtSecret, isOriginAllowed, isProductionEnv } from '../../server/services/SecurityCrypto.js';
 import {
@@ -38,16 +38,62 @@ function isPreVerificationAllowedPath(fullPath: string): boolean {
   );
 }
 
-const AUTH_USER_CACHE_TTL_MS = 8_000;
-const authUserCache = new Map<string, { user: any; expiresAt: number }>();
-const authUserInFlight = new Map<string, Promise<any | null>>();
+import {
+  AUTH_USER_CACHE_TTL_MS,
+  AUTH_SESSION_CACHE_TTL_MS,
+  authUserCache,
+  authUserInFlight,
+  activeSessionCache,
+  invalidateAuthUserCache,
+  invalidateAuthSessionCache,
+} from '../../server/services/AuthSessionCache.js';
 
-export function invalidateAuthUserCache(userId?: string) {
-  if (!userId) {
-    authUserCache.clear();
-    return;
+export { invalidateAuthUserCache, invalidateAuthSessionCache };
+
+async function isSessionActive(
+  userId: string,
+  sessionId: string,
+  bypassCache: boolean
+): Promise<boolean> {
+  const now = Date.now();
+  if (!bypassCache && process.env.NODE_ENV !== 'test') {
+    const cached = activeSessionCache.get(sessionId);
+    if (cached && cached.cacheExpiresAt > now) {
+      return cached.userId === userId && cached.sessionExpiresAt > now;
+    }
   }
-  authUserCache.delete(userId);
+
+  const [sessionRow] = await db
+    .select({
+      id: authSessions.id,
+      userId: authSessions.userId,
+      revokedAt: authSessions.revokedAt,
+      expiresAt: authSessions.expiresAt,
+    })
+    .from(authSessions)
+    .where(and(eq(authSessions.id, sessionId), eq(authSessions.userId, userId)))
+    .limit(1);
+
+  if (!sessionRow || sessionRow.revokedAt) {
+    activeSessionCache.delete(sessionId);
+    return false;
+  }
+
+  const sessionExpiresAt = new Date(sessionRow.expiresAt).getTime();
+  if (!Number.isFinite(sessionExpiresAt) || sessionExpiresAt <= now) {
+    activeSessionCache.delete(sessionId);
+    return false;
+  }
+
+  if (activeSessionCache.size > 1000) {
+    activeSessionCache.clear();
+  }
+  activeSessionCache.set(sessionId, {
+    userId,
+    sessionExpiresAt,
+    cacheExpiresAt: now + AUTH_SESSION_CACHE_TTL_MS,
+  });
+  return true;
 }
 
 async function loadAuthenticatedUser(userId: string, bypassCache: boolean): Promise<any | null> {
@@ -107,9 +153,13 @@ export const requireAuth = async (
       return res.status(401).json({ error: 'Unauthorized: Invalid session claims', code: 'UNAUTHORIZED' });
     }
 
-    // Only accept access tokens (or legacy tokens without tokenType for migration window)
+    // Only accept access tokens
     if (decodedToken.tokenType && decodedToken.tokenType !== 'access') {
       return res.status(401).json({ error: 'Unauthorized: Invalid token type', code: 'UNAUTHORIZED' });
+    }
+
+    if (!decodedToken.sessionId || typeof decodedToken.sessionId !== 'string') {
+      return res.status(401).json({ error: 'Unauthorized: Session claim missing', code: 'SESSION_REQUIRED' });
     }
 
     const fullReqPath = `${req.baseUrl || ''}${req.path || ''}`;
@@ -124,10 +174,21 @@ export const requireAuth = async (
       invalidateAuthUserCache(decodedToken.userId);
     }
 
-    const authenticatedUser = await loadAuthenticatedUser(
-      decodedToken.userId,
-      isMutatingOrIdentityEndpoint
-    );
+    const [sessionValid, authenticatedUser] = await Promise.all([
+      isSessionActive(
+        String(decodedToken.userId),
+        String(decodedToken.sessionId),
+        isMutatingOrIdentityEndpoint
+      ),
+      loadAuthenticatedUser(String(decodedToken.userId), isMutatingOrIdentityEndpoint),
+    ]);
+
+    if (!sessionValid) {
+      return res.status(401).json({
+        error: 'Session has been revoked or expired. Please sign in again.',
+        code: 'SESSION_REVOKED',
+      });
+    }
 
     if (!authenticatedUser) {
       return res.status(401).json({ error: 'Unauthorized: Account not found', code: 'UNAUTHORIZED' });

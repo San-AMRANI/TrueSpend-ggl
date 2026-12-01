@@ -1,16 +1,84 @@
+import crypto from 'crypto';
 import type { Server as HttpServer, IncomingMessage } from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
 import { LiveServerMessage, Modality } from '@google/genai';
 import jwt from 'jsonwebtoken';
+import { and, eq } from 'drizzle-orm';
 import { gemini, MODEL_LIVE, MODEL_LIVE_EXTENDED } from './GeminiClient.js';
 import { getJwtSecret } from './SecurityCrypto.js';
 import { compactLiveContext } from '../../src/lib/liveVoiceHelpers.js';
+import { db } from '../../src/db/index.js';
+import { authSessions, users } from '../../src/db/schema.js';
+import { hasFeatureAccess, normalizeExperienceTier } from '../../src/lib/entitlements.js';
+import { resolveUserPermissions } from './UserManagementService.js';
 
 export const LIVE_VOICE_OPTIONS = ['Zephyr', 'Puck', 'Kore', 'Fenrir', 'Charon'] as const;
 export type LiveVoiceName = (typeof LIVE_VOICE_OPTIONS)[number];
 
 const MAX_LIVE_CONTEXT_CHARS = 32_000;
+const LIVE_TICKET_TTL_MS = 60_000;
 let liveWebSocketGatewayActive = false;
+
+interface LiveVoiceTicketEntry {
+  userId: string;
+  sessionId: string | null;
+  experienceTier: string;
+  canUseAiChat: boolean;
+  expiresAt: number;
+}
+
+const liveVoiceTickets = new Map<string, LiveVoiceTicketEntry>();
+
+export function issueLiveVoiceTicket(params: {
+  userId: string;
+  sessionId?: string | null;
+  experienceTier?: string;
+  canUseAiChat?: boolean;
+  ttlMs?: number;
+}): { ticket: string; expiresInSeconds: number; expiresAt: number } {
+  const now = Date.now();
+  if (liveVoiceTickets.size > 500) {
+    for (const [k, v] of liveVoiceTickets.entries()) {
+      if (v.expiresAt <= now) {
+        liveVoiceTickets.delete(k);
+      }
+    }
+  }
+  const ttlMs = Math.max(1_000, params.ttlMs ?? LIVE_TICKET_TTL_MS);
+  const ticket = crypto.randomBytes(24).toString('base64url');
+  const expiresAt = now + ttlMs;
+  liveVoiceTickets.set(ticket, {
+    userId: params.userId,
+    sessionId: params.sessionId ?? null,
+    experienceTier: normalizeExperienceTier(params.experienceTier),
+    canUseAiChat: params.canUseAiChat !== false,
+    expiresAt,
+  });
+  return {
+    ticket,
+    expiresAt,
+    expiresInSeconds: Math.max(1, Math.round(ttlMs / 1000)),
+  };
+}
+
+export function consumeRawLiveVoiceTicket(ticket: string): LiveVoiceTicketEntry | null {
+  const clean = (ticket || '').trim();
+  if (!clean) return null;
+  const entry = liveVoiceTickets.get(clean);
+  // Single-use guarantee: delete immediately regardless of expiry
+  liveVoiceTickets.delete(clean);
+  if (!entry || entry.expiresAt <= Date.now()) {
+    return null;
+  }
+  if (!entry.canUseAiChat || !hasFeatureAccess(normalizeExperienceTier(entry.experienceTier), 'ai.basic')) {
+    return null;
+  }
+  return entry;
+}
+
+export function clearLiveVoiceTicketsForTests() {
+  liveVoiceTickets.clear();
+}
 
 export function isLiveWebSocketGatewayActive(): boolean {
   return liveWebSocketGatewayActive && !process.env.VERCEL;
@@ -42,20 +110,58 @@ You are speaking directly with the user in a live, natural voice conversation.
 ${serializedContext}`;
 }
 
-function verifySocketToken(req: IncomingMessage): { userId: string } | null {
+async function verifyActiveUserAndSession(
+  userId: string,
+  sessionId: string | null | undefined
+): Promise<boolean> {
+  if (!sessionId) return false;
+
+  const [sessionRow] = await db
+    .select()
+    .from(authSessions)
+    .where(and(eq(authSessions.id, sessionId), eq(authSessions.userId, userId)))
+    .limit(1);
+
+  if (!sessionRow || sessionRow.revokedAt || new Date(sessionRow.expiresAt).getTime() <= Date.now()) {
+    return false;
+  }
+
+  const [userRow] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
+  if (!userRow || userRow.status !== 'active' || !userRow.emailVerifiedAt) {
+    return false;
+  }
+
+  const perms = resolveUserPermissions(userRow.role || 'member', userRow.permissions);
+  const tier = normalizeExperienceTier(userRow.experienceTier);
+  return perms.canUseAiChat && hasFeatureAccess(tier, 'ai.basic');
+}
+
+async function verifySocketConnectionAuth(req: IncomingMessage): Promise<{ userId: string } | null> {
   try {
     const urlObj = new URL(req.url || '/api/live', 'http://localhost');
-    const queryToken = urlObj.searchParams.get('token');
+    const ticket = urlObj.searchParams.get('ticket');
+    if (ticket) {
+      const entry = consumeRawLiveVoiceTicket(ticket);
+      if (!entry) return null;
+      const validSession = await verifyActiveUserAndSession(entry.userId, entry.sessionId);
+      return validSession ? { userId: entry.userId } : null;
+    }
+
+    // Never accept long-lived bearer JWTs in WebSocket query strings; only Authorization headers
     const authHeader = req.headers.authorization;
     const headerToken =
       authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
-    const token = queryToken || headerToken;
-    if (!token) return null;
+    if (!headerToken) return null;
 
-    const decoded = jwt.verify(token, getJwtSecret()) as any;
-    if (!decoded?.userId) return null;
+    const decoded = jwt.verify(headerToken, getJwtSecret()) as any;
+    if (!decoded?.userId || !decoded?.sessionId) return null;
     if (decoded.tokenType && decoded.tokenType !== 'access') return null;
-    return { userId: String(decoded.userId) };
+
+    const validSession = await verifyActiveUserAndSession(
+      String(decoded.userId),
+      String(decoded.sessionId)
+    );
+    return validSession ? { userId: String(decoded.userId) } : null;
   } catch {
     return null;
   }
@@ -65,14 +171,14 @@ export function attachLiveVoiceGateway(server: HttpServer): WebSocketServer {
   const wss = new WebSocketServer({ noServer: true });
   liveWebSocketGatewayActive = true;
 
-  server.on('upgrade', (req, socket, head) => {
+  server.on('upgrade', async (req, socket, head) => {
     try {
       const urlObj = new URL(req.url || '/', 'http://localhost');
       if (urlObj.pathname !== '/api/live' && urlObj.pathname !== '/live') {
         return;
       }
 
-      const auth = verifySocketToken(req);
+      const auth = await verifySocketConnectionAuth(req);
       if (!auth) {
         socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
         socket.destroy();

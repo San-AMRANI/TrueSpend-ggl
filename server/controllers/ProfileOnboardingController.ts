@@ -21,7 +21,11 @@ import {
   exchangeRates,
   userAuditLogs,
 } from '../../src/db/schema.js';
-import { AuthRequest } from '../../src/middleware/auth.js';
+import {
+  AuthRequest,
+  invalidateAuthSessionCache,
+  invalidateAuthUserCache,
+} from '../../src/middleware/auth.js';
 import { authService, deriveDeviceLabel, REFRESH_COOKIE_NAME } from '../services/AuthService.js';
 import { onboardingService } from '../services/OnboardingService.js';
 import { templateService } from '../services/TemplateService.js';
@@ -232,6 +236,9 @@ export class ProfileOnboardingController {
           details: 'Account and financial ledger removed on user self-deletion request.',
         });
       });
+
+      invalidateAuthSessionCache(null, user.id);
+      invalidateAuthUserCache(user.id);
 
       await emailService
         .enqueueAndSend({

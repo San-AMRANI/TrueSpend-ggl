@@ -646,21 +646,23 @@ export const SpexCompanionPet: React.FC<SpexCompanionPetProps> = ({
   };
 
   // Minimized Dock Pill
-  if (mode === 'minimized') {
+  const shouldRenderCompactDock =
+    mode === 'minimized' || (!isMenuOpen && (!isDesktopViewport || activeTab === 'settings'));
+
+  if (shouldRenderCompactDock) {
     return (
       <button
         type="button"
         onClick={() => {
           updateMode('perched');
-          if (facts.length > 0) {
-            triggerRandomSignal(true);
-          } else {
-            triggerReaction(pulse.state, pulse.headline, 3400);
+          setIsMenuOpen(true);
+          if (facts.length > 0 && !menuSignalFact) {
+            triggerRandomSignal(false);
           }
         }}
-        style={{ left: `${sidebarSideOffsetPx}px` }}
-        className="fixed bottom-20 md:bottom-4 z-40 inline-flex items-center gap-1.5 rounded-full bg-white/95 dark:bg-gray-900/95 border border-gray-200 dark:border-gray-700 px-2.5 py-1.5 shadow-lg backdrop-blur-md hover:scale-105 transition-all group cursor-pointer"
+        className="fixed bottom-[4.75rem] right-3 md:bottom-4 md:right-5 z-40 inline-flex items-center gap-1.5 rounded-full bg-white/95 dark:bg-gray-900/95 border border-gray-200 dark:border-gray-700 px-2.5 py-1.5 shadow-lg backdrop-blur-md hover:scale-105 transition-all group cursor-pointer"
         title={pulse.headline}
+        aria-label="Open Spex AI companion"
       >
         <div className="relative">
           <SpexSprite state="idle" className="w-6 h-6" />
@@ -672,7 +674,7 @@ export const SpexCompanionPet: React.FC<SpexCompanionPetProps> = ({
             />
           )}
         </div>
-        <span className="text-[11px] font-bold text-gray-800 dark:text-gray-200 pr-1">
+        <span className="text-[11px] font-bold text-gray-800 dark:text-gray-200 pr-0.5">
           Spex AI
         </span>
       </button>

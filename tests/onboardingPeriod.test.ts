@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import {
   computeOnboardingPeriodDates,
   computeOnboardingPreviewMetrics,
   validateOnboardingSetup,
 } from '../src/lib/onboardingPeriod.js';
-import { ensureDatabaseSchema, db } from '../src/db/index.js';
+import { closeDatabase, ensureDatabaseSchema, db } from '../src/db/index.js';
 import { users, categoryBudgets } from '../src/db/schema.js';
 import { onboardingService } from '../server/services/OnboardingService.js';
 import { kpiService } from '../server/services/KpiService.js';
@@ -246,3 +246,8 @@ test('OnboardingService + KpiService + TemplateService calibrate active financia
   assert.equal(kpis.monthlyIncome, 0, 'Opening balances must never create fake income');
   assert.equal(kpis.salary, 12000);
 });
+
+after(async () => {
+  await closeDatabase();
+});
+

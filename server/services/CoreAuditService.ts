@@ -1033,51 +1033,74 @@ export class CoreAuditService {
       return updated;
     }
 
-    // Create transaction from unmatched statement row
+    // Create transaction from unmatched statement row atomically with double-entry journal & idempotency
+    if (row.matchStatus === 'confirmed_created' && row.linkedTransactionId) {
+      return row;
+    }
+
     const amtNum = Number(row.amount || 0);
     const txType: 'Income' | 'Expense' = amtNum >= 0 ? 'Income' : 'Expense';
     const absAmt = Math.abs(amtNum);
-    const { rate } = await this.resolveHistoricalRateToMad(userId, row.currency, row.rowDate);
-    const madAmount = Number((absAmt * rate).toFixed(2));
+    const idempKey = `stmt-row-${row.id}`;
 
-    const [createdTx] = await db
-      .insert(transactions)
-      .values({
+    return await db.transaction(async (txDb) => {
+      const { rate } = await this.resolveHistoricalRateToMad(userId, row.currency, row.rowDate, undefined, txDb);
+      const madAmount = Number((absAmt * rate).toFixed(2));
+
+      const existingTxRows = await txDb
+        .select()
+        .from(transactions)
+        .where(and(eq(transactions.userId, userId), eq(transactions.idempotencyKey, idempKey)))
+        .limit(1);
+
+      const createdTx =
+        existingTxRows[0] ||
+        (
+          await txDb
+            .insert(transactions)
+            .values({
+              userId,
+              walletId: row.walletId,
+              amount: String(madAmount),
+              nativeAmount: String(absAmt),
+              currency: row.currency || 'MAD',
+              exchangeRateUsed: String(rate),
+              fxSource: 'locked_at_posting',
+              idempotencyKey: idempKey,
+              type: txType,
+              category: decision.category || (txType === 'Income' ? '📥 Income' : '🧾 Bills & Utilities'),
+              notes: `[Statement Import] ${row.description}`,
+              createdAt: new Date(`${row.rowDate}T12:00:00.000Z`),
+            })
+            .returning()
+        )[0];
+
+      await this.postJournalEntryForTransaction(
         userId,
-        walletId: row.walletId,
-        amount: String(madAmount),
-        nativeAmount: String(absAmt),
-        currency: row.currency || 'MAD',
-        exchangeRateUsed: String(rate),
-        fxSource: 'locked_at_posting',
-        idempotencyKey: `stmt-row-${row.id}`,
-        type: txType,
-        category: decision.category || (txType === 'Income' ? '📥 Income' : '🧾 Bills & Utilities'),
-        notes: `[Statement Import] ${row.description}`,
-        createdAt: new Date(`${row.rowDate}T12:00:00.000Z`),
-      })
-      .returning();
+        createdTx,
+        {
+          idempotencyKey: `stmt-journal-${row.id}`,
+          memo: `Statement import posting: ${row.description}`,
+        },
+        txDb
+      );
 
-    await this.postJournalEntryForTransaction(userId, createdTx, {
-      idempotencyKey: `stmt-journal-${row.id}`,
-      memo: `Statement import posting: ${row.description}`,
+      const [updated] = await txDb
+        .update(statementImportRows)
+        .set({
+          matchStatus: 'confirmed_created',
+          linkedTransactionId: createdTx.id,
+        })
+        .where(eq(statementImportRows.id, rowId))
+        .returning();
+
+      await txDb
+        .update(wallets)
+        .set({ lastReconciledAt: new Date(), valuationStatus: 'verified' })
+        .where(and(eq(wallets.id, row.walletId), eq(wallets.userId, userId)));
+
+      return updated;
     });
-
-    const [updated] = await db
-      .update(statementImportRows)
-      .set({
-        matchStatus: 'confirmed_created',
-        linkedTransactionId: createdTx.id,
-      })
-      .where(eq(statementImportRows.id, rowId))
-      .returning();
-
-    await db
-      .update(wallets)
-      .set({ lastReconciledAt: new Date(), valuationStatus: 'verified' })
-      .where(eq(wallets.id, row.walletId));
-
-    return updated;
   }
 
   // ─── E. Persistent Financial Review Inbox ───────────────────────────────────
@@ -1152,7 +1175,7 @@ export class CoreAuditService {
           decisionNotes: decision.decisionNotes || null,
           updatedAt: new Date(),
         })
-        .where(eq(financialReviewItems.id, itemId))
+        .where(and(eq(financialReviewItems.id, itemId), eq(financialReviewItems.userId, userId)))
         .returning();
       return { item: updated, transaction: null };
     }
@@ -1168,63 +1191,97 @@ export class CoreAuditService {
           decisionNotes: decision.decisionNotes || 'Linked to existing transaction',
           updatedAt: new Date(),
         })
-        .where(eq(financialReviewItems.id, itemId))
+        .where(and(eq(financialReviewItems.id, itemId), eq(financialReviewItems.userId, userId)))
         .returning();
       return { item: updated, transaction: null };
     }
 
-    // Post as a verified transaction + balanced journal entry
-    const userWallets = await db.select().from(wallets).where(eq(wallets.userId, userId));
-    const targetWalletId =
-      decision.walletId ||
-      item.walletId ||
-      userWallets.find((w) => w.isMain)?.id ||
-      userWallets[0]?.id ||
-      null;
+    // Idempotency: if already posted atomically, return existing linked transaction
+    if (item.status === 'Posted' && item.linkedTransactionId) {
+      const [existingLinkedTx] = await db
+        .select()
+        .from(transactions)
+        .where(and(eq(transactions.id, item.linkedTransactionId), eq(transactions.userId, userId)))
+        .limit(1);
+      if (existingLinkedTx) {
+        return { item, transaction: existingLinkedTx };
+      }
+    }
 
+    const idempKey = `review-item-${item.id}`;
     const nativeAmt = Number(decision.amount ?? item.parsedAmount ?? 0);
-    const { rate } = await this.resolveHistoricalRateToMad(
-      userId,
-      item.parsedCurrency,
-      item.parsedDate
-    );
-    const madAmt = Number((nativeAmt * rate).toFixed(2));
 
-    const [createdTx] = await db
-      .insert(transactions)
-      .values({
+    // Post as a verified transaction + balanced journal entry inside one atomic DB transaction
+    return await db.transaction(async (txDb) => {
+      const userWallets = await txDb.select().from(wallets).where(eq(wallets.userId, userId));
+      const targetWalletId =
+        decision.walletId ||
+        item.walletId ||
+        userWallets.find((w) => w.isMain)?.id ||
+        userWallets[0]?.id ||
+        null;
+
+      const { rate } = await this.resolveHistoricalRateToMad(
         userId,
-        walletId: targetWalletId,
-        amount: String(madAmt),
-        nativeAmount: String(nativeAmt),
-        currency: item.parsedCurrency || 'MAD',
-        exchangeRateUsed: String(rate),
-        fxSource: 'locked_at_posting',
-        idempotencyKey: `review-item-${item.id}`,
-        type: (item.parsedType as any) || 'Expense',
-        category: decision.category || item.parsedCategory || '🛒 Groceries',
-        notes: decision.description || item.parsedDescription,
-        createdAt: new Date(`${item.parsedDate}T12:00:00.000Z`),
-      })
-      .returning();
+        item.parsedCurrency,
+        item.parsedDate,
+        undefined,
+        txDb
+      );
+      const madAmt = Number((nativeAmt * rate).toFixed(2));
 
-    await this.postJournalEntryForTransaction(userId, createdTx, {
-      idempotencyKey: `review-journal-${item.id}`,
-      memo: `Review Inbox approved: ${item.parsedDescription}`,
+      const existingTxRows = await txDb
+        .select()
+        .from(transactions)
+        .where(and(eq(transactions.userId, userId), eq(transactions.idempotencyKey, idempKey)))
+        .limit(1);
+
+      const createdTx =
+        existingTxRows[0] ||
+        (
+          await txDb
+            .insert(transactions)
+            .values({
+              userId,
+              walletId: targetWalletId,
+              amount: String(madAmt),
+              nativeAmount: String(nativeAmt),
+              currency: item.parsedCurrency || 'MAD',
+              exchangeRateUsed: String(rate),
+              fxSource: 'locked_at_posting',
+              idempotencyKey: idempKey,
+              type: (item.parsedType as any) || 'Expense',
+              category: decision.category || item.parsedCategory || '🛒 Groceries',
+              notes: decision.description || item.parsedDescription,
+              createdAt: new Date(`${item.parsedDate}T12:00:00.000Z`),
+            })
+            .returning()
+        )[0];
+
+      await this.postJournalEntryForTransaction(
+        userId,
+        createdTx,
+        {
+          idempotencyKey: `review-journal-${item.id}`,
+          memo: `Review Inbox approved: ${item.parsedDescription}`,
+          preloadedWallets: userWallets,
+        },
+        txDb
+      );
+
+      const [updated] = await txDb
+        .update(financialReviewItems)
+        .set({
+          status: 'Posted',
+          linkedTransactionId: createdTx.id,
+          decisionNotes: decision.decisionNotes || 'Confirmed and posted to ledger',
+          updatedAt: new Date(),
+        })
+        .where(and(eq(financialReviewItems.id, itemId), eq(financialReviewItems.userId, userId)))
+        .returning();
+
+      return { item: updated, transaction: createdTx };
     });
-
-    const [updated] = await db
-      .update(financialReviewItems)
-      .set({
-        status: 'Posted',
-        linkedTransactionId: createdTx.id,
-        decisionNotes: decision.decisionNotes || 'Confirmed and posted to ledger',
-        updatedAt: new Date(),
-      })
-      .where(eq(financialReviewItems.id, itemId))
-      .returning();
-
-    return { item: updated, transaction: createdTx };
   }
 
   // ─── F. Complete Commitment Scheduling, Amortization & Atomic Settlement ────

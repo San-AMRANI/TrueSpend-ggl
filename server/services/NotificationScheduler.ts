@@ -21,43 +21,90 @@ import { payrollService } from './PayrollService.js';
 const pushService = new PushService();
 const kpiService = new KpiService();
 
+export function getZonedDateAndTimeParts(
+  now: Date,
+  timeZone?: string | null
+): { dateString: string; timeString: string } {
+  const safeTz = timeZone || 'Africa/Casablanca';
+  let resolvedTz = safeTz;
+  try {
+    Intl.DateTimeFormat('en-US', { timeZone: resolvedTz });
+  } catch {
+    resolvedTz = 'Africa/Casablanca';
+  }
+
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: resolvedTz,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(now);
+
+  const byType = new Map(parts.map((p) => [p.type, p.value]));
+  const year = byType.get('year') || String(now.getUTCFullYear());
+  const month = byType.get('month') || String(now.getUTCMonth() + 1).padStart(2, '0');
+  const day = byType.get('day') || String(now.getUTCDate()).padStart(2, '0');
+  const hour = (byType.get('hour') || '00').padStart(2, '0');
+  const minute = (byType.get('minute') || '00').padStart(2, '0');
+
+  return {
+    dateString: `${year}-${month}-${day}`,
+    timeString: `${hour}:${minute}`,
+  };
+}
+
 function projectNextBillingDate(
   rawNextBillingDate: string | Date,
   billingCycle: string,
-  now: Date
+  referenceDateStr: string
 ): { nextDateStr: string; diffDays: number } {
-  const todayMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const parsed = new Date(rawNextBillingDate);
-  if (Number.isNaN(parsed.getTime())) {
+  const [refY, refM, refD] = referenceDateStr.split('-').map(Number);
+  const todayMidnight = new Date(Date.UTC(refY, (refM || 1) - 1, refD || 1));
+
+  const parsedStr =
+    typeof rawNextBillingDate === 'string'
+      ? rawNextBillingDate.slice(0, 10)
+      : rawNextBillingDate instanceof Date && !Number.isNaN(rawNextBillingDate.getTime())
+      ? rawNextBillingDate.toISOString().slice(0, 10)
+      : '';
+
+  const isoMatch = parsedStr.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  const candidate = isoMatch
+    ? new Date(Date.UTC(Number(isoMatch[1]), Number(isoMatch[2]) - 1, Number(isoMatch[3])))
+    : new Date(rawNextBillingDate);
+
+  if (Number.isNaN(candidate.getTime())) {
     return { nextDateStr: String(rawNextBillingDate), diffDays: 999 };
   }
 
-  const candidate = new Date(parsed.getFullYear(), parsed.getMonth(), parsed.getDate());
   let guard = 0;
   while (candidate < todayMidnight && guard < 240) {
     guard++;
     switch (billingCycle) {
       case 'weekly':
-        candidate.setDate(candidate.getDate() + 7);
+        candidate.setUTCDate(candidate.getUTCDate() + 7);
         break;
       case 'biweekly':
-        candidate.setDate(candidate.getDate() + 14);
+        candidate.setUTCDate(candidate.getUTCDate() + 14);
         break;
       case 'every_2_months':
-        candidate.setMonth(candidate.getMonth() + 2);
+        candidate.setUTCMonth(candidate.getUTCMonth() + 2);
         break;
       case 'quarterly':
-        candidate.setMonth(candidate.getMonth() + 3);
+        candidate.setUTCMonth(candidate.getUTCMonth() + 3);
         break;
       case 'every_6_months':
-        candidate.setMonth(candidate.getMonth() + 6);
+        candidate.setUTCMonth(candidate.getUTCMonth() + 6);
         break;
       case 'yearly':
-        candidate.setFullYear(candidate.getFullYear() + 1);
+        candidate.setUTCFullYear(candidate.getUTCFullYear() + 1);
         break;
       case 'monthly':
       default:
-        candidate.setMonth(candidate.getMonth() + 1);
+        candidate.setUTCMonth(candidate.getUTCMonth() + 1);
         break;
     }
   }
@@ -65,10 +112,10 @@ function projectNextBillingDate(
   const diffDays = Math.round(
     (candidate.getTime() - todayMidnight.getTime()) / (1000 * 60 * 60 * 24)
   );
-  const nextDateStr = `${candidate.getFullYear()}-${String(candidate.getMonth() + 1).padStart(
+  const nextDateStr = `${candidate.getUTCFullYear()}-${String(candidate.getUTCMonth() + 1).padStart(
     2,
     '0'
-  )}-${String(candidate.getDate()).padStart(2, '0')}`;
+  )}-${String(candidate.getUTCDate()).padStart(2, '0')}`;
   return { nextDateStr, diffDays };
 }
 
@@ -181,12 +228,10 @@ export class NotificationScheduler {
         continue;
       }
       const now = new Date();
-      const userTime = new Intl.DateTimeFormat('en-US', {
-        timeZone: prefs.timezone || 'Africa/Casablanca',
-        hour: '2-digit',
-        minute: '2-digit',
-        hour12: false,
-      }).format(now);
+      const { dateString: todayString, timeString: userTime } = getZonedDateAndTimeParts(
+        now,
+        prefs.timezone || user.timezone || 'Africa/Casablanca'
+      );
 
       // Multi-window schedule so users receive diverse notifications throughout the day
       const activeWindows = new Set([
@@ -206,7 +251,6 @@ export class NotificationScheduler {
         continue;
       }
 
-      const todayString = now.toISOString().split('T')[0];
       const candidates: Array<{
         type: string;
         payload: { title: string; body: string; url: string };
@@ -232,7 +276,7 @@ export class NotificationScheduler {
             const { nextDateStr, diffDays } = projectNextBillingDate(
               s.nextBillingDate,
               s.billingCycle || 'monthly',
-              now
+              todayString
             );
             const nameLower = s.name.toLowerCase();
             const paidRecently = userTx.some((tx) => {
@@ -288,10 +332,15 @@ export class NotificationScheduler {
         }
 
         // Future Scheduled Payrolls on Calendar
+        const [todayY, todayM, todayD] = todayString.split('-').map(Number);
+        const todayMidnightMs = Date.UTC(todayY, (todayM || 1) - 1, todayD || 1);
         for (const pr of userPayrolls) {
-          const diffDays = Math.ceil(
-            (new Date(pr.scheduledFor).getTime() - now.getTime()) / (1000 * 60 * 60 * 24)
-          );
+          const prIso = String(pr.scheduledFor).slice(0, 10);
+          const prMatch = prIso.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+          const prMs = prMatch
+            ? Date.UTC(Number(prMatch[1]), Number(prMatch[2]) - 1, Number(prMatch[3]))
+            : new Date(pr.scheduledFor).getTime();
+          const diffDays = Math.round((prMs - todayMidnightMs) / (1000 * 60 * 60 * 24));
           if (diffDays >= 0 && diffDays <= 14) {
             const amt = parseFloat(pr.amount as any) || 0;
             candidates.push({

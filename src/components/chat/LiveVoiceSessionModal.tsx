@@ -850,8 +850,31 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
         transportModeRef.current = 'websocket';
         setTransportMode('websocket');
 
+        let wsTicket: string | null = null;
+        try {
+          const ticketResp = await apiClient.post<{ ticket?: string }>(
+            '/api/chat/live-ticket',
+            {},
+            freshToken,
+          );
+          wsTicket = ticketResp?.ticket || null;
+        } catch {
+          wsTicket = null;
+        }
+        if (attemptIdRef.current !== myAttemptId) return;
+
+        if (!wsTicket) {
+          if (capabilities?.sseVoiceSupported ?? true) {
+            activateSseTransport(myAttemptId);
+            return;
+          }
+          setErrorMessage('Unable to obtain a secure voice stream ticket. Please try again.');
+          setStatus('error');
+          return;
+        }
+
         const wsPath = capabilities?.wsPath || '/api/live';
-        const wsUrl = getWebSocketUrl(wsPath, freshToken);
+        const wsUrl = getWebSocketUrl(wsPath, wsTicket, 'ticket');
         const ws = new WebSocket(wsUrl);
         wsRef.current = ws;
 

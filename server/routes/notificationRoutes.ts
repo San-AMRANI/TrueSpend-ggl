@@ -3,26 +3,15 @@ import { requireAuth } from '../../src/middleware/auth.js';
 import { db } from '../../src/db/index.js';
 import { pushSubscriptions, users } from '../../src/db/schema.js';
 import { eq } from 'drizzle-orm';
-import fs from 'fs';
-import path from 'path';
 
 const router = Router();
 
-const DEFAULT_VAPID_PUBLIC_KEY = process.env.VAPID_PUBLIC_KEY || "BIXycWxFWx7kuDCs_KgY0aO8jmLfOy6s1ycy6zOaDWI9M5IcpCpytR5F_Swh2MJndTUyEWItJ_7zqbv1JUe9CKs";
-
-router.get('/notifications/vapid-public-key', requireAuth, (req, res) => {
-  try {
-    const vapidPath = path.join(process.cwd(), 'server', 'vapid.json');
-    if (fs.existsSync(vapidPath)) {
-      const keys = JSON.parse(fs.readFileSync(vapidPath, 'utf8'));
-      if (keys.publicKey) {
-        return res.send(keys.publicKey);
-      }
-    }
-  } catch (e) {
-    // Ignore and fallback
+router.get('/notifications/vapid-public-key', requireAuth, (_req, res) => {
+  const publicKey = process.env.VAPID_PUBLIC_KEY || '';
+  if (!publicKey) {
+    return res.status(503).json({ error: 'Push notifications are not configured on this server.' });
   }
-  res.send(DEFAULT_VAPID_PUBLIC_KEY);
+  return res.json({ publicKey });
 });
 
 

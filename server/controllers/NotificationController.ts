@@ -36,11 +36,15 @@ export class NotificationController {
 
   async unsubscribe(req: Request, res: Response) {
     try {
+      const userId = (req as any).dbUser?.id || (req as any).user?.id;
+      if (!userId) {
+        return res.status(401).json({ error: 'Unauthorized' });
+      }
       const { endpoint } = req.body;
-      if (!endpoint) {
+      if (!endpoint || typeof endpoint !== 'string') {
         return res.status(400).json({ error: 'Missing endpoint' });
       }
-      await pushService.deleteSubscription(endpoint);
+      await pushService.deleteSubscription(endpoint, userId);
       res.status(200).json({ message: 'Subscription removed' });
     } catch (error) {
       console.error('Error removing subscription:', error);
