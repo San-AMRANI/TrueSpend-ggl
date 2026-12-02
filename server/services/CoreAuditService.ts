@@ -1406,6 +1406,86 @@ export class CoreAuditService {
     }
   }
 
+  /**
+   * Cleans stale pending (`scheduled` / `overdue`) commitment occurrences for a single
+   * subscription after create/update/plan-change/payment/delete, optionally marking the
+   * paid cycle occurrence as `completed`, then forces an immediate horizon resync.
+   */
+  async reconcileSubscriptionOccurrences(
+    userId: string,
+    subscriptionId: string,
+    options?: {
+      settledDate?: string;
+      linkedTransactionId?: string;
+      paidAmount?: number;
+    }
+  ) {
+    const pendingOccs = await db
+      .select()
+      .from(commitmentOccurrences)
+      .where(
+        and(
+          eq(commitmentOccurrences.userId, userId),
+          eq(commitmentOccurrences.sourceType, 'subscription'),
+          eq(commitmentOccurrences.sourceId, subscriptionId),
+          inArray(commitmentOccurrences.status, ['scheduled', 'overdue'])
+        )
+      );
+
+    if (options?.settledDate && options?.linkedTransactionId && pendingOccs.length > 0) {
+      const sortedPending = [...pendingOccs].sort((a, b) =>
+        a.expectedDate.localeCompare(b.expectedDate)
+      );
+      const targetOcc =
+        sortedPending.find((o) => o.expectedDate === options.settledDate) ||
+        sortedPending[0];
+      if (targetOcc) {
+        const expectedAmt = Number(targetOcc.expectedAmount || 0);
+        const paidAmt = Number(options.paidAmount ?? expectedAmt);
+        const variance = Number((paidAmt - expectedAmt).toFixed(2));
+        await db
+          .update(commitmentOccurrences)
+          .set({
+            status: 'completed',
+            actualDate: options.settledDate,
+            actualAmount: String(paidAmt),
+            paidAmount: String(paidAmt),
+            varianceAmount: String(variance),
+            linkedTransactionId: options.linkedTransactionId,
+            updatedAt: new Date(),
+          })
+          .where(eq(commitmentOccurrences.id, targetOcc.id));
+      }
+      const remainingIds = pendingOccs
+        .filter((o) => o.id !== targetOcc?.id)
+        .map((o) => o.id);
+      if (remainingIds.length > 0) {
+        await db
+          .delete(commitmentOccurrences)
+          .where(
+            and(
+              eq(commitmentOccurrences.userId, userId),
+              inArray(commitmentOccurrences.id, remainingIds)
+            )
+          );
+      }
+    } else if (pendingOccs.length > 0) {
+      await db
+        .delete(commitmentOccurrences)
+        .where(
+          and(
+            eq(commitmentOccurrences.userId, userId),
+            eq(commitmentOccurrences.sourceType, 'subscription'),
+            eq(commitmentOccurrences.sourceId, subscriptionId),
+            inArray(commitmentOccurrences.status, ['scheduled', 'overdue'])
+          )
+        );
+    }
+
+    this.invalidateCommitmentSync(userId);
+    return this.syncAndGetCommitmentOccurrences(userId, 90, { forceSync: true });
+  }
+
   async syncAndGetCommitmentOccurrences(
     userId: string,
     horizonDays = 90,
@@ -1433,7 +1513,70 @@ export class CoreAuditService {
     const debtMap = new Map(userDebts.map((d) => [d.id, d]));
     const payrollMap = new Map(userPayrolls.map((p) => [p.id, p]));
 
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const horizonEnd = new Date(Date.now() + Math.max(7, horizonDays) * 86400000);
+    const rowsToInsert: Array<typeof commitmentOccurrences.$inferInsert> = [];
+
+    // 1. Precompute desired rolling horizon of active & planned subscription occurrences
+    const desiredSubOccurrences = new Map<
+      string,
+      {
+        subId: string;
+        expectedDate: string;
+        title: string;
+        expectedAmount: string;
+        currency: string;
+        status: 'scheduled' | 'overdue';
+      }
+    >();
+
+    for (const sub of userSubs) {
+      if (sub.status !== 'active' && sub.status !== 'planned') continue;
+      if (!sub.nextBillingDate) continue;
+      const parsedCursor = new Date(sub.nextBillingDate);
+      if (Number.isNaN(parsedCursor.getTime())) continue;
+
+      const anchorIso = parsedCursor.toISOString().slice(0, 10);
+      let cursor = new Date(`${anchorIso}T12:00:00.000Z`);
+      const maxSteps = sub.status === 'planned' ? 1 : 24;
+      let safetyCount = 0;
+
+      while (cursor <= horizonEnd && safetyCount < maxSteps) {
+        const expectedDate = cursor.toISOString().slice(0, 10);
+        const desiredStatus: 'scheduled' | 'overdue' = expectedDate < todayStr ? 'overdue' : 'scheduled';
+        const desiredRow = {
+          subId: sub.id,
+          expectedDate,
+          title: `${sub.icon || '🔁'} ${sub.name}`,
+          expectedAmount: String(sub.amount),
+          currency: sub.currency || 'MAD',
+          status: desiredStatus,
+        };
+        desiredSubOccurrences.set(`${sub.id}:${expectedDate}`, desiredRow);
+        rowsToInsert.push({
+          userId,
+          sourceType: 'subscription',
+          sourceId: sub.id,
+          title: desiredRow.title,
+          expectedDate,
+          expectedAmount: desiredRow.expectedAmount,
+          currency: desiredRow.currency,
+          status: desiredRow.status,
+        });
+        cursor = this.advanceCommitmentDate(cursor, sub.billingCycle);
+        safetyCount++;
+      }
+    }
+
     const staleOccurrenceIds: string[] = [];
+    const subOccUpdates: Array<{
+      id: string;
+      title: string;
+      expectedAmount: string;
+      currency: string;
+      status: string;
+    }> = [];
+
     for (const occ of existingOccs) {
       if (occ.sourceType === 'payroll') {
         const pr = payrollMap.get(occ.sourceId);
@@ -1450,6 +1593,42 @@ export class CoreAuditService {
           const sub = subMap.get(occ.sourceId);
           if (!sub || (sub.status !== 'active' && sub.status !== 'planned')) {
             staleOccurrenceIds.push(occ.id);
+            continue;
+          }
+
+          const desired = desiredSubOccurrences.get(`${occ.sourceId}:${occ.expectedDate}`);
+          if (!desired) {
+            const hasNewerManualAdjustment = (() => {
+              try {
+                const parsedHistory = JSON.parse(occ.historyJson || '[]');
+                if (!Array.isArray(parsedHistory)) return false;
+                const subUpdatedAtMs = sub.updatedAt ? new Date(sub.updatedAt).getTime() : 0;
+                return parsedHistory.some(
+                  (entry: any) =>
+                    (entry?.type === 'reschedule' || entry?.type === 'renegotiate') &&
+                    entry?.changedAt &&
+                    new Date(entry.changedAt).getTime() > subUpdatedAtMs
+                );
+              } catch {
+                return false;
+              }
+            })();
+            if (!hasNewerManualAdjustment) {
+              staleOccurrenceIds.push(occ.id);
+            }
+          } else if (
+            occ.title !== desired.title ||
+            Math.abs(Number(occ.expectedAmount || 0) - Number(desired.expectedAmount || 0)) >= 0.005 ||
+            (occ.currency || 'MAD') !== desired.currency ||
+            occ.status !== desired.status
+          ) {
+            subOccUpdates.push({
+              id: occ.id,
+              title: desired.title,
+              expectedAmount: desired.expectedAmount,
+              currency: desired.currency,
+              status: desired.status,
+            });
           }
         }
       } else if (occ.sourceType === 'debt_installment') {
@@ -1473,33 +1652,17 @@ export class CoreAuditService {
         );
     }
 
-    const todayStr = new Date().toISOString().slice(0, 10);
-    const horizonEnd = new Date(Date.now() + Math.max(7, horizonDays) * 86400000);
-    const rowsToInsert: Array<typeof commitmentOccurrences.$inferInsert> = [];
-
-    // 1. Generate rolling horizon of active & planned subscription occurrences
-    for (const sub of userSubs) {
-      if (sub.status !== 'active' && sub.status !== 'planned') continue;
-      if (!sub.nextBillingDate) continue;
-      let cursor = new Date(sub.nextBillingDate);
-      if (Number.isNaN(cursor.getTime())) continue;
-
-      let safetyCount = 0;
-      while (cursor <= horizonEnd && safetyCount < 24) {
-        const expectedDate = cursor.toISOString().slice(0, 10);
-        rowsToInsert.push({
-          userId,
-          sourceType: 'subscription',
-          sourceId: sub.id,
-          title: `${sub.icon || '🔁'} ${sub.name}`,
-          expectedDate,
-          expectedAmount: String(sub.amount),
-          currency: sub.currency || 'MAD',
-          status: expectedDate < todayStr ? 'overdue' : 'scheduled',
-        });
-        cursor = this.advanceCommitmentDate(cursor, sub.billingCycle);
-        safetyCount++;
-      }
+    for (const upd of subOccUpdates) {
+      await db
+        .update(commitmentOccurrences)
+        .set({
+          title: upd.title,
+          expectedAmount: upd.expectedAmount,
+          currency: upd.currency,
+          status: upd.status,
+          updatedAt: new Date(),
+        })
+        .where(and(eq(commitmentOccurrences.id, upd.id), eq(commitmentOccurrences.userId, userId)));
     }
 
     // 2. Generate complete dated debt installment amortization occurrences

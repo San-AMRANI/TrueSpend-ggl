@@ -37,6 +37,7 @@ import {
   Subscription,
   Debt,
   Transaction,
+  Payroll,
   InvestmentsData,
   WalletsWorkbenchSection,
 } from '../../types';
@@ -56,7 +57,10 @@ import {
   buildMultiWalletComparisonSeries,
   type WalletRangeKey,
 } from '../../lib/walletAnalytics';
-import { isVariableSubscription } from '../../lib/subscriptionCycles';
+import {
+  isVariableSubscription,
+  getWalletSubscriptionsForPeriod,
+} from '../../lib/subscriptionCycles';
 import { WalletAnalyticsPanel, WalletCardSparkline } from './WalletAnalyticsPanel';
 
 const toSafeNum = (value: unknown, fallback = 0): number => {
@@ -72,6 +76,7 @@ interface WalletsManagerProps {
   subscriptions?: Subscription[];
   debts?: Debt[];
   transactions?: Transaction[];
+  payrolls?: Payroll[];
   investmentsData?: InvestmentsData | null;
   initialSection?: WalletsWorkbenchSection;
   onSectionChange?: (section: WalletsWorkbenchSection) => void;
@@ -99,6 +104,7 @@ export const WalletsManager: React.FC<WalletsManagerProps> = ({
   subscriptions = [],
   debts = [],
   transactions = [],
+  payrolls = [],
   investmentsData = null,
   initialSection = 'wallets',
   onSectionChange,
@@ -2210,10 +2216,18 @@ export const WalletsManager: React.FC<WalletsManagerProps> = ({
                   );
                 }
 
-                const assignedSubs = (subscriptions || []).filter(
-                  (s) => s.status === 'active' && (s.walletId === wallet.id || (!s.walletId && wallet.isMain))
-                );
-                const committedBills = assignedSubs.reduce((acc, s) => acc + toSafeNum(s.amount, 0), 0);
+                const {
+                  periodBounds,
+                  dueItems,
+                  futureItems,
+                  committedBills,
+                } = getWalletSubscriptionsForPeriod({
+                  subscriptions: subscriptions || [],
+                  walletId: wallet.id,
+                  isMain: Boolean(wallet.isMain),
+                  payrolls,
+                });
+                const totalAssignedCount = dueItems.length + futureItems.length;
                 const walletBal = toSafeNum(wallet.balance, 0);
                 const safeToSpend = walletBal - committedBills;
                 const isOverdraftRisk = safeToSpend < 0;
@@ -2238,14 +2252,16 @@ export const WalletsManager: React.FC<WalletsManagerProps> = ({
                       </div>
                     </div>
 
-                    {/* Committed bills row */}
-                    <div className="flex items-center justify-between text-xs py-1.5 px-2 rounded-lg bg-gray-50 dark:bg-gray-800/60 border border-gray-100 dark:border-gray-800">
-                      <div className="flex items-center gap-1.5 text-gray-600 dark:text-gray-300">
-                        <Repeat className="h-3.5 w-3.5 text-indigo-500" />
-                        <span>Committed Bills:</span>
+                    {/* Committed bills row (scoped strictly to active financial period) */}
+                    <div className="flex items-center justify-between gap-2 text-xs py-1.5 px-2 rounded-lg bg-gray-50 dark:bg-gray-800/60 border border-gray-100 dark:border-gray-800">
+                      <div className="flex items-center gap-1.5 min-w-0 text-gray-600 dark:text-gray-300">
+                        <Repeat className="h-3.5 w-3.5 text-indigo-500 shrink-0" />
+                        <span className="truncate" title={`Active ${periodBounds.isFinancialPeriod ? 'Financial Period' : 'Month'}: ${periodBounds.label}`}>
+                          Committed ({periodBounds.label}):
+                        </span>
                       </div>
-                      <span className="font-semibold font-mono tabular-nums text-gray-900 dark:text-gray-100">
-                        {fmtFixed(committedBills, 2)} MAD ({assignedSubs.length} bill{assignedSubs.length === 1 ? '' : 's'})
+                      <span className="font-semibold font-mono tabular-nums text-gray-900 dark:text-gray-100 shrink-0">
+                        {fmtFixed(committedBills, 2)} MAD ({dueItems.length} due{futureItems.length > 0 ? ` · +${futureItems.length} next` : ''})
                       </span>
                     </div>
 
@@ -2258,22 +2274,29 @@ export const WalletsManager: React.FC<WalletsManagerProps> = ({
                     )}
 
                     {/* Expandable assigned bills list */}
-                    {assignedSubs.length > 0 && (
+                    {totalAssignedCount > 0 && (
                       <div className="pt-1">
                         <button
                           type="button"
                           onClick={() => setExpandedWalletBills(prev => ({ ...prev, [wallet.id]: !prev[wallet.id] }))}
                           className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline flex items-center gap-1 w-full justify-between py-1"
                         >
-                          <span>Assigned Recurring Bills ({assignedSubs.length})</span>
+                          <span>
+                            {dueItems.length > 0
+                              ? `Due This Period (${dueItems.length})${futureItems.length > 0 ? ` · Next Periods (${futureItems.length})` : ''}`
+                              : `Scheduled Next Periods (${futureItems.length})`}
+                          </span>
                           {isExpanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
                         </button>
 
                         {isExpanded && (
-                          <div className="mt-1 space-y-1.5 max-h-44 overflow-y-auto pr-0.5 animate-in fade-in">
-                            {assignedSubs.map((sub) => {
+                          <div className="mt-1 space-y-1.5 max-h-52 overflow-y-auto pr-0.5 animate-in fade-in">
+                            {dueItems.map(({ sub, occurrencesInPeriod, periodCommitmentAmount, isOverdue, nextBillingDay }) => {
                               const isVarSub = isVariableSubscription(sub);
                               const isPrompting = varBillPromptId === sub.id;
+                              const nextDateLabel = nextBillingDay
+                                ? nextBillingDay.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
+                                : null;
                               return (
                                 <div
                                   key={sub.id}
@@ -2281,15 +2304,24 @@ export const WalletsManager: React.FC<WalletsManagerProps> = ({
                                 >
                                   <div className="flex items-center gap-1.5 min-w-0">
                                     <span className="text-sm">{sub.icon || '📱'}</span>
-                                    <span className="font-medium truncate max-w-[100px] text-gray-800 dark:text-gray-200">
-                                      {sub.name}
-                                    </span>
+                                    <div className="min-w-0">
+                                      <span className="font-medium truncate block max-w-[125px] text-gray-800 dark:text-gray-200">
+                                        {sub.name}
+                                      </span>
+                                      {(nextDateLabel || occurrencesInPeriod > 1 || isOverdue) && (
+                                        <span className={`text-[10px] block ${isOverdue ? 'text-rose-600 dark:text-rose-400 font-semibold' : 'text-gray-400 dark:text-gray-500'}`}>
+                                          {isOverdue ? 'Overdue · ' : ''}
+                                          {nextDateLabel || 'Unscheduled'}
+                                          {occurrencesInPeriod > 1 ? ` · ${occurrencesInPeriod}× in period` : ''}
+                                        </span>
+                                      )}
+                                    </div>
                                   </div>
                                   <div className="flex items-center gap-1.5 shrink-0">
                                     {!isPrompting ? (
                                       <>
                                         <span className="font-bold font-mono tabular-nums text-gray-900 dark:text-gray-100">
-                                          {isVarSub ? '~' : ''}{fmtFixed(sub.amount, 0)} MAD
+                                          {isVarSub ? '~' : ''}{fmtFixed(periodCommitmentAmount, 0)} MAD
                                         </span>
                                         {onPaySubscription && (
                                           <Button
@@ -2367,6 +2399,36 @@ export const WalletsManager: React.FC<WalletsManagerProps> = ({
                                 </div>
                               );
                             })}
+                            {futureItems.length > 0 && (
+                              <div className="pt-1.5 mt-1 border-t border-dashed border-gray-200 dark:border-gray-700/80 space-y-1">
+                                <p className="text-[10px] font-semibold uppercase tracking-wider text-gray-400 dark:text-gray-500 px-0.5">
+                                  Next Financial Period(s) · Excluded from Current Safe-to-Spend
+                                </p>
+                                {futureItems.map(({ sub, nextBillingDay }) => (
+                                  <div
+                                    key={`future-${sub.id}`}
+                                    className="flex items-center justify-between gap-1.5 p-1.5 rounded-md bg-gray-50/70 dark:bg-gray-800/40 border border-gray-100 dark:border-gray-800 text-xs opacity-80"
+                                  >
+                                    <div className="flex items-center gap-1.5 min-w-0">
+                                      <span className="text-sm">{sub.icon || '📱'}</span>
+                                      <div className="min-w-0">
+                                        <span className="font-medium truncate block max-w-[125px] text-gray-600 dark:text-gray-300">
+                                          {sub.name}
+                                        </span>
+                                        {nextBillingDay && (
+                                          <span className="text-[10px] text-gray-400 block">
+                                            Next: {nextBillingDay.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}
+                                          </span>
+                                        )}
+                                      </div>
+                                    </div>
+                                    <span className="font-mono tabular-nums text-[11px] font-semibold text-gray-500 dark:text-gray-400 shrink-0">
+                                      {fmtFixed(sub.amount, 0)} MAD
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
                           </div>
                         )}
                       </div>

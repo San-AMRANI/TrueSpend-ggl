@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import type { CommitmentOccurrence } from '../types';
 import { dashboardService } from '../services/api/dashboardService';
 
@@ -24,6 +24,15 @@ export function useCommitmentOccurrences(token: string | null, onDataChange?: ()
       setLoading(false);
     }
   }, [token]);
+
+  useEffect(() => {
+    if (!token || typeof window === 'undefined') return;
+    const handler = () => {
+      refresh();
+    };
+    window.addEventListener('truespend:commitmentsChanged', handler);
+    return () => window.removeEventListener('truespend:commitmentsChanged', handler);
+  }, [token, refresh]);
 
   const settleOccurrence = useCallback(
     async (
