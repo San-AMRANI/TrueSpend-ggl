@@ -7,7 +7,11 @@ import {
   MODEL_FLASH_FAST,
   MODEL_FLASH_LITE_PREVIEW,
 } from '../services/GeminiClient.js';
-import { isLiveWebSocketGatewayActive, LIVE_VOICE_OPTIONS } from '../services/LiveVoiceGateway.js';
+import {
+  isLiveWebSocketGatewayActive,
+  issueLiveVoiceTicket,
+  LIVE_VOICE_OPTIONS,
+} from '../services/LiveVoiceGateway.js';
 import { streamLiveVoiceTurn } from '../services/LiveVoiceHttpService.js';
 
 export const chatWithAi = async (req: Request, res: Response) => {
@@ -122,9 +126,35 @@ export const getLiveVoiceCapabilities = (_req: Request, res: Response) => {
     geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
     recommendedTransport: websocketSupported ? 'websocket' : 'sse',
     wsPath: '/api/live',
+    ticketPath: '/api/chat/live-ticket',
     sseTurnPath: '/api/chat/live-turn',
     voices: LIVE_VOICE_OPTIONS,
   });
+};
+
+export const issueLiveVoiceTicketHandler = (req: Request, res: Response) => {
+  const userId = (req as any).dbUser?.id || (req as any).userId;
+  const sessionId = (req as any).sessionId;
+  const permissions = (req as any).userPermissions;
+  const experienceTier = (req as any).experienceTier;
+
+  if (!userId || !sessionId) {
+    return res.status(401).json({ error: 'Unauthorized: Active authenticated session required.' });
+  }
+  if (permissions && permissions.canUseAiChat === false) {
+    return res.status(403).json({
+      error: 'Permission Denied: Your role does not permit live voice AI access.',
+      code: 'ROLE_PERMISSION_DENIED',
+    });
+  }
+
+  const issued = issueLiveVoiceTicket({
+    userId,
+    sessionId,
+    experienceTier,
+    canUseAiChat: permissions?.canUseAiChat !== false,
+  });
+  return res.json(issued);
 };
 
 export const streamLiveVoiceTurnHandler = async (req: Request, res: Response) => {

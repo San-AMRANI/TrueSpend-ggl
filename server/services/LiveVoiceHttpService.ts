@@ -336,11 +336,11 @@ async function runHttpModelAndTtsFallback(
       },
     });
     parts.push({
-      text: 'Transcribe what the user said in this audio clip and reply concisely in natural spoken English (2-4 sentences). Return JSON with "userTranscript" and "spokenReply".',
+      text: 'Transcribe what the user said in this audio clip and reply concisely in natural spoken English (2-4 sentences) in Spex\'s composed J.A.R.V.I.S.-style persona, naturally addressing the user as "sir". Return JSON with "userTranscript" and "spokenReply".',
     });
   } else if (params.textPrompt) {
     parts.push({
-      text: `User message: ${params.textPrompt}\n\nReply concisely in natural spoken sentences (no markdown tables or code blocks). Return JSON with "userTranscript" and "spokenReply".`,
+      text: `User message: ${params.textPrompt}\n\nReply concisely in natural spoken sentences (no markdown tables or code blocks) in Spex's composed J.A.R.V.I.S.-style persona, naturally addressing the user as "sir". Return JSON with "userTranscript" and "spokenReply".`,
     });
   } else {
     throw new Error('Either spoken audio or a prompt is required.');

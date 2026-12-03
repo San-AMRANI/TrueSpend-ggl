@@ -13,6 +13,7 @@ import {
   validatePasswordStrength,
 } from './SecurityCrypto.js';
 import { normalizeExperienceTier } from '../../src/lib/entitlements.js';
+import { invalidateAuthSessionCache, invalidateAuthUserCache } from './AuthSessionCache.js';
 import type {
   UserRole,
   UserStatus,
@@ -589,7 +590,9 @@ export class UserManagementService {
         .update(authSessions)
         .set({ revokedAt: new Date() })
         .where(and(eq(authSessions.userId, targetId), sql`${authSessions.revokedAt} IS NULL`));
+      invalidateAuthSessionCache(null, targetId);
     }
+    invalidateAuthUserCache(targetId);
 
     const changes: string[] = [];
     if (payload.role && payload.role !== target.role) changes.push(`role -> ${nextRole.toUpperCase()}`);
@@ -637,6 +640,8 @@ export class UserManagementService {
     await pool.query('DELETE FROM financial_contexts WHERE user_id = $1', [targetId]);
     await pool.query('DELETE FROM wallets WHERE user_id = $1', [targetId]);
     await db.delete(users).where(eq(users.id, targetId));
+    invalidateAuthSessionCache(null, targetId);
+    invalidateAuthUserCache(targetId);
 
     await this.logAuditEvent({
       actorId: actor.id,

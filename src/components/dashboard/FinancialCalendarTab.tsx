@@ -9,7 +9,10 @@ import { dashboardService } from '../../services/api/dashboardService';
 import { useAuth } from '../../context/AuthContext';
 import { useCommitmentOccurrences } from '../../hooks/useCommitmentOccurrences';
 import { buildPayrollConfirmPayload } from '../../lib/auditContracts';
-import { isVariableSubscription } from '../../lib/subscriptionCycles';
+import {
+  isVariableSubscription,
+  getSubscriptionProjectionDatesForMonth,
+} from '../../lib/subscriptionCycles';
 
 type EventKind = 'income' | 'expense' | 'transfer' | 'debt' | 'payroll' | 'goal' | 'subscription' | 'dca' | 'investment' | 'occurrence';
 type CalendarEvent = {
@@ -127,11 +130,19 @@ export const FinancialCalendarTab: React.FC<FinancialCalendarTabProps> = ({
     createRecurringIncome,
   } = useCommitmentOccurrences(token, onDataChange);
 
+  const subscriptionsFingerprint = useMemo(
+    () =>
+      (subscriptions || [])
+        .map((s) => `${s.id}:${s.name}:${s.amount}:${s.billingCycle}:${s.nextBillingDate}:${s.status}`)
+        .join('|'),
+    [subscriptions]
+  );
+
   useEffect(() => {
     if (token) {
       loadOccurrences();
     }
-  }, [token, loadOccurrences]);
+  }, [token, loadOccurrences, subscriptionsFingerprint]);
 
   useEffect(() => {
     if (!scheduledPayrollWalletId && preferredPayrollWalletId) {
@@ -186,6 +197,7 @@ export const FinancialCalendarTab: React.FC<FinancialCalendarTabProps> = ({
       };
     });
     const occurrenceSubSourceMonthKeys = new Set<string>();
+    const occurrenceSubSourceDateKeys = new Set<string>();
     const occurrenceDebtSourceMonthKeys = new Set<string>();
 
     const occurrenceEvents: CalendarEvent[] = (occurrences || [])
@@ -194,6 +206,7 @@ export const FinancialCalendarTab: React.FC<FinancialCalendarTabProps> = ({
         const occMonth = occ.expectedDate.slice(0, 7);
         if (occ.sourceType === 'subscription' && occ.sourceId) {
           occurrenceSubSourceMonthKeys.add(`${occ.sourceId}:${occMonth}`);
+          occurrenceSubSourceDateKeys.add(`${occ.sourceId}:${occ.expectedDate}`);
         }
         if (occ.sourceType === 'debt_installment' && occ.sourceId) {
           occurrenceDebtSourceMonthKeys.add(`${occ.sourceId}:${occMonth}`);
@@ -240,58 +253,30 @@ export const FinancialCalendarTab: React.FC<FinancialCalendarTabProps> = ({
       });
     }
 
-    // Project active recurring subscriptions onto this calendar month (only when no occurrence exists for that sub/month)
+    // Project active recurring subscriptions onto this calendar month (only for dates/months not covered by synced occurrences)
     const subscriptionEvents: CalendarEvent[] = [];
-    const daysInViewMonth = new Date(Date.UTC(ref.year, ref.month + 1, 0)).getUTCDate();
-    const viewMonthKey = `${ref.year}-${String(ref.month + 1).padStart(2, '0')}`;
-
-    (subscriptions || []).filter((sub) => sub.status === 'active' || sub.status === 'planned').forEach((sub) => {
-      if (occurrenceSubSourceMonthKeys.has(`${sub.id}:${viewMonthKey}`)) {
-        return;
-      }
-      const subAmount = parseFloat(sub.amount) || 0;
-      let billDay = 1;
-      let anchorYear = ref.year;
-      let anchorMonth = ref.month;
-
-      if (sub.nextBillingDate) {
-        const parsedNext = new Date(sub.nextBillingDate);
-        if (!isNaN(parsedNext.getTime())) {
-          billDay = parsedNext.getUTCDate();
-          anchorYear = parsedNext.getUTCFullYear();
-          anchorMonth = parsedNext.getUTCMonth();
-        }
-      }
-
-      const rawCycle = (sub.billingCycle || 'monthly').trim().toLowerCase();
-      let intervalMonths = 1;
-      if (rawCycle === 'yearly') intervalMonths = 12;
-      else if (rawCycle === 'every_6_months') intervalMonths = 6;
-      else if (rawCycle === 'quarterly' || rawCycle === 'every_3_months') intervalMonths = 3;
-      else if (rawCycle === 'every_2_months') intervalMonths = 2;
-      else {
-        const mMatch = rawCycle.match(/^every_(\d+)_months?$/);
-        if (mMatch) intervalMonths = Math.max(1, parseInt(mMatch[1], 10));
-      }
-
-      const monthDiff = (ref.year - anchorYear) * 12 + (ref.month - anchorMonth);
-      if (intervalMonths > 1 && Math.abs(monthDiff) % intervalMonths !== 0) {
-        return;
-      }
-
-      // Clamp billing day to the number of days in the currently viewed month
-      const effectiveDay = Math.min(Math.max(1, billDay), daysInViewMonth);
-      const subDate = dateKey(new Date(Date.UTC(ref.year, ref.month, effectiveDay)));
-
-      subscriptionEvents.push({
-        id: `sub-${sub.id}-${ref.year}-${ref.month}-${effectiveDay}`,
-        date: subDate,
-        kind: 'subscription' as const,
-        title: `${sub.icon || '📱'} ${sub.name}${sub.status === 'planned' ? ' (Planned)' : ''}`,
-        amount: subAmount,
-        subscription: sub,
+    (subscriptions || [])
+      .filter((sub) => sub.status === 'active' || sub.status === 'planned')
+      .forEach((sub) => {
+        const subAmount = parseFloat(sub.amount) || 0;
+        const projectedDates = getSubscriptionProjectionDatesForMonth(
+          sub,
+          ref.year,
+          ref.month,
+          occurrenceSubSourceDateKeys,
+          occurrenceSubSourceMonthKeys
+        );
+        projectedDates.forEach((subDate) => {
+          subscriptionEvents.push({
+            id: `sub-${sub.id}-${subDate}`,
+            date: subDate,
+            kind: 'subscription' as const,
+            title: `${sub.icon || '📱'} ${sub.name}${sub.status === 'planned' ? ' (Planned)' : ''}`,
+            amount: subAmount,
+            subscription: sub,
+          });
+        });
       });
-    });
 
     return [...transactionEvents, ...payrollEvents, ...occurrenceEvents, ...debtEvents, ...dcaEvents, ...subscriptionEvents];
   }, [debts, payrolls, transactions, subscriptions, investmentsData, occurrences, wallets, ref]);
@@ -469,7 +454,14 @@ export const FinancialCalendarTab: React.FC<FinancialCalendarTabProps> = ({
         <>
           {/* Recurring subscriptions monthly status banner */}
           {(() => {
-            const monthSubEvents = visible.filter((e) => e.kind === 'subscription');
+            const monthSubEvents = visible.filter(
+              (e) =>
+                e.kind === 'subscription' ||
+                (e.kind === 'occurrence' &&
+                  e.occurrence?.sourceType === 'subscription' &&
+                  e.occurrence.status !== 'skipped' &&
+                  e.occurrence.status !== 'cancelled')
+            );
             const monthSubTotal = monthSubEvents.reduce((s, e) => s + (e.amount || 0), 0);
             if (monthSubEvents.length === 0) return null;
             return (

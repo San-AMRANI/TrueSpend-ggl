@@ -151,12 +151,12 @@ export const DATA_FOCUS_SCOPES: FocusScopeDefinition[] = [
     label: 'All Data (360° Full Context)',
     shortLabel: 'All at Once',
     description:
-      'Complete visibility across Investments & Binance, External Assets, Operational Radar, All Transactions, Wallets, Budgets, Debts, Variable Bills, Goals & Forecast.',
+      'Complete visibility across 13-Subtype Wallets & GL Taxonomy, Financial Data Game & 12-KPI Matrix, Investments & Binance, External Assets, Operational Radar, Routine vs Combined Budgets, Variable Bills, Debts, Goals & Forecast.',
     icon: Layers,
     prompts: [
-      '🌐 Run a deep 360° executive audit across my Wallets, External Assets, Operational Radar, Budgets & Live Portfolio',
+      '🌐 Run a deep 360° executive diagnostic across my Wallets, Data Game, Operational Radar, Budgets & Live Portfolio',
       '📈 Break down my Unified Net Worth (Liquid Cash + Stocks/Binance + External Physical Assets vs Debts & Credit Cards)',
-      '💡 Give me 4 high-impact strategies to optimize my cash burn, upcoming commitments, and wealth allocation this cycle',
+      '💡 Give me 4 high-impact strategies to optimize my cash burn, variable bills, and wealth allocation this cycle',
     ],
   },
   {
@@ -164,10 +164,10 @@ export const DATA_FOCUS_SCOPES: FocusScopeDefinition[] = [
     label: 'Investments, Binance & Stocks',
     shortLabel: 'Stocks & Binance',
     description:
-      'Deep focus on Live Binance Spot/Funding/Earn, $879 MAD Capital Reserve P&L reconciliation, trade fee drag, breakeven prices & dividends.',
+      'Deep focus on Live Binance Spot/Funding/Earn, Capital Reserve P&L reconciliation, trade fee drag, breakeven prices & 5-year DRIP dividends.',
     icon: TrendingUp,
     prompts: [
-      '📈 Reconcile my 879 MAD Investment Reserve against my live Binance position ($USD & MAD) and explain every dirham of gain/loss',
+      '📈 Reconcile my Investment Reserve against my live Binance position ($USD & MAD) and explain every dirham of gain/loss',
       '💸 Forensic breakdown of all my positions: entry fees, exit fees, total loss on fees, exact breakeven prices & open-lot P&L',
       '🏆 Analyze my stocks & crypto holdings, dividend yield / 5-year DRIP projections, and propose a smart recovery & allocation plan',
     ],
@@ -177,7 +177,7 @@ export const DATA_FOCUS_SCOPES: FocusScopeDefinition[] = [
     label: 'All Transactions & Ledger',
     shortLabel: 'Transactions',
     description:
-      'Deep focus on your complete transaction history, category burn rates, recurring merchants, spending leaks & cash-flow trends.',
+      'Deep focus on your complete transaction history, category burn rates, recurring merchants, split-bill reimbursements & cash-flow trends.',
     icon: ArrowRightLeft,
     prompts: [
       '💳 Deep-dive into all my transactions: identify my top spending categories, merchant patterns, and hidden leaks',
@@ -187,40 +187,40 @@ export const DATA_FOCUS_SCOPES: FocusScopeDefinition[] = [
   },
   {
     id: 'wallets',
-    label: 'Wallets & Safe-to-Spend',
+    label: 'Wallets & Accounting Taxonomy',
     shortLabel: 'Wallets',
     description:
-      'Deep focus on Bank, Cash, Savings & Investment wallets, Safe-to-Spend waterfall math, emergency buffer & capital flows.',
+      'Deep focus on 13-subtype Wallets & GL codes (Liquid, Reserve, Growth, Credit Liabilities), Safe-to-Spend waterfall math, emergency buffer & capital flows.',
     icon: WalletIcon,
     prompts: [
-      '🏦 Audit all my Wallets (Bank, Cash, Savings, Investment) and walk through my exact Safe-to-Spend waterfall math',
+      '🏦 Audit all my Wallets across Liquid, Reserve, Growth & Credit classes and walk through my exact Safe-to-Spend waterfall',
       '🔄 Analyze my capital transfers between Bank and Investment wallets and recommend optimal liquidity balancing',
       '🛡️ Is my Emergency Buffer and Daily Allowance properly distributed across my active accounts?',
     ],
   },
   {
     id: 'budgets',
-    label: 'Budgets & Category Caps',
+    label: 'Budgets & Retained in Bank',
     shortLabel: 'Budgets',
     description:
-      'Deep focus on category budget limits, ideal vs. actual burn pace, 50/30/20 macro split & overspend prevention.',
+      'Deep focus on Routine Monthly vs Combined category caps, Bank-as-Savings Retained in Bank, burn pace & overspend prevention.',
     icon: Target,
     prompts: [
       '🎯 Audit all my category budgets: which categories are on pace, warning, or at risk of exhaustion before payday?',
-      '⚖️ Analyze my Needs / Wants / Savings macro split against the 50/30/20 benchmark and suggest exact budget adjustments',
+      '⚖️ Analyze my Routine Monthly spend vs Retained in Bank savings rate and suggest exact budget adjustments',
       '💡 Propose an optimized budget plan for the rest of this financial cycle based on my real spending habits',
     ],
   },
   {
     id: 'debts_goals',
-    label: 'Debts, Goals & Subscriptions',
-    shortLabel: 'Debts & Goals',
+    label: 'Debts, Goals & Variable Bills',
+    shortLabel: 'Debts & Bills',
     description:
-      'Deep focus on Payable/Receivable debts, savings goals progress, and recurring monthly subscription burn.',
+      'Deep focus on Payable/Receivable debts, savings goals progress, fixed subscriptions & variable utility bills with rolling baselines.',
     icon: Users,
     prompts: [
-      '🤝 Review all my Payable & Receivable debts, active Subscriptions, and Savings Goals with a prioritized payoff/funding plan',
-      '🔁 Audit my recurring subscriptions and fixed obligations: how much monthly burn can I optimize?',
+      '🤝 Review all my Payable & Receivable debts, Fixed & Variable Bills, and Savings Goals with a prioritized plan',
+      '🔁 Audit my recurring subscriptions and variable utility bills: how much monthly burn can I optimize?',
       '🎯 How fast can I hit my savings goals while keeping my daily allowance comfortable?',
     ],
   },
@@ -500,7 +500,7 @@ function createDefaultWelcomeMessage(focusScopes: AiDataFocusScope[] = ['all']):
   return {
     role: 'assistant',
     content:
-      "I'm **Spex**, your TrueSpend financial & portfolio strategist.\n\nI have live visibility across your **Binance & Stock positions**, **trade fee & breakeven forensics**, **transactions**, **wallets**, **budgets**, **debts**, and **goals**.\n\nUse **Threads** to organize separate topics or adjust **Focus** in the top bar anytime.",
+      "At your service, sir. I am **Spex**, your TrueSpend financial & portfolio intelligence.\n\nAll telemetry is online — I have live visibility across your **13-subtype wallets & GL taxonomy**, **Data Game streaks & 12-KPI matrix**, **Binance & stock forensics**, **Routine vs Combined budgets**, **fixed & variable utility bills**, **pocket-sweep closeouts**, and **operational radar**.\n\nHow shall we begin, sir? Use **Threads** for separate briefings or refine **Focus** in the top bar anytime.",
     timestamp: Date.now(),
     suggestions: primaryScope.prompts,
   };

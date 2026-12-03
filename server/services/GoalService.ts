@@ -1,6 +1,6 @@
 import { eq, and } from 'drizzle-orm';
 import { db } from '../../src/db/index.js';
-import { goalContributionEvents } from '../../src/db/schema.js';
+import { goalContributionEvents, goals } from '../../src/db/schema.js';
 import { goalRepository } from '../repositories/GoalRepository.js';
 import { transactionService } from './TransactionService.js';
 import { walletRepository } from '../repositories/WalletRepository.js';
@@ -94,31 +94,38 @@ export class GoalService {
       if (!wallet) walletId = null;
     }
 
-    const created = await goalRepository.create({
-      userId,
-      name,
-      targetAmount: String(target),
-      currentAmount: String(Number.isFinite(current) ? current : 0),
-      walletId,
-      autoSyncBalance: Boolean(dto.autoSyncBalance),
-      deadline,
-      category: dto.category?.trim() || 'General',
-      notes: dto.notes?.trim() || '',
-    });
+    const created = await db.transaction(async (txDb) => {
+      const [insertedGoal] = await txDb
+        .insert(goals)
+        .values({
+          userId,
+          name,
+          targetAmount: String(target),
+          currentAmount: String(Number.isFinite(current) ? current : 0),
+          walletId,
+          autoSyncBalance: Boolean(dto.autoSyncBalance),
+          deadline,
+          category: dto.category?.trim() || 'General',
+          notes: dto.notes?.trim() || '',
+        })
+        .returning();
 
-    if (current > 0) {
-      await db.insert(goalContributionEvents).values({
-        userId,
-        goalId: created.id,
-        transactionId: null,
-        sourceWalletId: walletId,
-        destinationWalletId: walletId,
-        eventType: 'reconciliation',
-        amount: String(current),
-        eventDate: new Date().toISOString().slice(0, 10),
-        notes: 'Initial opening goal balance',
-      });
-    }
+      if (current > 0) {
+        await txDb.insert(goalContributionEvents).values({
+          userId,
+          goalId: insertedGoal.id,
+          transactionId: null,
+          sourceWalletId: walletId,
+          destinationWalletId: walletId,
+          eventType: 'reconciliation',
+          amount: String(current),
+          eventDate: new Date().toISOString().slice(0, 10),
+          notes: 'Initial opening goal balance',
+        });
+      }
+
+      return insertedGoal;
+    });
 
     return created;
   }
@@ -213,20 +220,26 @@ export class GoalService {
     }
 
     const newCurrent = (parseFloat(goal.currentAmount as string) || 0) + amount;
-    const updated = await goalRepository.update(id, userId, {
-      currentAmount: String(newCurrent),
-    });
+    const updated = await db.transaction(async (txDb) => {
+      const [updatedGoal] = await txDb
+        .update(goals)
+        .set({ currentAmount: String(newCurrent), updatedAt: new Date() })
+        .where(and(eq(goals.id, id), eq(goals.userId, userId)))
+        .returning();
 
-    await db.insert(goalContributionEvents).values({
-      userId,
-      goalId: id,
-      transactionId: transaction?.id || null,
-      sourceWalletId: dto.walletId || null,
-      destinationWalletId: targetWalletId || null,
-      eventType: 'contribution',
-      amount: String(amount),
-      eventDate,
-      notes: dto.note?.trim() || `Contributed to ${goal.name}`,
+      await txDb.insert(goalContributionEvents).values({
+        userId,
+        goalId: id,
+        transactionId: transaction?.id || null,
+        sourceWalletId: dto.walletId || null,
+        destinationWalletId: targetWalletId || null,
+        eventType: 'contribution',
+        amount: String(amount),
+        eventDate,
+        notes: dto.note?.trim() || `Contributed to ${goal.name}`,
+      });
+
+      return updatedGoal;
     });
 
     return { goal: updated, transaction };
@@ -272,20 +285,26 @@ export class GoalService {
     }
 
     const newCurrent = Math.max(0, current - amount);
-    const updated = await goalRepository.update(id, userId, {
-      currentAmount: String(newCurrent),
-    });
+    const updated = await db.transaction(async (txDb) => {
+      const [updatedGoal] = await txDb
+        .update(goals)
+        .set({ currentAmount: String(newCurrent), updatedAt: new Date() })
+        .where(and(eq(goals.id, id), eq(goals.userId, userId)))
+        .returning();
 
-    await db.insert(goalContributionEvents).values({
-      userId,
-      goalId: id,
-      transactionId: transaction?.id || null,
-      sourceWalletId: sourceWalletId || null,
-      destinationWalletId: dto.walletId || null,
-      eventType: 'withdrawal',
-      amount: String(amount),
-      eventDate,
-      notes: dto.note?.trim() || `Withdrawal from ${goal.name}`,
+      await txDb.insert(goalContributionEvents).values({
+        userId,
+        goalId: id,
+        transactionId: transaction?.id || null,
+        sourceWalletId: sourceWalletId || null,
+        destinationWalletId: dto.walletId || null,
+        eventType: 'withdrawal',
+        amount: String(amount),
+        eventDate,
+        notes: dto.note?.trim() || `Withdrawal from ${goal.name}`,
+      });
+
+      return updatedGoal;
     });
 
     return { goal: updated, transaction };

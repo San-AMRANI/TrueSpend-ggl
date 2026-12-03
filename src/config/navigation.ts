@@ -89,7 +89,7 @@ export const NAV_ITEMS: NavItemConfig[] = [
   {
     id: 'transactions',
     label: 'Transactions',
-    shortLabel: 'Transactions',
+    shortLabel: 'Activity',
     group: 'money',
     groupLabel: 'Money & Accounts',
     placement: 'primary',

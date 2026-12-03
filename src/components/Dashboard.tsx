@@ -455,6 +455,7 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
               subscriptions={subscriptions}
               debts={debts}
               transactions={transactions}
+              payrolls={payrolls}
               investmentsData={investmentsData}
               initialSection={accountsSection}
               onSectionChange={setAccountsSection}
@@ -592,6 +593,7 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
               subscriptions={subscriptions}
               wallets={kpis?.accounts || []}
               goals={goals}
+              payrolls={payrolls}
               monthlySalary={kpis?.currentFinancialAmount || kpis?.monthlyIncome || kpis?.salary || 0}
               avgDailySpend={kpis?.avgDailySpend}
               onCreateSubscription={handleCreateSubscription}
@@ -826,6 +828,7 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
             subscriptions={subscriptions}
             debts={debts}
             transactions={transactions}
+            payrolls={payrolls}
             investmentsData={investmentsData}
             onOpenInvestments={() => {
               setIsWalletsModalOpen(false);

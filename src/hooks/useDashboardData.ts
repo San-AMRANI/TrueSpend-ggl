@@ -773,13 +773,23 @@ export function useDashboardData(token: string | null, experienceTier?: Experien
     }
   };
 
+  const notifyCommitmentsChanged = () => {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('truespend:commitmentsChanged'));
+    }
+  };
+
   const handleCreateSubscription = async (payload: Partial<Subscription>) => {
     if (!token) return;
     setIsSaving(true);
     try {
       const res = await dashboardService.createSubscription(payload, token);
-      const subData = await dashboardService.getSubscriptions(token);
+      const [subData] = await Promise.all([
+        dashboardService.getSubscriptions(token),
+        refreshLedger(),
+      ]);
       setSubscriptions(subData || []);
+      notifyCommitmentsChanged();
       return res;
     } catch (error) {
       console.error('Error creating subscription:', error);
@@ -794,8 +804,12 @@ export function useDashboardData(token: string | null, experienceTier?: Experien
     setIsSaving(true);
     try {
       const res = await dashboardService.updateSubscription(id, payload, token);
-      const subData = await dashboardService.getSubscriptions(token);
+      const [subData] = await Promise.all([
+        dashboardService.getSubscriptions(token),
+        refreshLedger(),
+      ]);
       setSubscriptions(subData || []);
+      notifyCommitmentsChanged();
       return res;
     } catch (error) {
       console.error('Error updating subscription:', error);
@@ -810,8 +824,12 @@ export function useDashboardData(token: string | null, experienceTier?: Experien
     setIsSaving(true);
     try {
       const res = await dashboardService.deleteSubscription(id, token);
-      const subData = await dashboardService.getSubscriptions(token);
+      const [subData] = await Promise.all([
+        dashboardService.getSubscriptions(token),
+        refreshLedger(),
+      ]);
       setSubscriptions(subData || []);
+      notifyCommitmentsChanged();
       return res;
     } catch (error) {
       console.error('Error deleting subscription:', error);
@@ -840,6 +858,7 @@ export function useDashboardData(token: string | null, experienceTier?: Experien
         refreshLedger(),
       ]);
       setSubscriptions(subData || []);
+      notifyCommitmentsChanged();
       return res;
     } catch (error) {
       console.error('Error paying subscription:', error);
@@ -862,6 +881,7 @@ export function useDashboardData(token: string | null, experienceTier?: Experien
         refreshLedger(),
       ]);
       setSubscriptions(subData || []);
+      notifyCommitmentsChanged();
       return res;
     } catch (error) {
       console.error('Error changing subscription plan:', error);

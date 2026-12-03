@@ -56,7 +56,11 @@ export function getApiUrl(path: string): string {
   return isNativePlatform() ? `${getCapacitorApiBaseUrl()}${path}` : path;
 }
 
-export function getWebSocketUrl(path: string, token?: string | null): string {
+export function getWebSocketUrl(
+  path: string,
+  ticketOrToken?: string | null,
+  paramName: 'ticket' | 'token' = 'ticket'
+): string {
   const cleanPath = path.startsWith('/') ? path : `/${path}`;
   let baseWsUrl: string;
 
@@ -73,8 +77,8 @@ export function getWebSocketUrl(path: string, token?: string | null): string {
   }
 
   const sep = cleanPath.includes('?') ? '&' : '?';
-  return token
-    ? `${baseWsUrl}${cleanPath}${sep}token=${encodeURIComponent(token)}`
+  return ticketOrToken
+    ? `${baseWsUrl}${cleanPath}${sep}${paramName}=${encodeURIComponent(ticketOrToken)}`
     : `${baseWsUrl}${cleanPath}`;
 }
 

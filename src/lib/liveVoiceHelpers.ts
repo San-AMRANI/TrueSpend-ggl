@@ -323,6 +323,8 @@ export function compactLiveContext(contextData: unknown, maxChars: number = 32_0
       'userProfile',
       'financialPeriod',
       'kpis',
+      'balanceSheetTaxonomy',
+      'dataGameProfile',
       'unifiedNetWorthBreakdown',
       'safeToSpend',
       'wallets',

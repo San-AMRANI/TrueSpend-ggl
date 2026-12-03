@@ -55,9 +55,19 @@ export class PushService {
   }
 
   /**
-   * Remove a push subscription
+   * Remove a push subscription scoped to the owning user
    */
-  async deleteSubscription(endpoint: string) {
+  async deleteSubscription(endpoint: string, userId: string) {
+    return db
+      .delete(pushSubscriptions)
+      .where(and(eq(pushSubscriptions.endpoint, endpoint), eq(pushSubscriptions.userId, userId)))
+      .returning({ id: pushSubscriptions.id });
+  }
+
+  /**
+   * Internal cleanup for 404/410 expired push endpoints reported by push relay
+   */
+  async deleteExpiredSubscription(endpoint: string) {
     await db.delete(pushSubscriptions).where(eq(pushSubscriptions.endpoint, endpoint));
   }
 
@@ -65,7 +75,7 @@ export class PushService {
    * Get user preferences (or create defaults)
    */
   async getPreferences(userId: string) {
-    let prefs = await db
+    const prefs = await db
       .select()
       .from(notificationPreferences)
       .where(eq(notificationPreferences.userId, userId))
@@ -83,15 +93,62 @@ export class PushService {
   }
 
   /**
-   * Update user preferences
+   * Sanitize & allowlist notification preference fields to prevent mass assignment
+   */
+  static sanitizePreferencePatch(payload: Record<string, unknown> | null | undefined) {
+    const raw = payload && typeof payload === 'object' ? payload : {};
+    const sanitized: Record<string, unknown> = {};
+
+    const booleanKeys = [
+      'enabled',
+      'dailyInsightEnabled',
+      'budgetWarningEnabled',
+      'forecastWarningEnabled',
+      'debtReminderEnabled',
+      'anomalyEnabled',
+      'goalEnabled',
+    ] as const;
+
+    for (const key of booleanKeys) {
+      if (raw[key] !== undefined) {
+        sanitized[key] = Boolean(raw[key]);
+      }
+    }
+
+    const timeRegex = /^([01]\d|2[0-3]):([0-5]\d)$/;
+    for (const timeKey of ['deliveryTime', 'quietHoursStart', 'quietHoursEnd'] as const) {
+      if (typeof raw[timeKey] === 'string' && timeRegex.test(raw[timeKey].trim())) {
+        sanitized[timeKey] = raw[timeKey].trim();
+      }
+    }
+
+    if (typeof raw.timezone === 'string') {
+      const tz = raw.timezone.trim().slice(0, 64);
+      if (tz) {
+        try {
+          Intl.DateTimeFormat('en-US', { timeZone: tz });
+          sanitized.timezone = tz;
+        } catch {
+          // Ignore invalid IANA timezone identifiers
+        }
+      }
+    }
+
+    return sanitized;
+  }
+
+  /**
+   * Update user preferences using strict allowlisted fields
    */
   async updatePreferences(userId: string, payload: any) {
     const existing = await this.getPreferences(userId);
+    const safeUpdate = PushService.sanitizePreferencePatch(payload);
+    if (Object.keys(safeUpdate).length === 0) {
+      return existing;
+    }
     const [updated] = await db
       .update(notificationPreferences)
-      .set({
-        ...payload,
-      })
+      .set(safeUpdate)
       .where(eq(notificationPreferences.userId, userId))
       .returning();
     return updated;
@@ -146,7 +203,7 @@ export class PushService {
         if (error.statusCode === 404 || error.statusCode === 410) {
           // Subscription has expired or is no longer valid
           console.log('Subscription expired. Deleting endpoint:', sub.endpoint);
-          await this.deleteSubscription(sub.endpoint);
+          await this.deleteExpiredSubscription(sub.endpoint);
         } else {
           console.error('Error sending push notification:', error);
         }

@@ -215,43 +215,47 @@ const TAB_REACTIONS: Partial<
 > = {
   accounts: {
     state: 'review',
-    message: 'Inspecting wallet balances, FX rates & double-entry integrity.',
+    message: 'Auditing wallet taxonomy, GL codes & double-entry integrity, sir.',
   },
   transactions: {
     state: 'review',
-    message: 'Tracking expenses, splits & net reimbursements.',
+    message: 'Monitoring ledger entries, splits & net reimbursements, sir.',
   },
   calendar: {
     state: 'waiting',
-    message: 'Monitoring payroll dates & 14-day commitment due dates.',
+    message: 'Tracking payday cycles, pocket-sweep closeouts & upcoming commitments, sir.',
   },
   subscriptions: {
     state: 'review',
-    message: 'Auditing recurring renewals, upgrades & unused passes.',
+    message: 'Inspecting fixed passes, variable utility ranges & rolling baselines, sir.',
   },
   investments: {
     state: 'running',
-    message: 'Tracking your live Binance & equity positions.',
+    message: 'Live telemetry active across your Binance & equity positions, sir.',
   },
   forecast: {
     state: 'review',
-    message: 'Projecting your 90-day cash flow & runway scenarios.',
+    message: 'Modeling your 90-day cash flow & runway scenarios, sir.',
   },
   budgets: {
     state: 'review',
-    message: 'Checking category burn caps & 50/30/20 pace.',
+    message: 'Checking Routine Monthly burn caps & Retained-in-Bank pace, sir.',
   },
   goals: {
     state: 'jumping',
-    message: 'Every contribution brings your goals closer.',
+    message: 'Every contribution brings your target vaults closer, sir.',
   },
   debts: {
     state: 'review',
-    message: 'Watching pending receivables & debt payoff schedules.',
+    message: 'Tracking pending receivables & debt settlement schedules, sir.',
+  },
+  analytics: {
+    state: 'review',
+    message: 'Synthesizing daily living burn, weekday profiles & cycle trends, sir.',
   },
   calculators: {
     state: 'waiting',
-    message: 'Ready to simulate What-If scenarios with you.',
+    message: 'Standing by to simulate What-If scenarios whenever you are ready, sir.',
   },
 };
 
@@ -326,33 +330,33 @@ export const SpexCompanionPet: React.FC<SpexCompanionPetProps> = ({
 
     let tone: 'positive' | 'warning' | 'alert' = 'positive';
     let state: SpexAnimationState = 'waving';
-    let headline = `Finances on track: ${fmt(safeToSpend)} MAD safe to spend.`;
+    let headline = `All systems nominal, sir: ${fmt(safeToSpend)} MAD safe to spend.`;
     let subtext = `${daysUntilPayday}d to payday · Daily allowance left: ${fmt(dailyRemaining)} MAD.`;
 
     if (!kpis) {
       return {
         tone: 'positive' as const,
         state: 'idle' as SpexAnimationState,
-        headline: 'SPEX AI Companion ready across your workspace.',
-        subtext: 'Click me anytime for health audits, signals, or What-If scenarios.',
+        headline: 'At your service, sir. Spex telemetry is standing by.',
+        subtext: 'Click anytime for diagnostics, signals, or What-If simulations.',
       };
     }
 
     if (forecastExpected < 0) {
       tone = 'alert';
       state = 'failed';
-      headline = `Forecast Alert: Potential ${fmt(Math.abs(forecastExpected))} MAD shortfall before payday.`;
-      subtext = 'Tap Audit Health to identify top discretionary cuts.';
+      headline = `Advisory alert, sir: projected ${fmt(Math.abs(forecastExpected))} MAD shortfall before payday.`;
+      subtext = 'Select Audit Health to pinpoint discretionary trims.';
     } else if (dailyStatus === 'critical') {
       tone = 'warning';
       state = 'review';
-      headline = `Daily allowance reached: ${fmt(kpis.dailySpent ?? 0)} MAD spent today.`;
-      subtext = 'Pacing remaining days will protect your emergency buffer.';
+      headline = `Daily allowance reached, sir: ${fmt(kpis.dailySpent ?? 0)} MAD spent today.`;
+      subtext = 'Pacing the remaining days will keep your emergency vault intact.';
     } else if (safeToSpend < (kpis.emergencyBuffer ?? 0)) {
       tone = 'warning';
       state = 'review';
-      headline = 'Liquidity is approaching your emergency safety buffer.';
-      subtext = `${fmt(dailyRemaining)} MAD/day remaining · Simulate before major purchases.`;
+      headline = 'Caution, sir — liquidity is nearing your emergency buffer.';
+      subtext = `${fmt(dailyRemaining)} MAD/day remaining · Simulate before major outlays.`;
     }
 
     return { tone, state, headline, subtext };
@@ -549,9 +553,9 @@ export const SpexCompanionPet: React.FC<SpexCompanionPetProps> = ({
       const detail = (e as CustomEvent).detail;
       if (!detail) return;
       if (detail.type === 'success') {
-        triggerReaction('jumping', detail.message || 'Awesome! Balances updated!', 2800);
+        triggerReaction('jumping', detail.message || 'Done, sir. Ledger balances reconciled.', 2800);
       } else if (detail.type === 'error') {
-        triggerReaction('failed', detail.message || 'Uh oh, let us check that!', 3000);
+        triggerReaction('failed', detail.message || 'A slight snag, sir — let us inspect that.', 3000);
       } else {
         triggerReaction('waving', detail.message, 2400);
       }
@@ -642,21 +646,23 @@ export const SpexCompanionPet: React.FC<SpexCompanionPetProps> = ({
   };
 
   // Minimized Dock Pill
-  if (mode === 'minimized') {
+  const shouldRenderCompactDock =
+    mode === 'minimized' || (!isMenuOpen && (!isDesktopViewport || activeTab === 'settings'));
+
+  if (shouldRenderCompactDock) {
     return (
       <button
         type="button"
         onClick={() => {
           updateMode('perched');
-          if (facts.length > 0) {
-            triggerRandomSignal(true);
-          } else {
-            triggerReaction(pulse.state, pulse.headline, 3400);
+          setIsMenuOpen(true);
+          if (facts.length > 0 && !menuSignalFact) {
+            triggerRandomSignal(false);
           }
         }}
-        style={{ left: `${sidebarSideOffsetPx}px` }}
-        className="fixed bottom-20 md:bottom-4 z-40 inline-flex items-center gap-1.5 rounded-full bg-white/95 dark:bg-gray-900/95 border border-gray-200 dark:border-gray-700 px-2.5 py-1.5 shadow-lg backdrop-blur-md hover:scale-105 transition-all group cursor-pointer"
+        className="fixed bottom-[4.75rem] right-3 md:bottom-4 md:right-5 z-40 inline-flex items-center gap-1.5 rounded-full bg-white/95 dark:bg-gray-900/95 border border-gray-200 dark:border-gray-700 px-2.5 py-1.5 shadow-lg backdrop-blur-md hover:scale-105 transition-all group cursor-pointer"
         title={pulse.headline}
+        aria-label="Open Spex AI companion"
       >
         <div className="relative">
           <SpexSprite state="idle" className="w-6 h-6" />
@@ -668,7 +674,7 @@ export const SpexCompanionPet: React.FC<SpexCompanionPetProps> = ({
             />
           )}
         </div>
-        <span className="text-[11px] font-bold text-gray-800 dark:text-gray-200 pr-1">
+        <span className="text-[11px] font-bold text-gray-800 dark:text-gray-200 pr-0.5">
           Spex AI
         </span>
       </button>
@@ -676,12 +682,12 @@ export const SpexCompanionPet: React.FC<SpexCompanionPetProps> = ({
   }
 
   const QUICK_ACTIONS: { id: SpexAnimationState; label: string; msg: string }[] = [
-    { id: 'waving', label: 'Wave', msg: pulse.headline },
+    { id: 'waving', label: 'Brief', msg: pulse.headline },
     { id: 'jumping', label: 'Pulse', msg: pulse.subtext },
-    { id: 'running', label: 'Dance', msg: 'Computing 360° portfolio & budget vectors!' },
-    { id: 'review', label: 'Audit', msg: 'Inspecting subscriptions & wallet balances…' },
-    { id: 'waiting', label: 'Wait', msg: 'Listening! Click Ask Spex to start a chat.' },
-    { id: 'look', label: '16° Gaze', msg: 'Move your cursor around—I track all 16 angles!' },
+    { id: 'running', label: 'Scan', msg: 'Computing 360° portfolio & budget telemetry, sir.' },
+    { id: 'review', label: 'Audit', msg: 'Inspecting variable bills & wallet taxonomy, sir…' },
+    { id: 'waiting', label: 'Standby', msg: 'Standing by for your directive, sir. Click Ask Spex.' },
+    { id: 'look', label: '16° Gaze', msg: 'Optical tracking online across all 16 angles, sir.' },
   ];
 
   const displayedSignal = activeSignalFact || menuSignalFact;

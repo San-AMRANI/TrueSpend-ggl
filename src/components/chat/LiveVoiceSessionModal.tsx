@@ -86,7 +86,7 @@ function downsampleTo16kHz(samples: Float32Array, inputSampleRate: number): Floa
 // Audio chunk decoding lives in liveVoiceHelpers.decodeBase64AudioToPcmFloat32
 
 const LIVE_QUICK_PROMPTS = [
-  'What can I safely spend today, and what bills or commitments are due soon?',
+  'Brief me on what I can safely spend today, my Data Game streak, and any variable bills due soon.',
   'Walk me through my Unified Net Worth across wallets, Binance/stocks, and external assets.',
   'Where did I spend the most this cycle, and which days do I burn the fastest?',
 ];
@@ -850,8 +850,31 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
         transportModeRef.current = 'websocket';
         setTransportMode('websocket');
 
+        let wsTicket: string | null = null;
+        try {
+          const ticketResp = await apiClient.post<{ ticket?: string }>(
+            '/api/chat/live-ticket',
+            {},
+            freshToken,
+          );
+          wsTicket = ticketResp?.ticket || null;
+        } catch {
+          wsTicket = null;
+        }
+        if (attemptIdRef.current !== myAttemptId) return;
+
+        if (!wsTicket) {
+          if (capabilities?.sseVoiceSupported ?? true) {
+            activateSseTransport(myAttemptId);
+            return;
+          }
+          setErrorMessage('Unable to obtain a secure voice stream ticket. Please try again.');
+          setStatus('error');
+          return;
+        }
+
         const wsPath = capabilities?.wsPath || '/api/live';
-        const wsUrl = getWebSocketUrl(wsPath, freshToken);
+        const wsUrl = getWebSocketUrl(wsPath, wsTicket, 'ticket');
         const ws = new WebSocket(wsUrl);
         wsRef.current = ws;
 
@@ -1163,15 +1186,15 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
           </div>
 
           <p className="mt-2 text-xs font-medium text-gray-700 dark:text-gray-200">
-            {status === 'connecting' && 'Connecting to Gemini Live voice stream…'}
-            {status === 'processing' && 'Spex is thinking & synthesizing voice…'}
+            {status === 'connecting' && 'Bringing Spex Live voice telemetry online…'}
+            {status === 'processing' && 'Spex is analyzing & synthesizing voice…'}
             {status === 'ready' &&
               (isMuted
-                ? 'Microphone muted — tap the mic icon or pick a starter'
+                ? 'Microphone muted — tap the mic icon or pick a briefing'
                 : isVadSpeaking
-                  ? 'Listening to you — pause briefly when finished'
-                  : 'Listening — speak naturally with Spex')}
-            {status === 'speaking' && 'Spex is speaking'}
+                  ? 'Listening, sir — pause briefly when finished'
+                  : 'At your service, sir — speak naturally with Spex')}
+            {status === 'speaking' && 'Spex is briefing you'}
             {status === 'error' && 'Voice connection interrupted'}
             {status === 'closed' && 'Voice session ended'}
           </p>

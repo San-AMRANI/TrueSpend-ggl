@@ -1,6 +1,5 @@
 // Secure, Encrypted & Recoverable Offline Transaction Outbox with Idempotency Keys
 import { getApiAccessToken } from '../services/api/apiClient';
-import { getApiUrl } from './capacitorBridge';
 
 export interface OfflineOutboxItem {
   idempotencyKey: string;
@@ -308,6 +307,9 @@ export function clearOfflineFinancialCachesOnLogout(): { preservedPendingCount: 
   const envelope = readEnvelope(userScope);
   memoryOutboxCache.clear();
   if (typeof window !== 'undefined') {
+    try {
+      localStorage.removeItem('truespend_last_user_scope');
+    } catch {}
     window.dispatchEvent(
       new CustomEvent('truespend:outbox-updated', { detail: { count: envelope.items.length } })
     );
@@ -373,7 +375,7 @@ export async function flushOfflineOutbox(
     }
 
     try {
-      const response = await fetch(getApiUrl('/api/transactions'), {
+      const response = await fetch('/api/transactions', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

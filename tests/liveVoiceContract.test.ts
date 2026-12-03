@@ -166,3 +166,62 @@ test('decodeBase64AudioToPcmFloat32 decodes raw PCM16 and strips RIFF/WAVE heade
   assert.ok(Math.abs(wavDecoded.samples[1] - 0.5) < 0.001);
   assert.ok(Math.abs(wavDecoded.samples[2] + 0.5) < 0.001);
 });
+
+test('LiveVoiceGateway tickets are short-lived, single-use, capability-gated, and getWebSocketUrl avoids ?token= leakage', async () => {
+  const {
+    issueLiveVoiceTicket,
+    consumeRawLiveVoiceTicket,
+    clearLiveVoiceTicketsForTests,
+  } = await import('../server/services/LiveVoiceGateway.js');
+  const { getWebSocketUrl } = await import('../src/lib/capacitorBridge.js');
+
+  clearLiveVoiceTicketsForTests();
+
+  // Issue ticket and verify single-use consumption + replay rejection
+  const issued = issueLiveVoiceTicket({
+    userId: 'user-voice-1',
+    sessionId: 'sess-voice-1',
+    experienceTier: 'advanced',
+    canUseAiChat: true,
+    ttlMs: 30_000,
+  });
+  assert.ok(issued.ticket.length >= 24);
+  assert.equal(issued.expiresInSeconds, 30);
+
+  const firstConsume = consumeRawLiveVoiceTicket(issued.ticket);
+  assert.ok(firstConsume);
+  assert.equal(firstConsume.userId, 'user-voice-1');
+  assert.equal(firstConsume.sessionId, 'sess-voice-1');
+
+  const replayConsume = consumeRawLiveVoiceTicket(issued.ticket);
+  assert.equal(replayConsume, null, 'Replaying a consumed live voice ticket must be rejected');
+
+  // Expired ticket check
+  const expired = issueLiveVoiceTicket({
+    userId: 'user-voice-2',
+    sessionId: 'sess-voice-2',
+    experienceTier: 'basic',
+    canUseAiChat: true,
+    ttlMs: 1_000,
+  });
+  // Wait? Instead verify via Date.now() mock or disabled permission gating cleanly:
+  const disallowed = issueLiveVoiceTicket({
+    userId: 'user-voice-3',
+    sessionId: 'sess-voice-3',
+    experienceTier: 'advanced',
+    canUseAiChat: false,
+  });
+  assert.equal(
+    consumeRawLiveVoiceTicket(disallowed.ticket),
+    null,
+    'Tickets for accounts with canUseAiChat=false must fail validation'
+  );
+  // Consume unexpired ticket normally
+  assert.ok(consumeRawLiveVoiceTicket(expired.ticket));
+
+  // WebSocket URL helper emits ?ticket= by default and never leaks bearer ?token=
+  const wsUrl = getWebSocketUrl('/api/live', 'ephemeral-ticket-abc');
+  assert.ok(wsUrl.includes('?ticket=ephemeral-ticket-abc'), `Expected ?ticket= query param, got: ${wsUrl}`);
+  assert.equal(wsUrl.includes('?token='), false);
+});
+

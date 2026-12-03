@@ -3,6 +3,7 @@ import { transactionService } from './TransactionService.js';
 import { walletRepository } from '../repositories/WalletRepository.js';
 import { transactionRepository } from '../repositories/TransactionRepository.js';
 import { resolveSubscriptionCategory } from '../../src/lib/categories.js';
+import { coreAuditService } from './CoreAuditService.js';
 
 export interface CreateSubscriptionDTO {
   name: string;
@@ -306,6 +307,8 @@ export class SubscriptionService {
       }
     }
 
+    await coreAuditService.reconcileSubscriptionOccurrences(userId, createdSub.id).catch(() => undefined);
+
     return createdSub;
   }
 
@@ -375,12 +378,15 @@ export class SubscriptionService {
       updateData.nextBillingDate = dto.nextBillingDate ? new Date(dto.nextBillingDate) : null;
     }
 
-    return await subscriptionRepository.update(id, userId, updateData);
+    const updated = await subscriptionRepository.update(id, userId, updateData);
+    await coreAuditService.reconcileSubscriptionOccurrences(userId, id).catch(() => undefined);
+    return updated;
   }
 
   async deleteSubscription(userId: string, id: string) {
     await this.getSubscriptionById(id, userId);
     await subscriptionRepository.deleteByIdAndUserId(id, userId);
+    await coreAuditService.reconcileSubscriptionOccurrences(userId, id).catch(() => undefined);
     return { success: true };
   }
 
@@ -467,6 +473,14 @@ export class SubscriptionService {
       ...(nextBaselineAmount ? { amount: nextBaselineAmount } : {}),
     });
 
+    await coreAuditService
+      .reconcileSubscriptionOccurrences(userId, id, {
+        settledDate: dateToUse,
+        linkedTransactionId: createdTx.id,
+        paidAmount,
+      })
+      .catch(() => undefined);
+
     return {
       subscription: updatedSub,
       transaction: createdTx,
@@ -519,7 +533,7 @@ export class SubscriptionService {
     if (dto.nextBillingDate !== undefined) {
       nextBillingDateValue = dto.nextBillingDate ? new Date(dto.nextBillingDate) : null;
     } else if (dto.recalculateNextDate !== false) {
-      nextBillingDateValue = advanceDateByCycle(new Date(`${effectiveIso}T00:00:00`), newCycle);
+      nextBillingDateValue = advanceDateByCycle(new Date(`${effectiveIso}T12:00:00.000Z`), newCycle);
     }
 
     const paymentMode = dto.paymentMode || 'none';
@@ -584,6 +598,8 @@ export class SubscriptionService {
       status: dto.status || (sub.status === 'planned' && chargedAmount > 0 ? 'active' : sub.status),
       notes: finalNotes,
     });
+
+    await coreAuditService.reconcileSubscriptionOccurrences(userId, id).catch(() => undefined);
 
     const monthlyDelta = Math.round((newMonthly - oldMonthly) * 100) / 100;
     return {

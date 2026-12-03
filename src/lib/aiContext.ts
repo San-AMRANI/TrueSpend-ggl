@@ -22,6 +22,15 @@ import {
 import { computeHolisticForecast } from './predictiveEngine.js';
 import { generateFinancialPeriodsLedger } from './cashFlowEngine.js';
 import { netExpenseOf, isReimbursementIncome } from './finance.js';
+import {
+  computeBalanceSheetSummary,
+  getAccountSubtypeMeta,
+  getGlCodeForWallet,
+} from './accountTaxonomy.js';
+import {
+  computeDataGameProfile,
+  computeExecutiveKpiMatrix,
+} from './dataGameEngine.js';
 
 export type AiDataFocusScope =
   | 'all'
@@ -245,6 +254,7 @@ export function buildAiContextSnapshot({
 
   const resolvedUserProfile = {
     name: userProfile?.displayName || userProfile?.username || userSettings?.displayName || null,
+    preferredAddress: 'sir',
     employmentType:
       userSettings?.employmentType || userProfile?.employmentType || 'salaried',
     financialCycleMode:
@@ -263,7 +273,90 @@ export function buildAiContextSnapshot({
         0
     ),
     experienceTier: userSettings?.experienceTier || userProfile?.experienceTier || 'basic',
+    pocketSweepMode:
+      userSettings?.pocketSweepMode || (userProfile as any)?.pocketSweepMode || null,
   };
+
+  const pendingReceivablesTotal = amountOf(
+    debts
+      .filter((d) => d.type === 'Receivable' && d.status === 'Pending')
+      .reduce((s, d) => s + amountOf(d.remainingBalance ?? d.originalAmount), 0)
+  );
+  const pendingPayablesTotal = amountOf(
+    debts
+      .filter((d) => d.type === 'Payable' && d.status === 'Pending')
+      .reduce((s, d) => s + amountOf(d.remainingBalance ?? d.originalAmount), 0)
+  );
+
+  const balanceSheetSummary = kpis
+    ? computeBalanceSheetSummary(kpis.accounts || [], {
+        stockPortfolioMad: investmentsData?.totalPortfolioValueMad || 0,
+        activeReceivablesMad: pendingReceivablesTotal,
+        activePayablesMad: pendingPayablesTotal,
+      })
+    : null;
+
+  const dataGameProfile = (() => {
+    try {
+      const profile = computeDataGameProfile({
+        kpis,
+        transactions,
+        budgets,
+        payrolls,
+        debts,
+        goals,
+        subscriptions,
+        investmentsData,
+      });
+      return {
+        level: profile.level,
+        tierTitle: profile.tierTitle,
+        totalXp: profile.totalXp,
+        levelProgressPct: amountOf(profile.levelProgressPct),
+        currentUnderCapStreakDays: profile.currentUnderCapStreak,
+        bestUnderCapStreakDays: profile.bestUnderCapStreak,
+        zeroSpendDaysLast30d: profile.zeroSpendDays30d,
+        challenges: profile.challenges.slice(0, 5).map((c) => ({
+          title: c.title,
+          status: c.status,
+          current: c.currentLabel,
+          target: c.targetLabel,
+          progressPct: amountOf(c.progressPct),
+          xpReward: c.xpReward,
+        })),
+        personalRecords: profile.records.slice(0, 5).map((r) => ({
+          label: r.label,
+          value: r.value,
+          context: r.context,
+        })),
+      };
+    } catch {
+      return null;
+    }
+  })();
+
+  const executiveKpiMatrix = (() => {
+    try {
+      return computeExecutiveKpiMatrix({
+        kpis,
+        transactions,
+        budgets,
+        payrolls,
+        debts,
+        goals,
+        subscriptions,
+        investmentsData,
+      }).map((tile) => ({
+        id: tile.id,
+        label: tile.label,
+        value: tile.value,
+        sublabel: tile.sublabel,
+        tone: tile.tone,
+      }));
+    } catch {
+      return [];
+    }
+  })();
 
   return {
     asOf: dateKey(new Date()),
@@ -291,11 +384,16 @@ export function buildAiContextSnapshot({
           const liabilityBalance = amountOf((w as any).liabilityBalance);
           const creditUtilizationPct =
             creditLimit > 0 ? amountOf((liabilityBalance / creditLimit) * 100) : null;
+          const subtypeMeta = getAccountSubtypeMeta((w as any).accountSubtype, w.type);
+          const glInfo = getGlCodeForWallet(w);
           return {
             id: w.id,
             name: w.name,
             type: w.type,
-            accountSubtype: (w as any).accountSubtype || null,
+            accountSubtype: subtypeMeta.subtype,
+            accountingClass: subtypeMeta.accountingClass,
+            glCode: glInfo.code,
+            safeToSpendRole: subtypeMeta.safeToSpendRole,
             institutionName: (w as any).institutionName || null,
             currency: (w as any).currency || 'MAD',
             isMain: Boolean((w as any).isMain),
@@ -318,6 +416,39 @@ export function buildAiContextSnapshot({
           };
         })
       : [],
+    balanceSheetTaxonomy: balanceSheetSummary
+      ? {
+          liquidAssetsMad: amountOf(balanceSheetSummary.liquidAssetsMad),
+          reserveAssetsMad: amountOf(balanceSheetSummary.reserveAssetsMad),
+          growthAssetsMad: amountOf(balanceSheetSummary.growthAssetsMad),
+          receivablesMad: amountOf(balanceSheetSummary.receivablesMad),
+          creditLiabilitiesMad: amountOf(balanceSheetSummary.creditLiabilitiesMad),
+          debtPayablesMad: amountOf(balanceSheetSummary.debtPayablesMad),
+          netEquityMad: amountOf(balanceSheetSummary.netEquityMad),
+          liquidSharePct: amountOf(balanceSheetSummary.liquidSharePct),
+          reserveSharePct: amountOf(balanceSheetSummary.reserveSharePct),
+          growthSharePct: amountOf(balanceSheetSummary.growthSharePct),
+          debtToAssetPct: amountOf(balanceSheetSummary.debtToAssetPct),
+        }
+      : null,
+    dataGameProfile,
+    executiveKpiMatrix,
+    systemArchitectureGuide: {
+      navigationTabs: [
+        'Overview (12-KPI Matrix, Financial Data Game, Safe-to-Spend Waterfall, Daily Allowance)',
+        'Accounts & Wallets (13 Accounting Subtypes, GL Codes 10xx/11xx/12xx/20xx, Per-Wallet Analytics Charts, Statement Import, Review Inbox, Journal Audit, External Wealth & FX)',
+        'Transactions (Full Ledger, Split-Bills & Reimbursements, Partial Payments, Context Tagging)',
+        'Budgets (Routine Monthly vs Combined View, Bank-as-Savings Retained in Bank, Spex Pattern Auto-Budget Plan)',
+        'Subscriptions (Fixed & Variable Utility Bills, Seasonal Min/Max Ranges, Rolling-Average Baseline Learning, Inline Pay Prompts, Auto-Detection)',
+        'Investments (Live Binance Multi-Wallet Spot/Funding/Earn, Global & Moroccan Stocks, Fee Drag, Breakeven & 5y DRIP Forensics)',
+        'Analytics (Daily Living Burn, Spend Size Distribution, Weekday Spend Profile, Budget Pacing, Multi-Cycle Trend, 90d Heatmap)',
+        'Financial Calendar & Reports (Payday Cycles, 90d Commitment Radar, Automated Monthly Pocket-Sweep Closeout, Cash Recovery & Yearly Audit)',
+        'Debts & Goals (Payables/Receivables, APR Payoff, Forgiveness, Linked Goal Vaults)',
+        'Spending Contexts (Trips, Projects, Life Events separated from Routine Budgets)',
+        'Calculators (What-If Purchase, Loan, Savings & Compound Simulators)',
+        'Settings (6-Section Workspace: General, Appearance, Payday & Automation, Notifications, Security, Backups & Mobile + Android Companion Auto-Logging Listener & Seamless In-Place Auto-Updater)',
+      ],
+    },
     kpis: kpis
       ? {
           safeToSpendMad: amountOf(kpis.safeToSpend),
@@ -846,12 +977,34 @@ export function buildAiContextSnapshot({
       hasScope('debts_goals') || hasScope('budgets') || hasScope('assets_radar') || isAll
         ? subscriptions.map((sub) => {
             const amt = amountOf(sub.amount);
+            const isVariable = sub.billingType === 'variable';
             return {
               id: sub.id,
               name: sub.name,
               amountMad: amt,
               currency: sub.currency || 'MAD',
               billingCycle: sub.billingCycle,
+              billingType: sub.billingType || 'fixed',
+              ...(isVariable
+                ? {
+                    minExpectedAmountMad:
+                      sub.minExpectedAmount != null ? amountOf(sub.minExpectedAmount) : null,
+                    maxExpectedAmountMad:
+                      sub.maxExpectedAmount != null ? amountOf(sub.maxExpectedAmount) : null,
+                    autoUpdateBaseline: Boolean(sub.autoUpdateBaseline),
+                    variableStats: sub.variableStats
+                      ? {
+                          paymentCount: sub.variableStats.paymentCount,
+                          lastPaidAmountMad: sub.variableStats.lastPaidAmount,
+                          lastPaidDate: sub.variableStats.lastPaidDate,
+                          rollingAvgAmountMad: sub.variableStats.rollingAvgAmount,
+                          actualMinMad: sub.variableStats.actualMinAmount,
+                          actualMaxMad: sub.variableStats.actualMaxAmount,
+                          lastVariancePct: sub.variableStats.lastVariancePct,
+                        }
+                      : null,
+                  }
+                : {}),
               normalizedMonthlyMad: normalizedMonthlySubCost(amt, sub.billingCycle),
               category: sub.category,
               walletId: sub.walletId || null,

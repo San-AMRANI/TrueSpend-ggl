@@ -9,6 +9,7 @@ import {
   DetectedSubscription,
   Wallet,
   Goal,
+  Payroll,
   SubscriptionBillingCycle,
   SubscriptionStatus,
 } from '../../types';
@@ -20,6 +21,8 @@ import {
   shiftDateByCycle,
   computeTermProgress,
   isVariableSubscription,
+  getFinancialForecastPeriods,
+  countSubscriptionOccurrencesInPeriod,
 } from '../../lib/subscriptionCycles';
 import { expenseCategories, resolveSubscriptionCategory } from '../../lib/categories';
 import {
@@ -60,6 +63,7 @@ interface SubscriptionsTabProps {
   subscriptions: Subscription[];
   wallets: Wallet[];
   goals: Goal[];
+  payrolls?: Payroll[];
   monthlySalary?: number;
   avgDailySpend?: number;
   onCreateSubscription: (
@@ -232,6 +236,7 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
   subscriptions,
   wallets,
   goals,
+  payrolls = [],
   monthlySalary = 0,
   onCreateSubscription,
   onUpdateSubscription,
@@ -406,59 +411,29 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
       .sort((a, b) => new Date(a.nextBillingDate!).getTime() - new Date(b.nextBillingDate!).getTime());
   }, [activeSubs]);
 
-  // 90-Day Cashflow Forecast (Month 0, Month 1, Month 2)
+  // 90-Day Cashflow Forecast (3 consecutive Financial Periods when payrolls define cycles, else calendar months)
   const ninetyDayForecast = useMemo(() => {
-    const now = new Date();
-    const buckets = [0, 1, 2].map((offset) => {
-      const targetMonthDate = new Date(now.getFullYear(), now.getMonth() + offset, 1);
-      const year = targetMonthDate.getFullYear();
-      const month = targetMonthDate.getMonth();
-      const label = targetMonthDate.toLocaleDateString('en-US', { month: 'short', year: 'numeric' });
-
+    const buckets = getFinancialForecastPeriods(payrolls, 3);
+    return buckets.map((bucket, bucketIdx) => {
       let totalCashDue = 0;
       const items: Array<{ id: string; name: string; icon: string; amount: number; isPlanned: boolean; cycleLabel: string }> = [];
 
       subscriptions
         .filter((s) => s.status === 'active' || s.status === 'planned')
         .forEach((sub) => {
-          const amt = parseFloat(sub.amount) || 0;
           const meta = getCycleMeta(sub.billingCycle);
           const isPlanned = sub.status === 'planned';
-
-          if (!sub.nextBillingDate) {
-            if (!meta.isMultiMonth && !isPlanned) {
-              totalCashDue += amt;
-              items.push({
-                id: sub.id,
-                name: sub.name,
-                icon: sub.icon || '📱',
-                amount: amt,
-                isPlanned,
-                cycleLabel: meta.shortLabel,
-              });
-            }
-            return;
-          }
-
-          const nextDate = new Date(sub.nextBillingDate);
-          if (isNaN(nextDate.getTime())) return;
-
-          const monthDiff = (year - nextDate.getFullYear()) * 12 + (month - nextDate.getMonth());
-          const intervalMonths = Math.max(1, Math.round(meta.months));
-
-          const hitsThisMonth =
-            (year === nextDate.getFullYear() && month === nextDate.getMonth()) ||
-            (!isPlanned && monthDiff > 0 && monthDiff % intervalMonths === 0);
-
-          if (hitsThisMonth) {
-            const occurrencesInMonth = sub.billingCycle === 'weekly' ? 4 : sub.billingCycle === 'biweekly' ? 2 : 1;
-            const monthCharge = amt * occurrencesInMonth;
-            totalCashDue += monthCharge;
+          const res = countSubscriptionOccurrencesInPeriod(sub, bucket.start, bucket.end, {
+            includePlanned: true,
+            includeOverdue: bucketIdx === 0,
+          });
+          if (res.occurrencesInPeriod > 0 && res.periodCommitmentAmount > 0) {
+            totalCashDue += res.periodCommitmentAmount;
             items.push({
               id: sub.id,
               name: sub.name,
               icon: sub.icon || '📱',
-              amount: monthCharge,
+              amount: res.periodCommitmentAmount,
               isPlanned,
               cycleLabel: meta.shortLabel,
             });
@@ -466,14 +441,13 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
         });
 
       return {
-        label,
+        label: bucket.label,
+        isFinancialPeriod: bucket.isFinancialPeriod,
         totalCashDue,
         items,
       };
     });
-
-    return buckets;
-  }, [subscriptions]);
+  }, [subscriptions, payrolls]);
 
   // Category Breakdown
   const categoryBreakdown = useMemo(() => {
@@ -951,7 +925,7 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
         newBillingCycle: activeSwitchCycle,
         effectiveDate: switchEffectiveDate,
         recalculateNextDate: switchRecalculateExpiry,
-        nextBillingDate: switchNextBillingDate ? new Date(`${switchNextBillingDate}T00:00:00`).toISOString() : null,
+        nextBillingDate: switchNextBillingDate ? new Date(`${switchNextBillingDate}T12:00:00.000Z`).toISOString() : null,
         walletId: switchWalletId || null,
         paymentMode: switchPaymentMode,
         paymentAmount:
@@ -1212,11 +1186,13 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
                     <div>
                       <div className="flex items-center justify-between text-xs">
                         <span className="font-semibold text-gray-900 dark:text-gray-100">
-                          {idx === 0 ? `This Month (${bucket.label})` : bucket.label}
+                          {idx === 0
+                            ? `${bucket.isFinancialPeriod ? 'Current Period' : 'This Month'} (${bucket.label})`
+                            : bucket.label}
                         </span>
                         {isHeavyMonth && (
                           <span className="text-[11px] font-medium text-amber-600 dark:text-amber-400">
-                            Lump-sum month
+                            {bucket.isFinancialPeriod ? 'Heavy period' : 'Lump-sum month'}
                           </span>
                         )}
                       </div>

@@ -185,7 +185,7 @@ export function computeFinancialState(input: FinancialEngineInput) {
 
     const inCurrentMonth = currentFm
       ? isInFinancialMonth(txDate, input.payrolls, currentFm.year, currentFm.month)
-      : (txDate.getUTCFullYear() === today.getFullYear() && txDate.getUTCMonth() === today.getMonth());
+      : (transactionDay.getFullYear() === today.getFullYear() && transactionDay.getMonth() === today.getMonth());
 
     if (inCurrentMonth && transactionDay <= today) {
       if (tx.type === 'Transfer') {

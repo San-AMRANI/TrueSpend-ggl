@@ -1033,51 +1033,74 @@ export class CoreAuditService {
       return updated;
     }
 
-    // Create transaction from unmatched statement row
+    // Create transaction from unmatched statement row atomically with double-entry journal & idempotency
+    if (row.matchStatus === 'confirmed_created' && row.linkedTransactionId) {
+      return row;
+    }
+
     const amtNum = Number(row.amount || 0);
     const txType: 'Income' | 'Expense' = amtNum >= 0 ? 'Income' : 'Expense';
     const absAmt = Math.abs(amtNum);
-    const { rate } = await this.resolveHistoricalRateToMad(userId, row.currency, row.rowDate);
-    const madAmount = Number((absAmt * rate).toFixed(2));
+    const idempKey = `stmt-row-${row.id}`;
 
-    const [createdTx] = await db
-      .insert(transactions)
-      .values({
+    return await db.transaction(async (txDb) => {
+      const { rate } = await this.resolveHistoricalRateToMad(userId, row.currency, row.rowDate, undefined, txDb);
+      const madAmount = Number((absAmt * rate).toFixed(2));
+
+      const existingTxRows = await txDb
+        .select()
+        .from(transactions)
+        .where(and(eq(transactions.userId, userId), eq(transactions.idempotencyKey, idempKey)))
+        .limit(1);
+
+      const createdTx =
+        existingTxRows[0] ||
+        (
+          await txDb
+            .insert(transactions)
+            .values({
+              userId,
+              walletId: row.walletId,
+              amount: String(madAmount),
+              nativeAmount: String(absAmt),
+              currency: row.currency || 'MAD',
+              exchangeRateUsed: String(rate),
+              fxSource: 'locked_at_posting',
+              idempotencyKey: idempKey,
+              type: txType,
+              category: decision.category || (txType === 'Income' ? '📥 Income' : '🧾 Bills & Utilities'),
+              notes: `[Statement Import] ${row.description}`,
+              createdAt: new Date(`${row.rowDate}T12:00:00.000Z`),
+            })
+            .returning()
+        )[0];
+
+      await this.postJournalEntryForTransaction(
         userId,
-        walletId: row.walletId,
-        amount: String(madAmount),
-        nativeAmount: String(absAmt),
-        currency: row.currency || 'MAD',
-        exchangeRateUsed: String(rate),
-        fxSource: 'locked_at_posting',
-        idempotencyKey: `stmt-row-${row.id}`,
-        type: txType,
-        category: decision.category || (txType === 'Income' ? '📥 Income' : '🧾 Bills & Utilities'),
-        notes: `[Statement Import] ${row.description}`,
-        createdAt: new Date(`${row.rowDate}T12:00:00.000Z`),
-      })
-      .returning();
+        createdTx,
+        {
+          idempotencyKey: `stmt-journal-${row.id}`,
+          memo: `Statement import posting: ${row.description}`,
+        },
+        txDb
+      );
 
-    await this.postJournalEntryForTransaction(userId, createdTx, {
-      idempotencyKey: `stmt-journal-${row.id}`,
-      memo: `Statement import posting: ${row.description}`,
+      const [updated] = await txDb
+        .update(statementImportRows)
+        .set({
+          matchStatus: 'confirmed_created',
+          linkedTransactionId: createdTx.id,
+        })
+        .where(eq(statementImportRows.id, rowId))
+        .returning();
+
+      await txDb
+        .update(wallets)
+        .set({ lastReconciledAt: new Date(), valuationStatus: 'verified' })
+        .where(and(eq(wallets.id, row.walletId), eq(wallets.userId, userId)));
+
+      return updated;
     });
-
-    const [updated] = await db
-      .update(statementImportRows)
-      .set({
-        matchStatus: 'confirmed_created',
-        linkedTransactionId: createdTx.id,
-      })
-      .where(eq(statementImportRows.id, rowId))
-      .returning();
-
-    await db
-      .update(wallets)
-      .set({ lastReconciledAt: new Date(), valuationStatus: 'verified' })
-      .where(eq(wallets.id, row.walletId));
-
-    return updated;
   }
 
   // ─── E. Persistent Financial Review Inbox ───────────────────────────────────
@@ -1152,7 +1175,7 @@ export class CoreAuditService {
           decisionNotes: decision.decisionNotes || null,
           updatedAt: new Date(),
         })
-        .where(eq(financialReviewItems.id, itemId))
+        .where(and(eq(financialReviewItems.id, itemId), eq(financialReviewItems.userId, userId)))
         .returning();
       return { item: updated, transaction: null };
     }
@@ -1168,63 +1191,97 @@ export class CoreAuditService {
           decisionNotes: decision.decisionNotes || 'Linked to existing transaction',
           updatedAt: new Date(),
         })
-        .where(eq(financialReviewItems.id, itemId))
+        .where(and(eq(financialReviewItems.id, itemId), eq(financialReviewItems.userId, userId)))
         .returning();
       return { item: updated, transaction: null };
     }
 
-    // Post as a verified transaction + balanced journal entry
-    const userWallets = await db.select().from(wallets).where(eq(wallets.userId, userId));
-    const targetWalletId =
-      decision.walletId ||
-      item.walletId ||
-      userWallets.find((w) => w.isMain)?.id ||
-      userWallets[0]?.id ||
-      null;
+    // Idempotency: if already posted atomically, return existing linked transaction
+    if (item.status === 'Posted' && item.linkedTransactionId) {
+      const [existingLinkedTx] = await db
+        .select()
+        .from(transactions)
+        .where(and(eq(transactions.id, item.linkedTransactionId), eq(transactions.userId, userId)))
+        .limit(1);
+      if (existingLinkedTx) {
+        return { item, transaction: existingLinkedTx };
+      }
+    }
 
+    const idempKey = `review-item-${item.id}`;
     const nativeAmt = Number(decision.amount ?? item.parsedAmount ?? 0);
-    const { rate } = await this.resolveHistoricalRateToMad(
-      userId,
-      item.parsedCurrency,
-      item.parsedDate
-    );
-    const madAmt = Number((nativeAmt * rate).toFixed(2));
 
-    const [createdTx] = await db
-      .insert(transactions)
-      .values({
+    // Post as a verified transaction + balanced journal entry inside one atomic DB transaction
+    return await db.transaction(async (txDb) => {
+      const userWallets = await txDb.select().from(wallets).where(eq(wallets.userId, userId));
+      const targetWalletId =
+        decision.walletId ||
+        item.walletId ||
+        userWallets.find((w) => w.isMain)?.id ||
+        userWallets[0]?.id ||
+        null;
+
+      const { rate } = await this.resolveHistoricalRateToMad(
         userId,
-        walletId: targetWalletId,
-        amount: String(madAmt),
-        nativeAmount: String(nativeAmt),
-        currency: item.parsedCurrency || 'MAD',
-        exchangeRateUsed: String(rate),
-        fxSource: 'locked_at_posting',
-        idempotencyKey: `review-item-${item.id}`,
-        type: (item.parsedType as any) || 'Expense',
-        category: decision.category || item.parsedCategory || '🛒 Groceries',
-        notes: decision.description || item.parsedDescription,
-        createdAt: new Date(`${item.parsedDate}T12:00:00.000Z`),
-      })
-      .returning();
+        item.parsedCurrency,
+        item.parsedDate,
+        undefined,
+        txDb
+      );
+      const madAmt = Number((nativeAmt * rate).toFixed(2));
 
-    await this.postJournalEntryForTransaction(userId, createdTx, {
-      idempotencyKey: `review-journal-${item.id}`,
-      memo: `Review Inbox approved: ${item.parsedDescription}`,
+      const existingTxRows = await txDb
+        .select()
+        .from(transactions)
+        .where(and(eq(transactions.userId, userId), eq(transactions.idempotencyKey, idempKey)))
+        .limit(1);
+
+      const createdTx =
+        existingTxRows[0] ||
+        (
+          await txDb
+            .insert(transactions)
+            .values({
+              userId,
+              walletId: targetWalletId,
+              amount: String(madAmt),
+              nativeAmount: String(nativeAmt),
+              currency: item.parsedCurrency || 'MAD',
+              exchangeRateUsed: String(rate),
+              fxSource: 'locked_at_posting',
+              idempotencyKey: idempKey,
+              type: (item.parsedType as any) || 'Expense',
+              category: decision.category || item.parsedCategory || '🛒 Groceries',
+              notes: decision.description || item.parsedDescription,
+              createdAt: new Date(`${item.parsedDate}T12:00:00.000Z`),
+            })
+            .returning()
+        )[0];
+
+      await this.postJournalEntryForTransaction(
+        userId,
+        createdTx,
+        {
+          idempotencyKey: `review-journal-${item.id}`,
+          memo: `Review Inbox approved: ${item.parsedDescription}`,
+          preloadedWallets: userWallets,
+        },
+        txDb
+      );
+
+      const [updated] = await txDb
+        .update(financialReviewItems)
+        .set({
+          status: 'Posted',
+          linkedTransactionId: createdTx.id,
+          decisionNotes: decision.decisionNotes || 'Confirmed and posted to ledger',
+          updatedAt: new Date(),
+        })
+        .where(and(eq(financialReviewItems.id, itemId), eq(financialReviewItems.userId, userId)))
+        .returning();
+
+      return { item: updated, transaction: createdTx };
     });
-
-    const [updated] = await db
-      .update(financialReviewItems)
-      .set({
-        status: 'Posted',
-        linkedTransactionId: createdTx.id,
-        decisionNotes: decision.decisionNotes || 'Confirmed and posted to ledger',
-        updatedAt: new Date(),
-      })
-      .where(eq(financialReviewItems.id, itemId))
-      .returning();
-
-    return { item: updated, transaction: createdTx };
   }
 
   // ─── F. Complete Commitment Scheduling, Amortization & Atomic Settlement ────
@@ -1349,6 +1406,86 @@ export class CoreAuditService {
     }
   }
 
+  /**
+   * Cleans stale pending (`scheduled` / `overdue`) commitment occurrences for a single
+   * subscription after create/update/plan-change/payment/delete, optionally marking the
+   * paid cycle occurrence as `completed`, then forces an immediate horizon resync.
+   */
+  async reconcileSubscriptionOccurrences(
+    userId: string,
+    subscriptionId: string,
+    options?: {
+      settledDate?: string;
+      linkedTransactionId?: string;
+      paidAmount?: number;
+    }
+  ) {
+    const pendingOccs = await db
+      .select()
+      .from(commitmentOccurrences)
+      .where(
+        and(
+          eq(commitmentOccurrences.userId, userId),
+          eq(commitmentOccurrences.sourceType, 'subscription'),
+          eq(commitmentOccurrences.sourceId, subscriptionId),
+          inArray(commitmentOccurrences.status, ['scheduled', 'overdue'])
+        )
+      );
+
+    if (options?.settledDate && options?.linkedTransactionId && pendingOccs.length > 0) {
+      const sortedPending = [...pendingOccs].sort((a, b) =>
+        a.expectedDate.localeCompare(b.expectedDate)
+      );
+      const targetOcc =
+        sortedPending.find((o) => o.expectedDate === options.settledDate) ||
+        sortedPending[0];
+      if (targetOcc) {
+        const expectedAmt = Number(targetOcc.expectedAmount || 0);
+        const paidAmt = Number(options.paidAmount ?? expectedAmt);
+        const variance = Number((paidAmt - expectedAmt).toFixed(2));
+        await db
+          .update(commitmentOccurrences)
+          .set({
+            status: 'completed',
+            actualDate: options.settledDate,
+            actualAmount: String(paidAmt),
+            paidAmount: String(paidAmt),
+            varianceAmount: String(variance),
+            linkedTransactionId: options.linkedTransactionId,
+            updatedAt: new Date(),
+          })
+          .where(eq(commitmentOccurrences.id, targetOcc.id));
+      }
+      const remainingIds = pendingOccs
+        .filter((o) => o.id !== targetOcc?.id)
+        .map((o) => o.id);
+      if (remainingIds.length > 0) {
+        await db
+          .delete(commitmentOccurrences)
+          .where(
+            and(
+              eq(commitmentOccurrences.userId, userId),
+              inArray(commitmentOccurrences.id, remainingIds)
+            )
+          );
+      }
+    } else if (pendingOccs.length > 0) {
+      await db
+        .delete(commitmentOccurrences)
+        .where(
+          and(
+            eq(commitmentOccurrences.userId, userId),
+            eq(commitmentOccurrences.sourceType, 'subscription'),
+            eq(commitmentOccurrences.sourceId, subscriptionId),
+            inArray(commitmentOccurrences.status, ['scheduled', 'overdue'])
+          )
+        );
+    }
+
+    this.invalidateCommitmentSync(userId);
+    return this.syncAndGetCommitmentOccurrences(userId, 90, { forceSync: true });
+  }
+
   async syncAndGetCommitmentOccurrences(
     userId: string,
     horizonDays = 90,
@@ -1376,7 +1513,70 @@ export class CoreAuditService {
     const debtMap = new Map(userDebts.map((d) => [d.id, d]));
     const payrollMap = new Map(userPayrolls.map((p) => [p.id, p]));
 
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const horizonEnd = new Date(Date.now() + Math.max(7, horizonDays) * 86400000);
+    const rowsToInsert: Array<typeof commitmentOccurrences.$inferInsert> = [];
+
+    // 1. Precompute desired rolling horizon of active & planned subscription occurrences
+    const desiredSubOccurrences = new Map<
+      string,
+      {
+        subId: string;
+        expectedDate: string;
+        title: string;
+        expectedAmount: string;
+        currency: string;
+        status: 'scheduled' | 'overdue';
+      }
+    >();
+
+    for (const sub of userSubs) {
+      if (sub.status !== 'active' && sub.status !== 'planned') continue;
+      if (!sub.nextBillingDate) continue;
+      const parsedCursor = new Date(sub.nextBillingDate);
+      if (Number.isNaN(parsedCursor.getTime())) continue;
+
+      const anchorIso = parsedCursor.toISOString().slice(0, 10);
+      let cursor = new Date(`${anchorIso}T12:00:00.000Z`);
+      const maxSteps = sub.status === 'planned' ? 1 : 24;
+      let safetyCount = 0;
+
+      while (cursor <= horizonEnd && safetyCount < maxSteps) {
+        const expectedDate = cursor.toISOString().slice(0, 10);
+        const desiredStatus: 'scheduled' | 'overdue' = expectedDate < todayStr ? 'overdue' : 'scheduled';
+        const desiredRow = {
+          subId: sub.id,
+          expectedDate,
+          title: `${sub.icon || '🔁'} ${sub.name}`,
+          expectedAmount: String(sub.amount),
+          currency: sub.currency || 'MAD',
+          status: desiredStatus,
+        };
+        desiredSubOccurrences.set(`${sub.id}:${expectedDate}`, desiredRow);
+        rowsToInsert.push({
+          userId,
+          sourceType: 'subscription',
+          sourceId: sub.id,
+          title: desiredRow.title,
+          expectedDate,
+          expectedAmount: desiredRow.expectedAmount,
+          currency: desiredRow.currency,
+          status: desiredRow.status,
+        });
+        cursor = this.advanceCommitmentDate(cursor, sub.billingCycle);
+        safetyCount++;
+      }
+    }
+
     const staleOccurrenceIds: string[] = [];
+    const subOccUpdates: Array<{
+      id: string;
+      title: string;
+      expectedAmount: string;
+      currency: string;
+      status: string;
+    }> = [];
+
     for (const occ of existingOccs) {
       if (occ.sourceType === 'payroll') {
         const pr = payrollMap.get(occ.sourceId);
@@ -1393,6 +1593,42 @@ export class CoreAuditService {
           const sub = subMap.get(occ.sourceId);
           if (!sub || (sub.status !== 'active' && sub.status !== 'planned')) {
             staleOccurrenceIds.push(occ.id);
+            continue;
+          }
+
+          const desired = desiredSubOccurrences.get(`${occ.sourceId}:${occ.expectedDate}`);
+          if (!desired) {
+            const hasNewerManualAdjustment = (() => {
+              try {
+                const parsedHistory = JSON.parse(occ.historyJson || '[]');
+                if (!Array.isArray(parsedHistory)) return false;
+                const subUpdatedAtMs = sub.updatedAt ? new Date(sub.updatedAt).getTime() : 0;
+                return parsedHistory.some(
+                  (entry: any) =>
+                    (entry?.type === 'reschedule' || entry?.type === 'renegotiate') &&
+                    entry?.changedAt &&
+                    new Date(entry.changedAt).getTime() > subUpdatedAtMs
+                );
+              } catch {
+                return false;
+              }
+            })();
+            if (!hasNewerManualAdjustment) {
+              staleOccurrenceIds.push(occ.id);
+            }
+          } else if (
+            occ.title !== desired.title ||
+            Math.abs(Number(occ.expectedAmount || 0) - Number(desired.expectedAmount || 0)) >= 0.005 ||
+            (occ.currency || 'MAD') !== desired.currency ||
+            occ.status !== desired.status
+          ) {
+            subOccUpdates.push({
+              id: occ.id,
+              title: desired.title,
+              expectedAmount: desired.expectedAmount,
+              currency: desired.currency,
+              status: desired.status,
+            });
           }
         }
       } else if (occ.sourceType === 'debt_installment') {
@@ -1416,33 +1652,17 @@ export class CoreAuditService {
         );
     }
 
-    const todayStr = new Date().toISOString().slice(0, 10);
-    const horizonEnd = new Date(Date.now() + Math.max(7, horizonDays) * 86400000);
-    const rowsToInsert: Array<typeof commitmentOccurrences.$inferInsert> = [];
-
-    // 1. Generate rolling horizon of active & planned subscription occurrences
-    for (const sub of userSubs) {
-      if (sub.status !== 'active' && sub.status !== 'planned') continue;
-      if (!sub.nextBillingDate) continue;
-      let cursor = new Date(sub.nextBillingDate);
-      if (Number.isNaN(cursor.getTime())) continue;
-
-      let safetyCount = 0;
-      while (cursor <= horizonEnd && safetyCount < 24) {
-        const expectedDate = cursor.toISOString().slice(0, 10);
-        rowsToInsert.push({
-          userId,
-          sourceType: 'subscription',
-          sourceId: sub.id,
-          title: `${sub.icon || '🔁'} ${sub.name}`,
-          expectedDate,
-          expectedAmount: String(sub.amount),
-          currency: sub.currency || 'MAD',
-          status: expectedDate < todayStr ? 'overdue' : 'scheduled',
-        });
-        cursor = this.advanceCommitmentDate(cursor, sub.billingCycle);
-        safetyCount++;
-      }
+    for (const upd of subOccUpdates) {
+      await db
+        .update(commitmentOccurrences)
+        .set({
+          title: upd.title,
+          expectedAmount: upd.expectedAmount,
+          currency: upd.currency,
+          status: upd.status,
+          updatedAt: new Date(),
+        })
+        .where(and(eq(commitmentOccurrences.id, upd.id), eq(commitmentOccurrences.userId, userId)));
     }
 
     // 2. Generate complete dated debt installment amortization occurrences

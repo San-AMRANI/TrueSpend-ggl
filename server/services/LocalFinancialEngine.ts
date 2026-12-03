@@ -34,16 +34,16 @@ export function generateLocalFinancialResponse(
   const categories = Array.isArray(forecast.categoryRadar) ? forecast.categoryRadar : [];
   const transactions = Array.isArray(ctx.currentPeriodTransactions) ? ctx.currentPeriodTransactions : [];
 
-  const totalLiquidity = Number(kpis.totalLiquidity) || 0;
-  const bankBalance = Number(kpis.bankBalance) || 0;
-  const cashOnHand = Number(kpis.cashOnHand) || 0;
-  const emergencyBuffer = Number(ctx.emergencyBuffer) || 0;
-  const dailyAllowance = Number(kpis.dailyAllowance) || 0;
-  const dailySpent = Number(kpis.dailySpent) || 0;
-  const dailyRemaining = Number(kpis.dailyRemaining) || 0;
+  const totalLiquidity = Number(kpis.totalLiquidityMad ?? kpis.totalLiquidity) || 0;
+  const bankBalance = Number(kpis.bankBalanceMad ?? kpis.bankBalance) || 0;
+  const cashOnHand = Number(kpis.cashOnHandMad ?? kpis.cashOnHand) || 0;
+  const emergencyBuffer = Number(kpis.emergencyBufferMad ?? ctx.emergencyBuffer) || 0;
+  const dailyAllowance = Number(kpis.dailyAllowanceMad ?? kpis.dailyAllowance) || 0;
+  const dailySpent = Number(kpis.dailySpentMad ?? kpis.dailySpent) || 0;
+  const dailyRemaining = Number(kpis.dailyRemainingMad ?? kpis.dailyRemaining) || 0;
   const daysUntilPayroll = Number(kpis.daysUntilPayroll) || 0;
-  const monthlyIncome = Number(kpis.monthlyIncome) || Number(summary.income) || 0;
-  const monthlyExpenses = Number(kpis.monthlyExpenses) || Number(summary.expenses) || 0;
+  const monthlyIncome = Number(kpis.monthlyIncomeMad ?? kpis.monthlyIncome) || Number(summary.income) || 0;
+  const monthlyExpenses = Number(kpis.monthlyExpensesMad ?? kpis.monthlyExpenses) || Number(summary.expenses) || 0;
   const survivalRunwayDays = Number(forecast.survivalRunwayDays) || (dailyAllowance > 0 ? Math.round(totalLiquidity / dailyAllowance) : 30);
 
   const historicalPeriods = Array.isArray(ctx.historicalFinancialPeriods)
@@ -85,7 +85,7 @@ export function generateLocalFinancialResponse(
 
     const reply = `### 📅 Financial Periods Ending Liquidity & Cash Flow Ledger
 
-Every period below is strictly aligned with your **configured payroll dates** in the Financial Calendar and reconciles **100%** with your **Historical Cash Flow** ledger:
+Right away, sir. Every period below is reconciled against your **configured payroll dates** in the Financial Calendar and matches your **Historical Cash Flow** ledger to the dirham:
 
 | Financial Period | Opening Liquidity | Base Salary | Total Inflow | Gross Outflow | Net Living Spend | Net Cash Saved (Delta) | **Ending Liquidity (Closing)** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -237,7 +237,9 @@ ${periodRows || '| No historical periods found | — | — | — | — | — | �
 
     const periodLabel = period.label || 'Active Financial Cycle';
 
-    const reply = `### 📊 Complete Financial Health Audit (${periodLabel})
+    const reply = `### 📊 Complete Financial Health Diagnostic (${periodLabel})
+
+I have completed the full telemetry sweep, sir.
 
 Overall Health Score: **${totalScore} / 100** • Grade: **${grade}**  
 Archetype: **${archetype}**
@@ -260,17 +262,17 @@ ${topSpendDetails}
 
 ---
 
-#### 💡 Spex Tactical Recommendations
-1. **Preserve Daily Spend Rate**: Keep variable daily burn at or below **${formatMad(dailyAllowance)}/day**. You have **${daysUntilPayroll} days** remaining until your scheduled payday${period.closesWithPayroll ? ` (${period.closesWithPayroll})` : ''}.
+#### 💡 Spex Tactical Counsel
+1. **Preserve Daily Spend Rate**: I advise keeping variable daily burn at or below **${formatMad(dailyAllowance)}/day**, sir. You have **${daysUntilPayroll} days** remaining until your scheduled payday${period.closesWithPayroll ? ` (${period.closesWithPayroll})` : ''}.
 2. ${
   totalPayables > 0
-    ? `**Debt Optimization**: Plan scheduled settlements for your **${formatMad(totalPayables)}** payable debt to reduce long-term obligations.`
+    ? `**Debt Optimization**: Consider scheduling settlements for your **${formatMad(totalPayables)}** payable debt to reduce ongoing obligations.`
     : totalLiquidity > emergencyBuffer * 1.5
-    ? `**Surplus Capital**: You have unencumbered excess liquidity above your emergency buffer. Consider deploying to active savings goals or growth instruments.`
-    : `**Emergency Cushion**: Maintain the current **${formatMad(emergencyBuffer)}** emergency fund intact to shield against unforeseen expenses.`
+    ? `**Surplus Capital**: You hold unencumbered liquidity comfortably above your emergency buffer, sir. It may be prudent to deploy a portion toward savings goals or growth positions.`
+    : `**Emergency Cushion**: Maintain your **${formatMad(emergencyBuffer)}** emergency vault intact to insulate against unforeseen expenses.`
 }
 
-*(Audit computed via TrueSpend Live Financial Engine with real-time portfolio synchronization)*`;
+*(Diagnostic computed via TrueSpend Live Financial Engine)*`;
 
     return {
       reply,
@@ -300,9 +302,9 @@ ${topSpendDetails}
         ? '✅ On Pace'
         : '✨ Clean Slate';
 
-    const reply = `### 💰 Daily Allowance & Spend Diagnostic
+    const reply = `### 💰 Daily Allowance & Spend Telemetry
 
-Here is your exact live daily spending allowance for today:
+Here is your live daily spending posture for today, sir:
 
 - **Target Daily Allowance**: **${formatMad(dailyAllowance)} / day**
 - **Spent Today**: **${formatMad(dailySpent)}** (${paceStatus})
@@ -310,14 +312,14 @@ Here is your exact live daily spending allowance for today:
 - **Safe Unencumbered Liquidity**: **${formatMad(totalLiquidity)}**
 - **Days Left to Payday**: **${daysUntilPayroll} days**
 
-#### 💡 Guidance for Today:
+#### 💡 Counsel for Today:
 ${
   dailyRemaining <= 0
-    ? `You have reached today's target allowance. Any additional spending will deduct from future days' safe allowances.`
-    : `You have **${formatMad(dailyRemaining)}** available to spend safely today without impacting your runway or emergency buffer.`
+    ? `You have reached today's target allowance, sir. Any further outlay will trim the remaining days' safe allowance.`
+    : `You have **${formatMad(dailyRemaining)}** available to spend comfortably today without disturbing your runway or emergency vault, sir.`
 }
 
-*(Live computation powered by TrueSpend High-Availability Financial Engine)*`;
+*(Live telemetry computed by TrueSpend High-Availability Engine)*`;
 
     return {
       reply,
@@ -349,7 +351,9 @@ ${
     const postRunway = postDailyAllowance > 0 ? Math.round(postLiquidity / (dailyAllowance || 100)) : 0;
     const isSafe = postLiquidity >= 0;
 
-    const reply = `### 🔮 What-If Financial Simulation: ${formatMad(purchaseAmount)} Purchase
+    const reply = `### 🔮 What-If Simulation: ${formatMad(purchaseAmount)} Purchase
+
+I have modeled the impact on your liquidity and runway, sir:
 
 | Metric | Current Baseline | After Purchase | Impact |
 | :--- | :---: | :---: | :--- |
@@ -360,11 +364,11 @@ ${
 #### 🎯 Spex Verdict:
 ${
   isSafe
-    ? `✅ **Affordable**: You have sufficient unencumbered liquidity to absorb this purchase without breaching your **${formatMad(emergencyBuffer)}** emergency buffer. Your new daily allowance will be **${formatMad(postDailyAllowance)}/day**.`
-    : `⚠️ **Caution / Danger**: A purchase of **${formatMad(purchaseAmount)}** breaches your emergency buffer by **${formatMad(Math.abs(postLiquidity))}**. We recommend postponing until after payday.`
+    ? `✅ **Within Safe Parameters**: You hold sufficient unencumbered liquidity to absorb this purchase without breaching your **${formatMad(emergencyBuffer)}** emergency buffer, sir. Your adjusted daily allowance would stand at **${formatMad(postDailyAllowance)}/day**.`
+    : `⚠️ **Advisory Caution**: If I may advise restraint, sir — a **${formatMad(purchaseAmount)}** outlay would breach your emergency buffer by **${formatMad(Math.abs(postLiquidity))}**. Postponing until after payday is the safer course.`
 }
 
-*(Simulation modeled instantly via TrueSpend High-Availability Engine)*`;
+*(Simulation modeled via TrueSpend High-Availability Engine)*`;
 
     return {
       reply,
@@ -424,7 +428,7 @@ ${
       ];
 
       return {
-        reply: `I've prepared the transaction for **${formatMad(amount)}** under **${inferredCat}**. Review and confirm below to add it directly to your live balances:`,
+        reply: `Very well, sir. I have drafted the transaction for **${formatMad(amount)}** under **${inferredCat}**. Please review and approve below to post it to your live ledger:`,
         actions,
         suggestions: [
           '💰 What can I safely spend today?',
@@ -474,6 +478,8 @@ ${
 
     const reply = `### 📈 Investments, Live Binance & Stocks Forensic Audit
 
+Here is your live portfolio reconciliation, sir:
+
 #### 1. Capital Reserve vs. Live Valuation Bridge
 - **Protected Wallet Initial Capital**: **${formatMad(initMad)}** ($${initUsd.toFixed(2)})
 - **Current Live Portfolio Value**: **${formatMad(liveMad)}** ($${liveUsd.toFixed(2)})
@@ -500,8 +506,8 @@ ${posRows}`
 ${
   recon.verdict ||
   (netPnlMad < 0
-    ? `Your portfolio is currently **${formatMad(Math.abs(netPnlMad))}** below your initial **${formatMad(initMad)}** reserve. Avoid high-frequency turnover to minimize fee drag and hold quality positions toward breakeven.`
-    : `Your portfolio is generating a net surplus of **+${formatMad(netPnlMad)}** above your initial capital reserve after accounting for all fees.`)
+    ? `Your portfolio stands **${formatMad(Math.abs(netPnlMad))}** below your initial **${formatMad(initMad)}** reserve, sir. Avoiding unnecessary turnover will limit fee drag while quality holdings work back toward breakeven.`
+    : `Your portfolio is generating a net surplus of **+${formatMad(netPnlMad)}** above your initial capital reserve after accounting for all fees, sir.`)
 }`;
 
     return {
@@ -521,9 +527,9 @@ ${
   const livePortfolioMad = Number(stockPort.totalPortfolioValueMad || 0);
   const livePortfolioUsd = Number(stockPort.totalPortfolioValueUsd || 0);
 
-  const reply = `### 👋 Spex 360° Financial & Portfolio Co-Pilot
+  const reply = `### 🎩 Spex 360° Financial & Portfolio Briefing
 
-Here is your real-time unified posture across **Wallets, Cash Flow, and Investments**:
+At your service, sir. Here is your real-time unified posture across **Wallets, Cash Flow, and Investments**:
 
 | Domain | Key Metric | Current Status |
 | :--- | :--- | :--- |
@@ -532,7 +538,7 @@ Here is your real-time unified posture across **Wallets, Cash Flow, and Investme
 | **🛟 Emergency Buffer** | **${formatMad(emergencyBuffer)}** | Protected safety reserve |
 | **📈 Live Investments & Binance** | **${formatMad(livePortfolioMad)}** ($${livePortfolioUsd.toFixed(2)}) | ${positions.length} active positions tracked |
 
-What would you like me to analyze, simulate, or optimize next?`;
+How may I assist you next, sir?`;
 
   return {
     reply,
