@@ -128,6 +128,15 @@ export function splitIntoSpeechChunks(text: string, maxChunkLength = 160): strin
   return chunks;
 }
 
+function deferSpeechCallback(fn?: () => void): void {
+  if (!fn) return;
+  if (typeof queueMicrotask === 'function') {
+    queueMicrotask(fn);
+  } else {
+    Promise.resolve().then(fn).catch(() => {});
+  }
+}
+
 /**
  * Plays base64 WAV or audio via Blob Object URLs.
  */
@@ -152,7 +161,7 @@ export function playAudioBlob(
     const blob = new Blob([bytes], { type: mimeType || 'audio/wav' });
     objectUrl = URL.createObjectURL(blob);
   } catch (err) {
-    options?.onError?.(err);
+    deferSpeechCallback(() => options?.onError?.(err));
     const dummyAudio = new Audio();
     return { stop: () => {}, audio: dummyAudio };
   }
@@ -219,7 +228,7 @@ export function playBrowserSpeech(
   },
 ): () => void {
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-    options?.onError?.(new Error('SpeechSynthesis not supported'));
+    deferSpeechCallback(() => options?.onError?.(new Error('SpeechSynthesis not supported')));
     return () => {};
   }
 
@@ -232,7 +241,7 @@ export function playBrowserSpeech(
 
   const chunks = splitIntoSpeechChunks(text, 160);
   if (chunks.length === 0) {
-    options?.onEnd?.();
+    deferSpeechCallback(() => options?.onEnd?.());
     return () => {};
   }
 
@@ -396,7 +405,7 @@ export function stopAllSpeech(): void {
 export function speakText(rawText: string, options?: SpeakTextOptions): () => void {
   const cleaned = cleanTextForSpeech(rawText);
   if (!cleaned) {
-    options?.onEnd?.();
+    deferSpeechCallback(() => options?.onEnd?.());
     return () => {};
   }
 
@@ -456,8 +465,9 @@ export function speakText(rawText: string, options?: SpeakTextOptions): () => vo
       if (cancelled) return;
       // Autoplay blocked before first user gesture: skip silently without noisy error fallback
       if ((err as { code?: string })?.code === 'AUTOPLAY_LOCKED') {
+        cancelled = true;
         if (activeStopHandle === stop) activeStopHandle = null;
-        options?.onEnd?.();
+        deferSpeechCallback(() => options?.onEnd?.());
         return;
       }
       console.warn('mesm-tts fallback to browser speech:', err);

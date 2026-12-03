@@ -415,27 +415,34 @@ export const SpexCompanionPet: React.FC<SpexCompanionPetProps> = ({
         stopFactSpeechRef.current = null;
       }
 
-      const stopHandle = speakText(spokenText, {
+      let stopHandle: (() => void) | null = null;
+      let finishedEarly = false;
+
+      stopHandle = speakText(spokenText, {
         voiceId: voiceSettings.voiceId,
         speed: voiceSettings.speed,
         engine: voiceSettings.engine,
         requireUserGesture: isAutomatic,
         onStart: () => setSpeakingFactId(fact.id),
         onEnd: () => {
+          finishedEarly = true;
           setSpeakingFactId((curr) => (curr === fact.id ? null : curr));
-          if (stopFactSpeechRef.current === stopHandle) {
+          if (stopHandle && stopFactSpeechRef.current === stopHandle) {
             stopFactSpeechRef.current = null;
           }
         },
         onError: () => {
+          finishedEarly = true;
           setSpeakingFactId((curr) => (curr === fact.id ? null : curr));
-          if (stopFactSpeechRef.current === stopHandle) {
+          if (stopHandle && stopFactSpeechRef.current === stopHandle) {
             stopFactSpeechRef.current = null;
           }
         },
       });
 
-      stopFactSpeechRef.current = stopHandle;
+      if (!finishedEarly) {
+        stopFactSpeechRef.current = stopHandle;
+      }
     },
     [
       isPrivacyMode,
@@ -765,12 +772,23 @@ export const SpexCompanionPet: React.FC<SpexCompanionPetProps> = ({
   }
 
   const handleLaunchPrompt = (prompt: string) => {
+    const promptId = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    try {
+      sessionStorage.setItem(
+        'truespend_pending_chat_prompt',
+        JSON.stringify({ id: promptId, prompt, ts: Date.now() }),
+      );
+    } catch {
+      // ignore storage errors
+    }
     setIsMenuOpen(false);
     setSpeechBubble(null);
     setActiveSignalFact(null);
     onOpenChat();
     window.setTimeout(() => {
-      window.dispatchEvent(new CustomEvent('truespend:sendChatPrompt', { detail: { prompt } }));
+      window.dispatchEvent(
+        new CustomEvent('truespend:sendChatPrompt', { detail: { id: promptId, prompt } }),
+      );
     }, 100);
   };
 

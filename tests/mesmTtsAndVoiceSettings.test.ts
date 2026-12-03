@@ -11,7 +11,7 @@ import {
   isValidMesmVoiceId,
   sanitizeVoiceSettings,
 } from '../src/lib/voiceSettings.js';
-import { cleanTextForSpeech, splitIntoSpeechChunks } from '../src/lib/speechEngine.js';
+import { cleanTextForSpeech, speakText, splitIntoSpeechChunks } from '../src/lib/speechEngine.js';
 import { filterSettingsSections } from '../src/lib/settingsNav.js';
 
 test('MESM_VOICES exposes all 10 English voices with valid metadata and bundled local assets for edwin & heart', () => {
@@ -171,5 +171,39 @@ test('Bundled public/mesm-tts runtime, WASM engines, and default PDN models exis
     'pv/pv.mjs must import ../v2/frontend/ instead of ./frontend/ symlink paths',
   );
   assert.equal(pvSource.includes('../v2/frontend/tokenizer.mjs'), true);
+});
+
+test('speakText defers early onEnd/onError callbacks asynchronously so callers never hit TDZ ReferenceError', async () => {
+  let callbackOrder: string[] = [];
+
+  // Replicates the exact const stopHandle TDZ pattern when text is empty or audio is unavailable
+  const runTdzSensitiveCaller = async (input: string) => {
+    let seenHandleAfterInit = false;
+    const stopHandle = speakText(input, {
+      engine: 'browser',
+      onEnd: () => {
+        // Accessing stopHandle inside onEnd MUST NOT throw ReferenceError
+        assert.equal(typeof stopHandle, 'function');
+        seenHandleAfterInit = true;
+        callbackOrder.push('onEnd');
+      },
+      onError: () => {
+        assert.equal(typeof stopHandle, 'function');
+        seenHandleAfterInit = true;
+        callbackOrder.push('onError');
+      },
+    });
+    callbackOrder.push('returned');
+    assert.equal(typeof stopHandle, 'function');
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(seenHandleAfterInit, true);
+  };
+
+  await runTdzSensitiveCaller('');
+  assert.deepEqual(callbackOrder, ['returned', 'onEnd']);
+
+  callbackOrder = [];
+  await runTdzSensitiveCaller('Daily budget update, sir.');
+  assert.deepEqual(callbackOrder, ['returned', 'onError']);
 });
 

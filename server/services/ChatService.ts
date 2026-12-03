@@ -56,12 +56,91 @@ function normalizeMessages(messages: unknown): ChatMessage[] {
     }));
 }
 
-function serializeContext(contextData: unknown): string {
+export function serializeContextForPrompt(
+  contextData: unknown,
+  maxChars: number = MAX_CONTEXT_CHARS,
+): string {
   if (!contextData) return 'No financial data is available yet.';
 
   try {
-    const context = JSON.stringify(contextData, null, 2);
-    return context.length > MAX_CONTEXT_CHARS ? `${context.slice(0, MAX_CONTEXT_CHARS)}…[truncated]` : context;
+    const compact = JSON.stringify(contextData);
+    if (compact.length <= maxChars) {
+      return compact;
+    }
+
+    if (typeof contextData !== 'object' || Array.isArray(contextData)) {
+      return compact.slice(0, maxChars);
+    }
+
+    // Progressive non-destructive compaction: keep all core 360° telemetry, KPIs, wallets,
+    // historical periods, net worth, budgets, debts, goals, subscriptions, externalWealth & radar
+    // intact as valid JSON while trimming verbose tail arrays if payload exceeds maxChars.
+    const working: Record<string, unknown> = { ...(contextData as Record<string, unknown>) };
+
+    if (working.stockPortfolio && typeof working.stockPortfolio === 'object') {
+      const sp = { ...(working.stockPortfolio as Record<string, unknown>) };
+      if (Array.isArray(sp.curatedStockCatalogSample)) {
+        sp.curatedStockCatalogSample = sp.curatedStockCatalogSample.slice(0, 10);
+      }
+      if (Array.isArray(sp.manualStockOrders)) {
+        sp.manualStockOrders = sp.manualStockOrders.slice(0, 15);
+      }
+      if (Array.isArray(sp.recentTrades)) {
+        sp.recentTrades = sp.recentTrades.slice(0, 15);
+      }
+      working.stockPortfolio = sp;
+    }
+
+    if (Array.isArray(working.allRecentTransactions)) {
+      working.allRecentTransactions = working.allRecentTransactions.slice(0, 80);
+    }
+    if (Array.isArray(working.currentPeriodTransactions)) {
+      working.currentPeriodTransactions = working.currentPeriodTransactions.slice(0, 100);
+    }
+
+    let candidate = JSON.stringify(working);
+    if (candidate.length <= maxChars) return candidate;
+
+    if (working.stockPortfolio && typeof working.stockPortfolio === 'object') {
+      const sp = { ...(working.stockPortfolio as Record<string, unknown>) };
+      sp.curatedStockCatalogSample = [];
+      if (Array.isArray(sp.manualStockOrders)) {
+        sp.manualStockOrders = sp.manualStockOrders.slice(0, 5);
+      }
+      if (Array.isArray(sp.recentTrades)) {
+        sp.recentTrades = sp.recentTrades.slice(0, 5);
+      }
+      working.stockPortfolio = sp;
+    }
+
+    const trimNotes = (list: unknown[], maxItems: number) =>
+      list.slice(0, maxItems).map((item) => {
+        if (!item || typeof item !== 'object') return item;
+        const rec = item as Record<string, unknown>;
+        return typeof rec.note === 'string' && rec.note.length > 80
+          ? { ...rec, note: rec.note.slice(0, 80) }
+          : rec;
+      });
+
+    if (Array.isArray(working.allRecentTransactions)) {
+      working.allRecentTransactions = trimNotes(working.allRecentTransactions, 40);
+    }
+    if (Array.isArray(working.currentPeriodTransactions)) {
+      working.currentPeriodTransactions = trimNotes(working.currentPeriodTransactions, 60);
+    }
+
+    candidate = JSON.stringify(working);
+    if (candidate.length <= maxChars) return candidate;
+
+    working.allRecentTransactions = [];
+    if (Array.isArray(working.currentPeriodTransactions)) {
+      working.currentPeriodTransactions = trimNotes(working.currentPeriodTransactions, 30);
+    }
+
+    candidate = JSON.stringify(working);
+    return candidate.length <= maxChars
+      ? candidate
+      : `${candidate.slice(0, Math.max(0, maxChars - 16))}…[truncated]`;
   } catch {
     return 'No financial data is available yet.';
   }
@@ -72,7 +151,7 @@ function createSystemInstruction(
   focusScopes?: string[],
   responseDepth: 'deep_creative' | 'balanced' | 'concise' = 'deep_creative',
 ): string {
-  const context = serializeContext(contextData);
+  const context = serializeContextForPrompt(contextData);
   const scopesList =
     Array.isArray(focusScopes) && focusScopes.length > 0 ? focusScopes.join(', ') : 'all';
 
@@ -694,9 +773,8 @@ export async function getChatCompletion(
       }, timeoutMs);
     });
     return Promise.race([
-      promise.then((res) => {
+      promise.finally(() => {
         clearTimeout(timer);
-        return res;
       }),
       timeoutPromise,
     ]);

@@ -213,20 +213,31 @@ Golden Rule: ${retrospective.goldenRule}`;
 
     const textToSpeak = `${retrospective.verdictTitle}. Here is your TrueSpend cycle wrap-up. ${retrospective.executiveSummary}. Your golden rule for next cycle is: ${retrospective.goldenRule}`;
 
-    const stop = speakText(textToSpeak, {
+    let stop: (() => void) | null = null;
+    let finishedEarly = false;
+
+    stop = speakText(textToSpeak, {
       onStart: () => setIsSpeaking(true),
       onEnd: () => {
+        finishedEarly = true;
         setIsSpeaking(false);
-        stopSpeechRef.current = null;
+        if (stop && stopSpeechRef.current === stop) {
+          stopSpeechRef.current = null;
+        }
       },
       onError: () => {
+        finishedEarly = true;
         setIsSpeaking(false);
-        stopSpeechRef.current = null;
+        if (stop && stopSpeechRef.current === stop) {
+          stopSpeechRef.current = null;
+        }
       },
     });
 
-    stopSpeechRef.current = stop;
-    setIsSpeaking(true);
+    if (!finishedEarly) {
+      stopSpeechRef.current = stop;
+      setIsSpeaking(true);
+    }
   };
 
   const currentGradeStyle = retrospective ? (GRADE_COLORS[retrospective.letterGrade] || GRADE_COLORS['B']) : GRADE_COLORS['B'];

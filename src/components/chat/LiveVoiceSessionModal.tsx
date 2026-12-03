@@ -267,15 +267,21 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
     speechSynthesisActiveRef.current = true;
     setStatus('speaking');
 
+    let stopHandle: (() => void) | null = null;
+    let finishedEarly = false;
+
     const finalize = () => {
+      finishedEarly = true;
       speechSynthesisActiveRef.current = false;
-      stopClientSpeechRef.current = null;
+      if (!stopHandle || stopClientSpeechRef.current === stopHandle) {
+        stopClientSpeechRef.current = null;
+      }
       if (activeSourcesRef.current.size === 0 && !isTurnBusyRef.current) {
         setStatus((prev) => (prev === 'speaking' ? 'ready' : prev));
       }
     };
 
-    const stopHandle = speakText(cleanText, {
+    stopHandle = speakText(cleanText, {
       voiceId: vs.voiceId,
       speed: vs.speed,
       engine: vs.engine,
@@ -287,7 +293,9 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
       onError: finalize,
     });
 
-    stopClientSpeechRef.current = stopHandle;
+    if (!finishedEarly) {
+      stopClientSpeechRef.current = stopHandle;
+    }
   }, []);
 
   const flushCompletedTurn = useCallback(() => {

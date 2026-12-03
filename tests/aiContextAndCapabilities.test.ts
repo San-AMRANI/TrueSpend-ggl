@@ -5,6 +5,7 @@ import path from 'node:path';
 import { buildAiContextSnapshot } from '../src/lib/aiContext.js';
 import { compactLiveContext } from '../src/lib/liveVoiceHelpers.js';
 import { sanitizeAiActions } from '../server/services/AiActionGateway.js';
+import { serializeContextForPrompt } from '../server/services/ChatService.js';
 import { buildLiveVoiceSystemInstruction } from '../server/services/LiveVoiceGateway.js';
 
 const sampleKpis: any = {
@@ -403,4 +404,43 @@ test('LiveVoiceSessionModal uses icon-only buttons without Mute Mic / Stop / End
   assert.ok(source.includes('data-testid="live-voice-controls"'), 'Should include testid for icon dock');
   assert.ok(source.includes("aria-label={isMuted ? 'Unmute microphone' : 'Mute microphone'}"));
   assert.ok(source.includes('aria-label="End live voice session"'));
+});
+
+test('serializeContextForPrompt emits compact valid JSON without corrupting 360° context under tight char budgets', () => {
+  const largeTransactions = Array.from({ length: 160 }, (_, idx) => ({
+    id: `tx_${idx}`,
+    date: '2026-12-01',
+    amount: 100 + idx,
+    type: 'Expense',
+    category: 'Groceries',
+    note: `Detailed merchant receipt item description number ${idx} with extra notes for serialization stress testing`,
+  }));
+
+  const fullPayload = {
+    userProfile: { displayName: 'Sir', baseCurrency: 'MAD', experienceTier: 'advanced' },
+    kpis: { safeToSpendMad: 5400, emergencyBufferMad: 3000 },
+    wallets: [{ id: 'w1', name: 'CIH Checking', balance: 8400 }],
+    spendingContexts: [{ id: 'ctx_1', name: 'Marrakech', budgetMad: 2500 }],
+    externalWealth: { netExternalWealthMad: 120000 },
+    operationalRadar: { upcomingCommitments: [{ title: 'Fiber Internet' }] },
+    currentPeriodTransactions: largeTransactions,
+    allRecentTransactions: largeTransactions,
+  };
+
+  // Standard 220k budget keeps every single transaction without indentation bloat
+  const standardOut = serializeContextForPrompt(fullPayload);
+  assert.equal(standardOut.endsWith('[truncated]'), false);
+  const parsedStandard = JSON.parse(standardOut);
+  assert.equal(parsedStandard.currentPeriodTransactions.length, 160);
+  assert.equal(parsedStandard.spendingContexts[0].name, 'Marrakech');
+
+  // Tight budget trims tail transaction/catalog arrays cleanly instead of chopping JSON mid-string
+  const tightOut = serializeContextForPrompt(fullPayload, 14_000);
+  assert.ok(tightOut.length <= 14_000);
+  const parsedTight = JSON.parse(tightOut);
+  assert.equal(parsedTight.userProfile.baseCurrency, 'MAD');
+  assert.equal(parsedTight.kpis.safeToSpendMad, 5400);
+  assert.equal(parsedTight.spendingContexts[0].name, 'Marrakech');
+  assert.equal(parsedTight.externalWealth.netExternalWealthMad, 120000);
+  assert.equal(parsedTight.operationalRadar.upcomingCommitments[0].title, 'Fiber Internet');
 });

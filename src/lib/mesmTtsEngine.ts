@@ -584,7 +584,7 @@ class MesmTtsController {
 
     if (!this.isSupported()) {
       const err = new Error('WebAssembly AudioWorklet not supported');
-      options?.onError?.(err);
+      queueMicrotask(() => options?.onError?.(err));
       return () => {};
     }
 
@@ -592,7 +592,7 @@ class MesmTtsController {
       const autoplayErr = Object.assign(new Error('AudioContext awaits user gesture'), {
         code: 'AUTOPLAY_LOCKED',
       });
-      options?.onError?.(autoplayErr);
+      queueMicrotask(() => options?.onError?.(autoplayErr));
       return () => {};
     }
 

@@ -1282,9 +1282,15 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
     setActiveConversationId(conv.id);
     if (conv.focusScopes && conv.focusScopes.length > 0) {
       setFocusScopes(conv.focusScopes);
+      try {
+        localStorage.setItem('truespend_ai_focus_scopes', JSON.stringify(conv.focusScopes));
+      } catch {}
     }
     if (conv.responseDepth) {
       setResponseDepth(conv.responseDepth);
+      try {
+        localStorage.setItem('truespend_ai_response_depth', conv.responseDepth);
+      } catch {}
     }
     setEditingConvId(null);
     if (typeof window !== 'undefined' && window.innerWidth < 640) {
@@ -1513,13 +1519,31 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
 
   // Hydrate full 360° financial slices once per token after core bootstrap settles
   const hydratedContextTokenRef = useRef<string | null>(null);
+  const hydrationPromiseRef = useRef<Promise<void> | null>(null);
+  const hydrationCompletedRef = useRef<boolean>(false);
+  const kpisRef = useRef(kpis);
+  kpisRef.current = kpis;
+  const isDashboardLoadingRef = useRef(isDashboardLoading);
+  isDashboardLoadingRef.current = isDashboardLoading;
+
   useEffect(() => {
-    if (!token || isDashboardLoading) return;
+    if (!token) {
+      hydratedContextTokenRef.current = null;
+      hydrationPromiseRef.current = null;
+      hydrationCompletedRef.current = false;
+      return;
+    }
+    if (isDashboardLoading) return;
     if (hydratedContextTokenRef.current === token) return;
     hydratedContextTokenRef.current = token;
-    void ensureHistoryLoaded();
-    void ensureInvestmentsLoaded();
-    void ensureRadarLoaded();
+    hydrationCompletedRef.current = false;
+    hydrationPromiseRef.current = Promise.allSettled([
+      ensureHistoryLoaded(),
+      ensureInvestmentsLoaded(),
+      ensureRadarLoaded(),
+    ]).then(() => {
+      hydrationCompletedRef.current = true;
+    });
   }, [token, isDashboardLoading, ensureHistoryLoaded, ensureInvestmentsLoaded, ensureRadarLoaded]);
 
   const aiContext = useMemo(
@@ -1557,6 +1581,8 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
       responseDepth,
     ],
   );
+  const aiContextRef = useRef(aiContext);
+  aiContextRef.current = aiContext;
 
   // Scope badge counts for live visual feedback
   const scopeCounts: Record<AiDataFocusScope, string> = useMemo(() => {
@@ -1710,7 +1736,10 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
       setPlayingAudioIndex(null);
       setAudioLoadingIndex(index);
 
-      const stopSpeech = speakText(text, {
+      let stopSpeech: (() => void) | null = null;
+      let finishedEarly = false;
+
+      stopSpeech = speakText(text, {
         voiceId: voiceSettings.voiceId,
         speed: voiceSettings.speed,
         engine: voiceSettings.engine,
@@ -1722,22 +1751,26 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
           setPlayingAudioIndex(index);
         },
         onEnd: () => {
+          finishedEarly = true;
           setAudioLoadingIndex(null);
           setPlayingAudioIndex((curr) => (curr === index ? null : curr));
-          if (stopAudioPlayerRef.current === stopSpeech) {
+          if (stopSpeech && stopAudioPlayerRef.current === stopSpeech) {
             stopAudioPlayerRef.current = null;
           }
         },
         onError: () => {
+          finishedEarly = true;
           setAudioLoadingIndex(null);
           setPlayingAudioIndex((curr) => (curr === index ? null : curr));
-          if (stopAudioPlayerRef.current === stopSpeech) {
+          if (stopSpeech && stopAudioPlayerRef.current === stopSpeech) {
             stopAudioPlayerRef.current = null;
           }
         },
       });
 
-      stopAudioPlayerRef.current = stopSpeech;
+      if (!finishedEarly) {
+        stopAudioPlayerRef.current = stopSpeech;
+      }
     },
     [playingAudioIndex, voiceSettings.engine, voiceSettings.speed, voiceSettings.voiceId],
   );
@@ -1764,6 +1797,42 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
       }
 
       try {
+        // Wait for core + 360° slices if user sends a prompt immediately on mount (e.g. from Spex Launch)
+        let waitedForHydration = false;
+        if (!kpisRef.current || isDashboardLoadingRef.current) {
+          waitedForHydration = true;
+          await Promise.race([
+            fetchData(),
+            new Promise<void>((resolve) => setTimeout(resolve, 6000)),
+          ]);
+        }
+        if (
+          token &&
+          (hydratedContextTokenRef.current !== token || !hydrationCompletedRef.current)
+        ) {
+          if (!hydrationPromiseRef.current) {
+            hydratedContextTokenRef.current = token;
+            hydrationCompletedRef.current = false;
+            hydrationPromiseRef.current = Promise.allSettled([
+              ensureHistoryLoaded(),
+              ensureInvestmentsLoaded(),
+              ensureRadarLoaded(),
+            ]).then(() => {
+              hydrationCompletedRef.current = true;
+            });
+          }
+          if (hydrationPromiseRef.current) {
+            waitedForHydration = true;
+            await Promise.race([
+              hydrationPromiseRef.current,
+              new Promise<void>((resolve) => setTimeout(resolve, 4000)),
+            ]);
+          }
+        }
+        if (waitedForHydration) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 35));
+        }
+
         const apiMessages = [...messages, userMsg]
           .filter((m) => m.role !== 'system')
           .slice(-18)
@@ -1780,7 +1849,7 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
           },
           body: JSON.stringify({
             messages: apiMessages,
-            contextData: aiContext,
+            contextData: aiContextRef.current,
             sessionId: chatSessionId,
             image: currentImage
               ? { data: currentImage.data, mimeType: currentImage.mimeType }
@@ -1887,7 +1956,10 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
       isLoading,
       messages,
       token,
-      aiContext,
+      fetchData,
+      ensureHistoryLoaded,
+      ensureInvestmentsLoaded,
+      ensureRadarLoaded,
       chatSessionId,
       selectedModel,
       allowFallback,
@@ -1899,16 +1971,51 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
     ],
   );
 
+  const handleSendRef = useRef(handleSend);
+  handleSendRef.current = handleSend;
+  const processedPromptIdsRef = useRef<Set<string>>(new Set());
+
   useEffect(() => {
+    const consumePrompt = (promptId: string | undefined, prompt: string) => {
+      if (promptId && processedPromptIdsRef.current.has(promptId)) {
+        return;
+      }
+      if (promptId) {
+        processedPromptIdsRef.current.add(promptId);
+      }
+      try {
+        sessionStorage.removeItem('truespend_pending_chat_prompt');
+      } catch {}
+      void handleSendRef.current(prompt);
+    };
+
+    try {
+      const pendingRaw = sessionStorage.getItem('truespend_pending_chat_prompt');
+      if (pendingRaw) {
+        const parsed = JSON.parse(pendingRaw);
+        if (
+          parsed &&
+          typeof parsed.prompt === 'string' &&
+          typeof parsed.ts === 'number' &&
+          Date.now() - parsed.ts < 15_000
+        ) {
+          consumePrompt(parsed.id, parsed.prompt);
+        } else {
+          sessionStorage.removeItem('truespend_pending_chat_prompt');
+        }
+      }
+    } catch {}
+
     const handler = (e: any) => {
       const prompt = e.detail?.prompt;
+      const promptId = typeof e.detail?.id === 'string' ? e.detail.id : undefined;
       if (prompt && typeof prompt === 'string') {
-        handleSend(prompt);
+        consumePrompt(promptId, prompt);
       }
     };
     window.addEventListener('truespend:sendChatPrompt', handler);
     return () => window.removeEventListener('truespend:sendChatPrompt', handler);
-  }, [handleSend]);
+  }, []);
 
   const handleAction = async (index: number, approve: boolean | 'simulate') => {
     const message = messages[index];
