@@ -34,6 +34,10 @@ import {
   selectLiveTransport,
   shouldFallbackFromWebSocketToSse,
 } from '../../lib/liveVoiceHelpers';
+import { useVoiceSettings } from '../../hooks/useVoiceSettings';
+import { MESM_VOICES, getMesmVoiceById, type MesmVoiceId } from '../../lib/voiceSettings';
+import { speakText, stopAllSpeech } from '../../lib/speechEngine';
+import { mesmTts } from '../../lib/mesmTtsEngine';
 
 export const GEMINI_LIVE_VOICES = [
   { id: 'Zephyr', label: 'Zephyr', tone: 'Bright & Clear' },
@@ -114,6 +118,7 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
   const [isSpeakerMuted, setIsSpeakerMuted] = useState(false);
   const [isVadSpeaking, setIsVadSpeaking] = useState(false);
   const [typedPrompt, setTypedPrompt] = useState('');
+  const { voiceSettings, updateVoiceSettings } = useVoiceSettings();
   const [selectedVoice, setSelectedVoice] = useState<GeminiLiveVoiceId>(() => {
     const saved = localStorage.getItem('truespend_live_voice') as GeminiLiveVoiceId | null;
     if (saved && GEMINI_LIVE_VOICES.some((v) => v.id === saved)) return saved;
@@ -224,6 +229,12 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
     } catch {}
   }, [ensureOutputAudioContext]);
 
+  const stopClientSpeechRef = useRef<(() => void) | null>(null);
+  const voiceSettingsRef = useRef(voiceSettings);
+  useEffect(() => {
+    voiceSettingsRef.current = voiceSettings;
+  }, [voiceSettings]);
+
   const stopQueuedOutputAudio = useCallback(() => {
     audioGenerationRef.current += 1;
     activeSourcesRef.current.forEach((src) => {
@@ -235,56 +246,48 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
     activeSourcesRef.current.clear();
     nextStartTimeRef.current = 0;
 
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      try {
-        window.speechSynthesis.cancel();
-      } catch {}
+    if (stopClientSpeechRef.current) {
+      stopClientSpeechRef.current();
+      stopClientSpeechRef.current = null;
     }
+    stopAllSpeech();
     speechSynthesisActiveRef.current = false;
   }, []);
 
   const speakWithBrowserFallback = useCallback((text: string) => {
     const cleanText = text.trim();
     if (!cleanText || isSpeakerMutedRef.current) return;
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
 
-    try {
-      window.speechSynthesis.cancel();
-      const utterance = new SpeechSynthesisUtterance(cleanText);
-      const voices = window.speechSynthesis.getVoices();
-      const englishVoices = voices.filter((v) => /^en([-_]|$)/i.test(v.lang));
-      const pool = englishVoices.length > 0 ? englishVoices : voices;
-      if (pool.length > 0) {
-        const preferred =
-          pool.find((v) => /natural|google|samantha|daniel|aria|jenny/i.test(v.name)) || pool[0];
-        utterance.voice = preferred;
-      }
-
-      const personaPitch: Record<GeminiLiveVoiceId, number> = {
-        Zephyr: 1.04,
-        Puck: 1.08,
-        Kore: 1.0,
-        Fenrir: 0.9,
-        Charon: 0.95,
-      };
-      utterance.pitch = personaPitch[activeVoiceRef.current] ?? 1.0;
-      utterance.rate = 1.02;
-
-      speechSynthesisActiveRef.current = true;
-      setStatus('speaking');
-
-      const finalize = () => {
-        speechSynthesisActiveRef.current = false;
-        if (activeSourcesRef.current.size === 0 && !isTurnBusyRef.current) {
-          setStatus((prev) => (prev === 'speaking' ? 'ready' : prev));
-        }
-      };
-      utterance.onend = finalize;
-      utterance.onerror = finalize;
-      window.speechSynthesis.speak(utterance);
-    } catch {
-      speechSynthesisActiveRef.current = false;
+    if (stopClientSpeechRef.current) {
+      stopClientSpeechRef.current();
+      stopClientSpeechRef.current = null;
     }
+
+    const vs = voiceSettingsRef.current;
+    speechSynthesisActiveRef.current = true;
+    setStatus('speaking');
+
+    const finalize = () => {
+      speechSynthesisActiveRef.current = false;
+      stopClientSpeechRef.current = null;
+      if (activeSourcesRef.current.size === 0 && !isTurnBusyRef.current) {
+        setStatus((prev) => (prev === 'speaking' ? 'ready' : prev));
+      }
+    };
+
+    const stopHandle = speakText(cleanText, {
+      voiceId: vs.voiceId,
+      speed: vs.speed,
+      engine: vs.engine,
+      onStart: () => {
+        speechSynthesisActiveRef.current = true;
+        setStatus('speaking');
+      },
+      onEnd: finalize,
+      onError: finalize,
+    });
+
+    stopClientSpeechRef.current = stopHandle;
   }, []);
 
   const flushCompletedTurn = useCallback(() => {
@@ -416,7 +419,13 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
       }
 
       if (msg.audio) {
-        scheduleOutputPcmChunk(msg.audio, msg.mimeType);
+        const preferLocal =
+          transportModeRef.current === 'sse' &&
+          voiceSettingsRef.current.preferLocalLiveVoice &&
+          voiceSettingsRef.current.engine === 'mesm-tts';
+        if (!preferLocal) {
+          scheduleOutputPcmChunk(msg.audio, msg.mimeType);
+        }
       }
 
       if (msg.interrupted) {
@@ -770,6 +779,9 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
 
       try {
         unlockOutputAudio();
+        if (voiceSettingsRef.current.engine === 'mesm-tts') {
+          void mesmTts.warmUp(voiceSettingsRef.current.voiceId);
+        }
 
         // 1. Ensure a non-expired access token before opening WebSocket or SSE
         const freshToken = await resolveFreshToken();
@@ -1096,29 +1108,48 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
               </h3>
               <p className="text-[11px] text-gray-500 dark:text-gray-400 truncate">
                 {transportMode === 'sse'
-                  ? 'Gemini Live Voice Stream (HTTPS Streaming)'
+                  ? `On-device ${getMesmVoiceById(voiceSettings.voiceId).name} voice · HTTPS Live`
                   : 'Real-time bidirectional voice powered by Gemini Live'}
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-1 shrink-0">
-            {GEMINI_LIVE_VOICES.map((voice) => (
-              <button
-                key={voice.id}
-                type="button"
-                onClick={() => handleVoiceChange(voice.id)}
-                title={`${voice.label} (${voice.tone})`}
-                className={cn(
-                  'px-2 py-1 rounded-md text-[11px] font-medium transition-colors border',
-                  selectedVoice === voice.id
-                    ? 'bg-indigo-600 text-white border-indigo-600'
-                    : 'bg-gray-50 dark:bg-gray-800 text-gray-600 dark:text-gray-300 border-gray-200 dark:border-gray-700 hover:text-gray-900 dark:hover:text-white',
-                )}
+            {transportMode === 'sse' || voiceSettings.preferLocalLiveVoice ? (
+              <select
+                aria-label="Select AI voice"
+                value={voiceSettings.voiceId}
+                onChange={(e) => {
+                  const nextId = e.target.value as MesmVoiceId;
+                  updateVoiceSettings({ voiceId: nextId, engine: 'mesm-tts' });
+                  void mesmTts.warmUp(nextId);
+                }}
+                className="px-2 py-1 rounded-md text-[11px] font-medium border bg-gray-50 dark:bg-gray-800 text-gray-700 dark:text-gray-200 border-gray-200 dark:border-gray-700 focus:outline-none focus:ring-2 focus:ring-indigo-500"
               >
-                {voice.label}
-              </button>
-            ))}
+                {MESM_VOICES.map((voice) => (
+                  <option key={voice.id} value={voice.id}>
+                    {voice.name} ({voice.accent.toUpperCase()} · {voice.tag})
+                  </option>
+                ))}
+              </select>
+            ) : (
+              GEMINI_LIVE_VOICES.map((voice) => (
+                <button
+                  key={voice.id}
+                  type="button"
+                  onClick={() => handleVoiceChange(voice.id)}
+                  title={`${voice.label} (${voice.tone})`}
+                  className={cn(
+                    'px-2 py-1 rounded-md text-[11px] font-medium transition-colors border',
+                    selectedVoice === voice.id
+                      ? 'bg-indigo-600 text-white border-indigo-600'
+                      : 'bg-gray-50 dark:bg-gray-800 text-gray-600 dark:text-gray-300 border-gray-200 dark:border-gray-700 hover:text-gray-900 dark:hover:text-white',
+                  )}
+                >
+                  {voice.label}
+                </button>
+              ))
+            )}
           </div>
         </div>
 

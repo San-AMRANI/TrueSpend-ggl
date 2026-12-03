@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { playBrowserSpeech } from '../../lib/speechEngine';
+import { speakText, stopAllSpeech } from '../../lib/speechEngine';
 import {
   CycleRetrospectiveData,
   CyclePeriodSummary,
@@ -199,22 +199,21 @@ Golden Rule: ${retrospective.goldenRule}`;
   };
 
   const handleToggleSpeech = () => {
-    if (!retrospective || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    if (!retrospective || typeof window === 'undefined') return;
 
     if (isSpeaking) {
       if (stopSpeechRef.current) {
         stopSpeechRef.current();
         stopSpeechRef.current = null;
       }
+      stopAllSpeech();
       setIsSpeaking(false);
       return;
     }
 
     const textToSpeak = `${retrospective.verdictTitle}. Here is your TrueSpend cycle wrap-up. ${retrospective.executiveSummary}. Your golden rule for next cycle is: ${retrospective.goldenRule}`;
 
-    const stop = playBrowserSpeech(textToSpeak, {
-      rate: 1.05,
-      pitch: 1.0,
+    const stop = speakText(textToSpeak, {
       onStart: () => setIsSpeaking(true),
       onEnd: () => {
         setIsSpeaking(false);

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Bell, ChevronDown, ChevronUp, Send } from 'lucide-react';
 import { Button } from '../../ui/Button';
+import { SettingsVoiceSection } from './SettingsVoiceSection';
 import type {
   NotifChannelPrefs,
   NotifSettings,
@@ -33,6 +34,7 @@ export interface SettingsNotificationsSectionProps {
   notifications: NotificationsApi;
   onToggleNotifications: () => void;
   onSendTest: (preferredCategory?: NotificationCategory) => void;
+  showToast?: (msg: string) => void;
 }
 
 const CHANNELS = [
@@ -72,6 +74,7 @@ export const SettingsNotificationsSection: React.FC<SettingsNotificationsSection
   notifications,
   onToggleNotifications,
   onSendTest,
+  showToast,
 }) => {
   const [testPanelOpen, setTestPanelOpen] = useState(false);
 
@@ -89,6 +92,9 @@ export const SettingsNotificationsSection: React.FC<SettingsNotificationsSection
 
   return (
     <div className="space-y-6">
+      {/* 0. On-Device AI Voice & Floating SPEX Speech Studio */}
+      <SettingsVoiceSection showToast={showToast} />
+
       {/* 1. Master Delivery & Browser Permission */}
       <section className="rounded-xl border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 divide-y divide-gray-100 dark:divide-gray-800">
         <div className="p-5 sm:p-6 flex flex-wrap items-center justify-between gap-3">

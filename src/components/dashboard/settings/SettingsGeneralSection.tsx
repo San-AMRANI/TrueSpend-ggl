@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import {
   ArrowRight,
+  AudioLines,
   Check,
   ChevronDown,
   ChevronUp,
@@ -13,6 +14,8 @@ import {
 } from 'lucide-react';
 import { Button } from '../../ui/Button';
 import { TemplatesGallery } from '../../onboarding/TemplatesGallery';
+import { useVoiceSettings } from '../../../hooks/useVoiceSettings';
+import { getMesmVoiceById } from '../../../lib/voiceSettings';
 import type { DashboardTab, ExperienceTier, Wallet } from '../../../types';
 
 interface PreservedSummary {
@@ -48,6 +51,7 @@ export interface SettingsGeneralSectionProps {
   onSignOut: () => void;
   setActiveTab?: (tab: DashboardTab) => void;
   onDataChange?: () => Promise<void> | void;
+  onOpenVoiceSettings?: () => void;
 }
 
 export const SettingsGeneralSection: React.FC<SettingsGeneralSectionProps> = ({
@@ -76,8 +80,11 @@ export const SettingsGeneralSection: React.FC<SettingsGeneralSectionProps> = ({
   onSignOut,
   setActiveTab,
   onDataChange,
+  onOpenVoiceSettings,
 }) => {
   const [templatesOpen, setTemplatesOpen] = useState(false);
+  const { voiceSettings } = useVoiceSettings();
+  const activeVoice = getMesmVoiceById(voiceSettings.voiceId);
 
   const initials = (
     user?.displayName?.[0] ||
@@ -390,6 +397,34 @@ export const SettingsGeneralSection: React.FC<SettingsGeneralSectionProps> = ({
               className="shrink-0 whitespace-nowrap gap-1 text-xs self-start sm:self-auto"
             >
               Open <ArrowRight className="h-3.5 w-3.5" />
+            </Button>
+          )}
+        </div>
+
+        <div className="p-4 sm:px-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <AudioLines className="h-4 w-4 text-indigo-600 dark:text-indigo-400 mt-0.5 shrink-0" />
+            <div>
+              <h4 className="text-sm font-medium text-gray-900 dark:text-white">
+                AI Voice &amp; SPEX Spoken Facts
+              </h4>
+              <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+                {voiceSettings.engine === 'mesm-tts'
+                  ? `On-device WASM (${activeVoice.name}, ${voiceSettings.speed.toFixed(2)}x)`
+                  : 'System SpeechSynthesis'}{' '}
+                · Floating facts {voiceSettings.spexSpeakFacts ? 'spoken aloud' : 'muted'}
+              </p>
+            </div>
+          </div>
+          {onOpenVoiceSettings && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={onOpenVoiceSettings}
+              className="shrink-0 whitespace-nowrap gap-1 text-xs self-start sm:self-auto"
+            >
+              Configure <ArrowRight className="h-3.5 w-3.5" />
             </Button>
           )}
         </div>

@@ -28,11 +28,14 @@ import {
   ShoppingBag,
   Shuffle,
   Sparkles,
+  Square,
   Target,
   TrendingDown,
   TrendingUp,
   Users,
   Utensils,
+  Volume2,
+  VolumeX,
   Wallet,
   X,
   Zap,
@@ -45,6 +48,10 @@ import {
 } from './SpexSprite';
 import { useTheme } from '../../context/ThemeContext';
 import { usePrivacy } from '../../context/PrivacyContext';
+import { useVoiceSettings } from '../../hooks/useVoiceSettings';
+import { formatFinancialFactForSpeech } from '../../lib/voiceSettings';
+import { speakText, stopAllSpeech } from '../../lib/speechEngine';
+import { mesmTts } from '../../lib/mesmTtsEngine';
 import {
   generateFacts,
   pickRandomFact,
@@ -300,8 +307,10 @@ export const SpexCompanionPet: React.FC<SpexCompanionPetProps> = ({
   const [isBubbleHovered, setIsBubbleHovered] = useState(false);
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   const [lookSpec, setLookSpec] = useState<LookDirectionSpec | null>(null);
+  const [speakingFactId, setSpeakingFactId] = useState<string | null>(null);
   const { desktopNavLayout, sidebarCollapsed } = useTheme();
   const { isPrivacyMode } = usePrivacy();
+  const { voiceSettings, updateVoiceSettings } = useVoiceSettings();
   const [isDesktopViewport, setIsDesktopViewport] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 768 : false,
   );
@@ -369,8 +378,104 @@ export const SpexCompanionPet: React.FC<SpexCompanionPetProps> = ({
   const reactionTimeoutRef = useRef<number | null>(null);
   const speechTimeoutRef = useRef<number | null>(null);
   const signalDismissTimeoutRef = useRef<number | null>(null);
+  const speechBubbleRef = useRef<string | null>(null);
   const lastTabRef = useRef<DashboardTab | null>(null);
   const seenFactIdsRef = useRef<string[]>([]);
+
+  useEffect(() => {
+    speechBubbleRef.current = speechBubble;
+  }, [speechBubble]);
+
+  const stopFactSpeechRef = useRef<(() => void) | null>(null);
+
+  const stopFactSpeech = useCallback(() => {
+    if (stopFactSpeechRef.current) {
+      stopFactSpeechRef.current();
+      stopFactSpeechRef.current = null;
+    } else {
+      stopAllSpeech();
+    }
+    setSpeakingFactId(null);
+  }, []);
+
+  const speakFact = useCallback(
+    (fact: FinancialFact, isAutomatic: boolean) => {
+      if (isAutomatic && !voiceSettings.spexSpeakFacts) return;
+
+      const spokenText = formatFinancialFactForSpeech(fact, {
+        isPrivacyMode,
+        respectPrivacyMode: voiceSettings.respectPrivacyMode,
+        detail: voiceSettings.spexFactSpeakDetail,
+      });
+
+      if (!spokenText) return;
+
+      if (stopFactSpeechRef.current) {
+        stopFactSpeechRef.current();
+        stopFactSpeechRef.current = null;
+      }
+
+      const stopHandle = speakText(spokenText, {
+        voiceId: voiceSettings.voiceId,
+        speed: voiceSettings.speed,
+        engine: voiceSettings.engine,
+        requireUserGesture: isAutomatic,
+        onStart: () => setSpeakingFactId(fact.id),
+        onEnd: () => {
+          setSpeakingFactId((curr) => (curr === fact.id ? null : curr));
+          if (stopFactSpeechRef.current === stopHandle) {
+            stopFactSpeechRef.current = null;
+          }
+        },
+        onError: () => {
+          setSpeakingFactId((curr) => (curr === fact.id ? null : curr));
+          if (stopFactSpeechRef.current === stopHandle) {
+            stopFactSpeechRef.current = null;
+          }
+        },
+      });
+
+      stopFactSpeechRef.current = stopHandle;
+    },
+    [
+      isPrivacyMode,
+      voiceSettings.engine,
+      voiceSettings.respectPrivacyMode,
+      voiceSettings.speed,
+      voiceSettings.spexFactSpeakDetail,
+      voiceSettings.spexSpeakFacts,
+      voiceSettings.voiceId,
+    ],
+  );
+
+  // Pre-warm mesm-tts engine quietly when SPEX floating fact speech is enabled
+  useEffect(() => {
+    if (
+      !voiceSettings.spexSpeakFacts ||
+      voiceSettings.engine !== 'mesm-tts' ||
+      mode === 'minimized' ||
+      activeTab === 'chat'
+    ) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void mesmTts.warmUp(voiceSettings.voiceId);
+    }, 2000);
+    return () => window.clearTimeout(timer);
+  }, [voiceSettings.spexSpeakFacts, voiceSettings.engine, voiceSettings.voiceId, mode, activeTab]);
+
+  // Stop SPEX fact speech immediately if navigated to chat or muted in Settings
+  useEffect(() => {
+    if (activeTab === 'chat' || mode === 'minimized') {
+      stopFactSpeech();
+    }
+  }, [activeTab, mode, stopFactSpeech]);
+
+  useEffect(() => {
+    return () => {
+      stopFactSpeech();
+    };
+  }, [stopFactSpeech]);
 
   const updateMode = useCallback((nextMode: PetDisplayMode) => {
     setMode(nextMode);
@@ -404,9 +509,31 @@ export const SpexCompanionPet: React.FC<SpexCompanionPetProps> = ({
         speechTimeoutRef.current = window.setTimeout(() => {
           setSpeechBubble(null);
         }, durationMs + 2200);
+
+        if (voiceSettings.spexSpeakAlerts && mode !== 'minimized' && activeTab !== 'chat') {
+          const textForAlert =
+            isPrivacyMode && voiceSettings.respectPrivacyMode
+              ? 'New system alert, sir.'
+              : message;
+          speakText(textForAlert, {
+            voiceId: voiceSettings.voiceId,
+            speed: voiceSettings.speed,
+            engine: voiceSettings.engine,
+            requireUserGesture: true,
+          });
+        }
       }
     },
-    [mode],
+    [
+      activeTab,
+      isPrivacyMode,
+      mode,
+      voiceSettings.engine,
+      voiceSettings.respectPrivacyMode,
+      voiceSettings.spexSpeakAlerts,
+      voiceSettings.speed,
+      voiceSettings.voiceId,
+    ],
   );
 
   // Pick and display a random Financial Fact / Signal on the floating avatar
@@ -431,6 +558,10 @@ export const SpexCompanionPet: React.FC<SpexCompanionPetProps> = ({
         const spriteState = factToSpriteState(nextFact);
         setAnimState(spriteState);
 
+        if (voiceSettings.spexSpeakFacts && mode !== 'minimized' && activeTab !== 'chat') {
+          speakFact(nextFact, true);
+        }
+
         if (reactionTimeoutRef.current) {
           window.clearTimeout(reactionTimeoutRef.current);
         }
@@ -447,12 +578,12 @@ export const SpexCompanionPet: React.FC<SpexCompanionPetProps> = ({
 
       return nextFact;
     },
-    [facts, mode],
+    [activeTab, facts, mode, speakFact, voiceSettings.spexSpeakFacts],
   );
 
-  // Auto-dismiss floating signal bubble after SIGNAL_DISPLAY_DURATION_MS (pauses while hovered)
+  // Auto-dismiss floating signal bubble after SIGNAL_DISPLAY_DURATION_MS (pauses while hovered or speaking)
   useEffect(() => {
-    if (!activeSignalFact || isBubbleHovered || isMenuOpen) {
+    if (!activeSignalFact || isBubbleHovered || isMenuOpen || speakingFactId !== null) {
       if (signalDismissTimeoutRef.current) {
         window.clearTimeout(signalDismissTimeoutRef.current);
         signalDismissTimeoutRef.current = null;
@@ -470,7 +601,7 @@ export const SpexCompanionPet: React.FC<SpexCompanionPetProps> = ({
         signalDismissTimeoutRef.current = null;
       }
     };
-  }, [activeSignalFact, isBubbleHovered, isMenuOpen]);
+  }, [activeSignalFact, isBubbleHovered, isMenuOpen, speakingFactId]);
 
   // Seed a default signal card for the popover menu whenever facts update
   useEffect(() => {
@@ -498,11 +629,9 @@ export const SpexCompanionPet: React.FC<SpexCompanionPetProps> = ({
     }
 
     const initialTimer = window.setTimeout(() => {
-      setSpeechBubble((currentSpeech) => {
-        if (currentSpeech) return currentSpeech;
+      if (!speechBubbleRef.current) {
         triggerRandomSignal(true);
-        return null;
-      });
+      }
     }, AUTO_SIGNAL_INITIAL_DELAY_MS);
 
     const periodicInterval = window.setInterval(() => {
@@ -717,6 +846,35 @@ export const SpexCompanionPet: React.FC<SpexCompanionPetProps> = ({
               <button
                 type="button"
                 onClick={() => {
+                  const next = !voiceSettings.spexSpeakFacts;
+                  updateVoiceSettings({ spexSpeakFacts: next });
+                  if (!next) stopFactSpeech();
+                }}
+                className={`p-1 rounded-lg transition-colors cursor-pointer ${
+                  voiceSettings.spexSpeakFacts
+                    ? 'text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/50'
+                    : 'text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-800'
+                }`}
+                title={
+                  voiceSettings.spexSpeakFacts
+                    ? 'Floating fact narration On (click to mute)'
+                    : 'Floating fact narration Muted (click to enable)'
+                }
+                aria-label={
+                  voiceSettings.spexSpeakFacts
+                    ? 'Mute floating fact narration'
+                    : 'Enable floating fact narration'
+                }
+              >
+                {voiceSettings.spexSpeakFacts ? (
+                  <Volume2 className="w-3.5 h-3.5" />
+                ) : (
+                  <VolumeX className="w-3.5 h-3.5" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
                   setIsMenuOpen(false);
                   updateMode('minimized');
                 }}
@@ -775,15 +933,45 @@ export const SpexCompanionPet: React.FC<SpexCompanionPetProps> = ({
                   <MenuFactIcon className="h-3 w-3" />
                   {menuFactAccent.label}
                 </span>
-                <button
-                  type="button"
-                  onClick={() => triggerRandomSignal(false)}
-                  className="inline-flex items-center gap-1 text-[10px] font-semibold text-gray-600 dark:text-gray-300 hover:text-indigo-600 dark:hover:text-indigo-400 cursor-pointer"
-                  title="Show another random signal"
-                >
-                  <Shuffle className="h-3 w-3" />
-                  Shuffle ({facts.length})
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (speakingFactId === menuSignalFact.id) {
+                        stopFactSpeech();
+                      } else {
+                        speakFact(menuSignalFact, false);
+                      }
+                    }}
+                    className={`inline-flex items-center gap-1 text-[10px] font-semibold cursor-pointer ${
+                      speakingFactId === menuSignalFact.id
+                        ? 'text-rose-600 dark:text-rose-400'
+                        : 'text-indigo-600 dark:text-indigo-400 hover:underline'
+                    }`}
+                    title={speakingFactId === menuSignalFact.id ? 'Stop reading fact' : 'Read fact aloud'}
+                  >
+                    {speakingFactId === menuSignalFact.id ? (
+                      <>
+                        <Square className="h-2.5 w-2.5 fill-current" />
+                        Stop
+                      </>
+                    ) : (
+                      <>
+                        <Volume2 className="h-3 w-3" />
+                        Speak
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => triggerRandomSignal(false)}
+                    className="inline-flex items-center gap-1 text-[10px] font-semibold text-gray-600 dark:text-gray-300 hover:text-indigo-600 dark:hover:text-indigo-400 cursor-pointer"
+                    title="Show another random signal"
+                  >
+                    <Shuffle className="h-3 w-3" />
+                    Shuffle ({facts.length})
+                  </button>
+                </div>
               </div>
               <div className="flex items-baseline justify-between gap-2">
                 <p className="text-xs font-semibold text-gray-900 dark:text-white leading-snug">
@@ -931,6 +1119,38 @@ export const SpexCompanionPet: React.FC<SpexCompanionPetProps> = ({
               {activeFactAccent.label}
             </span>
             <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (speakingFactId === activeSignalFact.id) {
+                    stopFactSpeech();
+                  } else {
+                    speakFact(activeSignalFact, false);
+                  }
+                }}
+                title={
+                  speakingFactId === activeSignalFact.id
+                    ? 'Stop reading fact'
+                    : 'Read fact aloud'
+                }
+                aria-label={
+                  speakingFactId === activeSignalFact.id
+                    ? 'Stop reading fact'
+                    : 'Read fact aloud'
+                }
+                className={`p-1 rounded-md transition-colors cursor-pointer ${
+                  speakingFactId === activeSignalFact.id
+                    ? 'text-indigo-600 dark:text-indigo-400 bg-indigo-500/10'
+                    : 'text-gray-500 hover:text-indigo-600 dark:text-gray-400 dark:hover:text-indigo-400 hover:bg-black/5 dark:hover:bg-white/10'
+                }`}
+              >
+                {speakingFactId === activeSignalFact.id ? (
+                  <Square className="h-3 w-3 fill-current" />
+                ) : (
+                  <Volume2 className="h-3 w-3" />
+                )}
+              </button>
               {facts.length > 1 && (
                 <button
                   type="button"
@@ -949,6 +1169,7 @@ export const SpexCompanionPet: React.FC<SpexCompanionPetProps> = ({
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
+                  stopFactSpeech();
                   setActiveSignalFact(null);
                 }}
                 aria-label="Dismiss signal"
@@ -1054,6 +1275,8 @@ export const SpexCompanionPet: React.FC<SpexCompanionPetProps> = ({
               }
             }
           }}
+          data-testid="spex-floating-trigger"
+          aria-label="Open SPEX Companion"
           className="relative w-16 h-16 sm:w-20 sm:h-20 flex items-center justify-center focus:outline-none transition-transform duration-200 hover:scale-105 active:scale-95 cursor-pointer"
           title={
             displayedSignal

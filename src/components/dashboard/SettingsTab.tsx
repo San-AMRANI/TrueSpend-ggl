@@ -698,7 +698,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             type="search"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search settings (payday, theme, backup…)"
+            placeholder="Search settings (payday, theme, voice, spex…)"
             aria-label="Search settings"
             className="w-full h-9 pl-9 pr-8 text-xs rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-gray-900 dark:text-white placeholder:text-gray-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
           />
@@ -859,6 +859,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   onSignOut={signOut}
                   setActiveTab={setActiveTab}
                   onDataChange={onDataChange}
+                  onOpenVoiceSettings={() => jumpToSection('notifications')}
                 />
               )}
 
@@ -885,6 +886,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   notifications={notifications}
                   onToggleNotifications={handleToggleNotifications}
                   onSendTest={handleSendTest}
+                  showToast={showToast}
                 />
               )}
 

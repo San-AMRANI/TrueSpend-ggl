@@ -53,7 +53,10 @@ import {
   type AiDataFocusScope,
   type AiResponseDepth,
 } from '../lib/aiContext';
-import { playAudioBlob, playBrowserSpeech } from '../lib/speechEngine';
+import { speakText, stopAllSpeech } from '../lib/speechEngine';
+import { useVoiceSettings } from '../hooks/useVoiceSettings';
+import { getMesmVoiceById } from '../lib/voiceSettings';
+import { mesmTts } from '../lib/mesmTtsEngine';
 import type { AiActionImpactSimulation } from '../types';
 import { getApiUrl } from '../lib/capacitorBridge';
 import { LiveVoiceSessionModal } from './chat/LiveVoiceSessionModal';
@@ -1179,10 +1182,18 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
   const currentAudioRef = useRef<HTMLAudioElement | null>(null);
   const stopAudioPlayerRef = useRef<(() => void) | null>(null);
 
-  const [isVoiceMode, setIsVoiceMode] = useState<boolean>(() => {
-    return localStorage.getItem('truespend_voice_mode') === 'true';
-  });
+  const { voiceSettings, updateVoiceSettings } = useVoiceSettings();
+  const isVoiceMode = voiceSettings.autoSpeakAiReplies;
   const [showLiveVoiceModal, setShowLiveVoiceModal] = useState(false);
+
+  useEffect(() => {
+    if (voiceSettings.engine === 'mesm-tts') {
+      const timer = window.setTimeout(() => {
+        void mesmTts.warmUp(voiceSettings.voiceId);
+      }, 1200);
+      return () => window.clearTimeout(timer);
+    }
+  }, [voiceSettings.engine, voiceSettings.voiceId]);
 
   const handleLiveTurnCommitted = useCallback(
     (userTranscript: string, assistantTranscript: string) => {
@@ -1377,11 +1388,7 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
   };
 
   const toggleVoiceMode = () => {
-    setIsVoiceMode((prev) => {
-      const next = !prev;
-      localStorage.setItem('truespend_voice_mode', String(next));
-      return next;
-    });
+    updateVoiceSettings({ autoSpeakAiReplies: !voiceSettings.autoSpeakAiReplies });
   };
 
   // Model Routing & Quota Failover state
@@ -1674,27 +1681,6 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
     URL.revokeObjectURL(url);
   };
 
-  const startBrowserSpeech = useCallback((text: string, index: number) => {
-    setAudioLoadingIndex(null);
-    setPlayingAudioIndex(index);
-
-    const stopSpeech = playBrowserSpeech(text, {
-      onStart: () => {
-        setPlayingAudioIndex(index);
-      },
-      onEnd: () => {
-        setPlayingAudioIndex(null);
-        stopAudioPlayerRef.current = null;
-      },
-      onError: () => {
-        setPlayingAudioIndex(null);
-        stopAudioPlayerRef.current = null;
-      },
-    });
-
-    stopAudioPlayerRef.current = stopSpeech;
-  }, []);
-
   const handleSpeak = useCallback(
     async (text: string, index: number) => {
       if (playingAudioIndex === index) {
@@ -1702,10 +1688,12 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
           stopAudioPlayerRef.current();
           stopAudioPlayerRef.current = null;
         }
+        stopAllSpeech();
         if (currentAudioRef.current) {
           currentAudioRef.current.pause();
           currentAudioRef.current = null;
         }
+        setAudioLoadingIndex(null);
         setPlayingAudioIndex(null);
         return;
       }
@@ -1714,6 +1702,7 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
         stopAudioPlayerRef.current();
         stopAudioPlayerRef.current = null;
       }
+      stopAllSpeech();
       if (currentAudioRef.current) {
         currentAudioRef.current.pause();
         currentAudioRef.current = null;
@@ -1721,45 +1710,36 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
       setPlayingAudioIndex(null);
       setAudioLoadingIndex(index);
 
-      try {
-        const res = await fetch(getApiUrl('/api/chat/tts'), {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({ text }),
-        });
-
-        if (!res.ok) throw new Error('TTS request failed');
-
-        const { audio, mimeType } = await res.json();
-        if (!audio) throw new Error('No audio in response');
-
-        const player = playAudioBlob(audio, mimeType || 'audio/wav', {
-          onStart: () => {
-            setAudioLoadingIndex(null);
-            setPlayingAudioIndex(index);
-          },
-          onEnd: () => {
-            setPlayingAudioIndex(null);
+      const stopSpeech = speakText(text, {
+        voiceId: voiceSettings.voiceId,
+        speed: voiceSettings.speed,
+        engine: voiceSettings.engine,
+        onLoading: () => {
+          setAudioLoadingIndex(index);
+        },
+        onStart: () => {
+          setAudioLoadingIndex(null);
+          setPlayingAudioIndex(index);
+        },
+        onEnd: () => {
+          setAudioLoadingIndex(null);
+          setPlayingAudioIndex((curr) => (curr === index ? null : curr));
+          if (stopAudioPlayerRef.current === stopSpeech) {
             stopAudioPlayerRef.current = null;
-          },
-          onError: (err) => {
-            console.warn('Audio playback error, falling back to browser speech engine:', err);
-            startBrowserSpeech(text, index);
-          },
-        });
+          }
+        },
+        onError: () => {
+          setAudioLoadingIndex(null);
+          setPlayingAudioIndex((curr) => (curr === index ? null : curr));
+          if (stopAudioPlayerRef.current === stopSpeech) {
+            stopAudioPlayerRef.current = null;
+          }
+        },
+      });
 
-        stopAudioPlayerRef.current = player.stop;
-      } catch (err) {
-        console.warn('Gemini TTS failed, falling back to browser SpeechSynthesis:', err);
-        startBrowserSpeech(text, index);
-      } finally {
-        setAudioLoadingIndex(null);
-      }
+      stopAudioPlayerRef.current = stopSpeech;
     },
-    [playingAudioIndex, token, startBrowserSpeech],
+    [playingAudioIndex, voiceSettings.engine, voiceSettings.speed, voiceSettings.voiceId],
   );
 
   const handleSend = useCallback(
@@ -2522,7 +2502,11 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
                         <p className="text-xs font-semibold truncate">
                           {isVoiceMode ? 'Voice Auto-Read On' : 'Voice Auto-Read Off'}
                         </p>
-                        <p className="text-[10px] text-gray-400 truncate">Spex TTS Speech</p>
+                        <p className="text-[10px] text-gray-400 truncate">
+                          {voiceSettings.engine === 'mesm-tts'
+                            ? `${getMesmVoiceById(voiceSettings.voiceId).name} · On-Device`
+                            : 'System Voice'}
+                        </p>
                       </div>
                     </button>
 

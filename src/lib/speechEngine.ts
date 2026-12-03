@@ -1,22 +1,23 @@
 /**
  * Robust Client-Side Speech & Audio Engine for TrueSpend
  *
- * Solves:
- * 1. Chromium 15-second cutoff / freeze bug by chunking text into natural sentences
- *    and maintaining a periodic keep-alive heartbeat (pause/resume).
- * 2. V8 Garbage Collection bug during SpeechSynthesisUtterance playback by retaining
- *    active utterance references in a global registry.
- * 3. Base64 audio memory and buffer cutoff by streaming via Blob Object URLs
- *    instead of massive data: URIs.
- * 4. Automatic text cleaning (stripping markdown tables, symbols, converting currencies
- *    like MAD to dirhams, and natural phrasing).
+ * Routes speech through the on-device mesm-tts WebAssembly streaming engine by default
+ * (zero server inference, real-time AudioWorklet streaming) with seamless fallback to
+ * browser SpeechSynthesis and Blob URL playback.
  */
 
-// Global registry to prevent V8 garbage collector from terminating speech mid-utterance
+import {
+  loadVoiceSettings,
+  type MesmVoiceId,
+  type SpeechEngineMode,
+} from './voiceSettings';
+import { mesmTts } from './mesmTtsEngine';
+
+// Global registry to prevent V8 garbage collector from terminating SpeechSynthesis mid-utterance
 declare global {
   interface Window {
     __truespend_active_utterances?: SpeechSynthesisUtterance[];
-    __truespend_speech_heartbeat?: any;
+    __truespend_speech_heartbeat?: ReturnType<typeof setInterval> | null;
   }
 }
 
@@ -56,13 +57,22 @@ export function cleanTextForSpeech(raw: string): string {
     .replace(/^[-*•]\s+/gm, '')
     // Remove bold, italic, strikethrough, blockquotes
     .replace(/[*_~>]/g, '')
-    // Replace currency codes so TTS doesn't say "mad" (angry) or spell M-A-D
+    // Natural spoken equivalents for TrueSpend terms, currencies & symbols
+    .replace(/\bTrueSpend\b/g, 'True Spend')
+    .replace(/\bSpex\b/gi, 'Specks')
     .replace(/\bMAD\b/gi, 'dirhams')
+    .replace(/(\d+(?:[.,]\d+)?)\s*%/g, '$1 percent')
+    .replace(/→/g, ' to ')
+    .replace(/·/g, ', ')
+    .replace(/&/g, ' and ')
     // Replace math symbols with spoken words
     .replace(/\+/g, 'plus ')
     .replace(/(?<=\s)-(?=\d)/g, 'minus ')
     // Strip emojis and miscellaneous symbols
-    .replace(/[\u{1F600}-\u{1F64F}\u{1F300}-\u{1F5FF}\u{1F680}-\u{1F6FF}\u{1F1E0}-\u{1F1FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}\u{FE00}-\u{FE0F}]/gu, '')
+    .replace(
+      /[\u{1F600}-\u{1F64F}\u{1F300}-\u{1F5FF}\u{1F680}-\u{1F6FF}\u{1F1E0}-\u{1F1FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}\u{FE00}-\u{FE0F}]/gu,
+      '',
+    )
     // Normalize punctuation and whitespace
     .replace(/\s+/g, ' ')
     .replace(/\s+([.,!?;:])/g, '$1')
@@ -79,7 +89,6 @@ export function splitIntoSpeechChunks(text: string, maxChunkLength = 160): strin
   if (!cleaned) return [];
   if (cleaned.length <= maxChunkLength) return [cleaned];
 
-  // Match sentences ending in punctuation or end-of-string
   const rawSegments = cleaned.match(/[^.!?\n]+[.!?\n]+|[^.!?\n]+$/g) || [cleaned];
   const chunks: string[] = [];
   let current = '';
@@ -93,7 +102,6 @@ export function splitIntoSpeechChunks(text: string, maxChunkLength = 160): strin
         chunks.push(current);
         current = '';
       }
-      // Sub-divide by commas, semicolons, colons or dashes
       const subParts = trimmed.match(/[^,;:—]+[,;:—]+|[^,;:—]+$/g) || [trimmed];
       for (const sub of subParts) {
         const subTrimmed = sub.trim();
@@ -121,16 +129,16 @@ export function splitIntoSpeechChunks(text: string, maxChunkLength = 160): strin
 }
 
 /**
- * Plays base64 WAV or audio via Blob Object URLs (defeating data URI length and buffer limits).
+ * Plays base64 WAV or audio via Blob Object URLs.
  */
 export function playAudioBlob(
   base64Audio: string,
-  mimeType: string = 'audio/wav',
+  mimeType = 'audio/wav',
   options?: {
     onStart?: () => void;
     onEnd?: () => void;
-    onError?: (err: any) => void;
-  }
+    onError?: (err: unknown) => void;
+  },
 ): { stop: () => void; audio: HTMLAudioElement } {
   let cleanedUp = false;
   let objectUrl = '';
@@ -197,8 +205,8 @@ export function playAudioBlob(
 }
 
 /**
- * Rock-solid browser SpeechSynthesis player with chunk chaining, GC protection,
- * and Chrome keep-alive heartbeat.
+ * Browser SpeechSynthesis player with chunk chaining, GC protection,
+ * and Chrome keep-alive heartbeat (used when Browser engine is selected or as fallback).
  */
 export function playBrowserSpeech(
   text: string,
@@ -207,15 +215,14 @@ export function playBrowserSpeech(
     pitch?: number;
     onStart?: () => void;
     onEnd?: () => void;
-    onError?: (err: any) => void;
-  }
+    onError?: (err: unknown) => void;
+  },
 ): () => void {
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
     options?.onError?.(new Error('SpeechSynthesis not supported'));
     return () => {};
   }
 
-  // Cancel any ongoing speech and clear heartbeats
   window.speechSynthesis.cancel();
   if (window.__truespend_speech_heartbeat) {
     clearInterval(window.__truespend_speech_heartbeat);
@@ -248,7 +255,6 @@ export function playBrowserSpeech(
     options?.onEnd?.();
   };
 
-  // Heartbeat to prevent Chrome's internal ~15s pause bug
   window.__truespend_speech_heartbeat = setInterval(() => {
     if (isCancelled) return;
     if (window.speechSynthesis.speaking && !window.speechSynthesis.paused) {
@@ -261,7 +267,6 @@ export function playBrowserSpeech(
     if (isCancelled) return;
 
     if (currentIndex >= chunks.length) {
-      // All chunks finished successfully
       if (window.__truespend_speech_heartbeat) {
         clearInterval(window.__truespend_speech_heartbeat);
         window.__truespend_speech_heartbeat = null;
@@ -276,42 +281,197 @@ export function playBrowserSpeech(
     utterance.rate = options?.rate ?? 1.0;
     utterance.pitch = options?.pitch ?? 1.0;
 
-    // Retain in global array to prevent V8 GC from killing utterance mid-speech
+    const voices = window.speechSynthesis.getVoices();
+    const englishVoices = voices.filter((v) => /^en([-_]|$)/i.test(v.lang));
+    const pool = englishVoices.length > 0 ? englishVoices : voices;
+    if (pool.length > 0) {
+      const preferred =
+        pool.find((v) => /natural|google|daniel|samantha|aria|jenny/i.test(v.name)) || pool[0];
+      utterance.voice = preferred;
+    }
+
     window.__truespend_active_utterances?.push(utterance);
 
+    let startedThisChunk = false;
+    let chunkStallTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+      if (!isCancelled && !startedThisChunk && !window.speechSynthesis.speaking) {
+        stop();
+      }
+    }, 1500);
+
+    const clearStallTimer = () => {
+      if (chunkStallTimer) {
+        clearTimeout(chunkStallTimer);
+        chunkStallTimer = null;
+      }
+    };
+
     utterance.onstart = () => {
+      startedThisChunk = true;
+      clearStallTimer();
       if (currentIndex === 0) {
         options?.onStart?.();
       }
     };
 
     utterance.onend = () => {
+      clearStallTimer();
       if (isCancelled) return;
       currentIndex++;
       speakNext();
     };
 
     utterance.onerror = (event) => {
+      clearStallTimer();
       if (isCancelled) return;
-      // 'interrupted' or 'canceled' are expected when user stops
       if (event.error === 'interrupted' || event.error === 'canceled') {
         stop();
         return;
       }
-      console.warn('SpeechSynthesis chunk warning:', event.error, chunk);
-      // Skip failed chunk and proceed to keep speaking the rest
       currentIndex++;
       speakNext();
     };
 
     try {
       window.speechSynthesis.speak(utterance);
-    } catch (err) {
-      console.error('Error calling speechSynthesis.speak:', err);
+    } catch {
+      clearStallTimer();
       stop();
     }
   };
 
   speakNext();
+  return stop;
+}
+
+export interface SpeakTextOptions {
+  voiceId?: MesmVoiceId;
+  speed?: number;
+  engine?: SpeechEngineMode;
+  requireUserGesture?: boolean;
+  onLoading?: () => void;
+  onStart?: () => void;
+  onEnd?: () => void;
+  onError?: (err: unknown) => void;
+  onMetrics?: (metrics: {
+    audioSeconds: number;
+    firstAudioMs: number;
+    synthMs: number;
+    voiceId: MesmVoiceId;
+  }) => void;
+}
+
+let activeStopHandle: (() => void) | null = null;
+
+/**
+ * Immediately halts any active AI speech playback (mesm-tts WASM or browser SpeechSynthesis).
+ */
+export function stopAllSpeech(): void {
+  if (activeStopHandle) {
+    const fn = activeStopHandle;
+    activeStopHandle = null;
+    try {
+      fn();
+    } catch {
+      // ignore
+    }
+  }
+  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    try {
+      window.speechSynthesis.cancel();
+    } catch {
+      // ignore
+    }
+  }
+  if (typeof window !== 'undefined') {
+    mesmTts.stop();
+  }
+}
+
+/**
+ * Primary unified speech API for TrueSpend.
+ * Streams real-time on-device WebAssembly audio via mesm-tts when selected/supported,
+ * falling back cleanly to browser SpeechSynthesis only if requested or unsupported.
+ */
+export function speakText(rawText: string, options?: SpeakTextOptions): () => void {
+  const cleaned = cleanTextForSpeech(rawText);
+  if (!cleaned) {
+    options?.onEnd?.();
+    return () => {};
+  }
+
+  stopAllSpeech();
+
+  const settings = loadVoiceSettings();
+  const engine = options?.engine ?? settings.engine;
+  const voiceId = options?.voiceId ?? settings.voiceId;
+  const speed = options?.speed ?? settings.speed;
+
+  if (engine === 'browser' || typeof window === 'undefined') {
+    const stopBrowser = playBrowserSpeech(cleaned, {
+      rate: speed,
+      onStart: options?.onStart,
+      onEnd: options?.onEnd,
+      onError: options?.onError,
+    });
+    activeStopHandle = stopBrowser;
+    return stopBrowser;
+  }
+
+  let cancelled = false;
+  let fallbackStop: (() => void) | null = null;
+
+  const stop = () => {
+    if (cancelled) return;
+    cancelled = true;
+    if (fallbackStop) {
+      fallbackStop();
+      fallbackStop = null;
+    }
+    mesmTts.stop();
+    if (activeStopHandle === stop) {
+      activeStopHandle = null;
+    }
+    options?.onEnd?.();
+  };
+
+  activeStopHandle = stop;
+  options?.onLoading?.();
+
+  void mesmTts.speak(cleaned, {
+    voiceId,
+    speed,
+    requireUnlockedAudio: options?.requireUserGesture,
+    onStart: () => {
+      if (!cancelled) options?.onStart?.();
+    },
+    onEnd: () => {
+      if (activeStopHandle === stop) {
+        activeStopHandle = null;
+      }
+      if (!cancelled) options?.onEnd?.();
+    },
+    onMetrics: options?.onMetrics,
+    onError: (err) => {
+      if (cancelled) return;
+      // Autoplay blocked before first user gesture: skip silently without noisy error fallback
+      if ((err as { code?: string })?.code === 'AUTOPLAY_LOCKED') {
+        if (activeStopHandle === stop) activeStopHandle = null;
+        options?.onEnd?.();
+        return;
+      }
+      console.warn('mesm-tts fallback to browser speech:', err);
+      fallbackStop = playBrowserSpeech(cleaned, {
+        rate: speed,
+        onStart: options?.onStart,
+        onEnd: () => {
+          if (activeStopHandle === stop) activeStopHandle = null;
+          options?.onEnd?.();
+        },
+        onError: options?.onError,
+      });
+    },
+  });
+
   return stop;
 }
