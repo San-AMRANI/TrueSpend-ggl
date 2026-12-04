@@ -60,6 +60,8 @@ import { mesmTts } from '../lib/mesmTtsEngine';
 import {
   AVAILABLE_AI_MODELS as AVAILABLE_MODELS,
   type AiModelOption as ModelOption,
+  formatAiModelDisplayName,
+  formatAiModelShortName,
   getSavedPreferredAiModel,
   savePreferredAiModel,
   AI_MODEL_CHANGED_EVENT,
@@ -687,7 +689,7 @@ function MessageBubble({
       style={{ animationDelay: `${idx * 0.02}s`, animationFillMode: 'both' }}
     >
       {!isUser && (
-        <div className="flex items-center gap-2 ml-0.5">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 ml-0.5">
           <SpexAvatar
             className="h-6 w-6 shrink-0"
             clickable
@@ -698,12 +700,24 @@ function MessageBubble({
           <span className="text-[11px] text-gray-400 dark:text-gray-500 tabular-nums">
             · {relTime}
           </span>
-          {msg.quotaFallback && (
+          {msg.modelUsed && (
             <span
-              className="text-[11px] text-amber-600 dark:text-amber-400"
-              title={msg.fallbackReason || `Failover to ${msg.modelUsed}`}
+              className={cn(
+                'text-[11px] truncate max-w-[260px]',
+                msg.quotaFallback
+                  ? 'font-medium text-amber-600 dark:text-amber-400'
+                  : 'text-gray-400 dark:text-gray-500',
+              )}
+              title={
+                msg.quotaFallback
+                  ? msg.fallbackReason ||
+                    `Failover: requested ${formatAiModelDisplayName(msg.requestedModel)} → responded via ${formatAiModelDisplayName(msg.modelUsed)}`
+                  : `Responded via ${formatAiModelDisplayName(msg.modelUsed)}${msg.responseTimeMs ? ` (${(msg.responseTimeMs / 1000).toFixed(1)}s)` : ''}`
+              }
             >
-              · failover
+              {msg.quotaFallback
+                ? `· failover → ${formatAiModelShortName(msg.modelUsed)}`
+                : `· ${formatAiModelShortName(msg.modelUsed)}`}
             </span>
           )}
         </div>
@@ -1361,6 +1375,7 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
   const [modelStatuses, setModelStatuses] = useState<ModelStatusInfo[]>([]);
   const [isResettingCooldowns, setIsResettingCooldowns] = useState(false);
   const [isAutoFallenBack, setIsAutoFallenBack] = useState(false);
+  const [currentAutoPrimary, setCurrentAutoPrimary] = useState<string>('');
 
   const modelDropdownRef = useRef<HTMLDivElement>(null);
   const desktopFocusPopoverRef = useRef<HTMLDivElement>(null);
@@ -1426,6 +1441,9 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
           setModelStatuses(data.models);
         }
         setIsAutoFallenBack(Boolean(data.isAutoFallenBack));
+        if (typeof data.currentAutoPrimary === 'string') {
+          setCurrentAutoPrimary(data.currentAutoPrimary);
+        }
       }
     } catch {}
   }, [token]);
@@ -1649,7 +1667,7 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
       .filter((m) => m.role !== 'system')
       .map(
         (m) =>
-          `### ${m.role === 'user' ? '👤 You' : '🤖 Spex (Google Gemini AI)'} — ${new Date(
+          `### ${m.role === 'user' ? '👤 You' : `🤖 Spex (${m.modelUsed ? formatAiModelDisplayName(m.modelUsed) : 'Spex AI'})`} — ${new Date(
             m.timestamp,
           ).toLocaleTimeString()}\n\n${m.content}\n`,
       )
@@ -2542,8 +2560,8 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
                       <div className="min-w-0">
                         <p className="text-xs font-semibold text-gray-900 dark:text-white truncate">
                           {selectedModel === 'auto'
-                            ? isAutoFallenBack
-                              ? 'Auto (3.1 Lite)'
+                            ? isAutoFallenBack && currentAutoPrimary
+                              ? `Auto (${formatAiModelShortName(currentAutoPrimary)})`
                               : 'Smart Auto'
                             : AVAILABLE_MODELS.find((m) => m.id === selectedModel)?.shortName ||
                               selectedModel}
@@ -2823,10 +2841,10 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
                 title="Select AI Model Routing"
               >
                 <Cpu className="w-3.5 h-3.5 text-indigo-500 dark:text-indigo-400 shrink-0" />
-                <span className="max-w-[120px] truncate">
+                <span className="max-w-[140px] truncate">
                   {selectedModel === 'auto'
-                    ? isAutoFallenBack
-                      ? 'Auto (3.1 Lite)'
+                    ? isAutoFallenBack && currentAutoPrimary
+                      ? `Auto (${formatAiModelShortName(currentAutoPrimary)})`
                       : 'Smart Auto'
                     : AVAILABLE_MODELS.find((m) => m.id === selectedModel)?.shortName ||
                       selectedModel}
@@ -2840,14 +2858,14 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
               </button>
 
               {showModelDropdown && (
-                <div className="absolute right-0 top-full mt-2 w-80 rounded-xl bg-white dark:bg-gray-900 shadow-2xl border border-gray-200 dark:border-gray-700 py-2.5 px-3 z-50 text-gray-900 dark:text-gray-100 animate-fadeIn">
+                <div className="absolute right-0 top-full mt-2 w-80 sm:w-96 rounded-xl bg-white dark:bg-gray-900 shadow-2xl border border-gray-200 dark:border-gray-700 py-2.5 px-3 z-50 text-gray-900 dark:text-gray-100 animate-fadeIn">
                   <div className="flex items-center justify-between pb-2 mb-2 border-b border-gray-100 dark:border-gray-800">
                     <div>
                       <p className="text-xs font-bold text-gray-900 dark:text-white">
-                        AI Model Routing
+                        AI Model Routing ({AVAILABLE_MODELS.length - 1} Cloud Engines)
                       </p>
                       <p className="text-[11px] text-gray-500 dark:text-gray-400">
-                        Manual switch &amp; quota failover
+                        14 NVIDIA NIM free endpoints + 4 Gemini models
                       </p>
                     </div>
                     <button
@@ -2863,7 +2881,7 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
                     </button>
                   </div>
 
-                  <div className="space-y-1.5 max-h-60 overflow-y-auto pr-1">
+                  <div className="space-y-1.5 max-h-72 overflow-y-auto pr-1">
                     {AVAILABLE_MODELS.map((model) => {
                       const isSelected = selectedModel === model.id;
                       const status = modelStatuses.find((s) => s.id === model.id);
@@ -3454,10 +3472,10 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
                   <span>Multi-Provider Failover: NVIDIA NIM + Google Gemini</span>
                 </div>
                 <p className="text-xs leading-relaxed text-indigo-800 dark:text-indigo-300">
-                  <strong>Smart Auto</strong> prioritizes <strong>NVIDIA Nemotron 3 Ultra (550B)</strong> when{' '}
-                  <code className="font-mono">NVIDIA_API_KEY</code> is configured in your environment, and
-                  automatically fails over to <strong>Gemini 4 Flash, 3 Flash, 3.1 Flash Lite &amp; 2.5 Flash</strong>{' '}
-                  (and routes uploaded receipt images to multimodal Gemini).
+                  <strong>Smart Auto</strong> routes across all <strong>14 NVIDIA Build / NIM free endpoints</strong>{' '}
+                  (starting with Nemotron 3 Ultra, Mistral Large 4, Kimi K3.1 Pro, Nemotron 3.5 Super VL, Step 5 &amp; GLM 5.3 Flash)
+                  when <code className="font-mono">NVIDIA_API_KEY</code> is set, and fails over cleanly across{' '}
+                  <strong>Gemini 4 Flash, 3 Flash, 3.1 Flash Lite &amp; 2.5 Flash</strong>. Every message header shows the exact responding model if failover triggers.
                 </p>
               </div>
 

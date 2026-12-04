@@ -7,9 +7,11 @@ import {
   isGeminiConfigured,
   isNvidiaConfigured,
   MODEL_NVIDIA_NEMOTRON_ULTRA,
+  NVIDIA_FREE_TEXT_MODEL_IDS,
   MODEL_FLASH_DEEP,
   MODEL_FLASH_FAST,
   MODEL_FLASH_LITE_PREVIEW,
+  MODEL_FLASH_LATEST,
 } from '../services/GeminiClient.js';
 import {
   isLiveWebSocketGatewayActive,
@@ -86,16 +88,15 @@ export const getChatModels = (_req: Request, res: Response) => {
     const nvidiaConfigured = isNvidiaConfigured();
     const geminiConfigured = isGeminiConfigured();
 
-    let currentAutoPrimary = MODEL_FLASH_DEEP;
-    if (nvidiaConfigured && !isModelUnavailable(MODEL_NVIDIA_NEMOTRON_ULTRA)) {
-      currentAutoPrimary = MODEL_NVIDIA_NEMOTRON_ULTRA;
-    } else if (!isModelUnavailable(MODEL_FLASH_DEEP)) {
-      currentAutoPrimary = MODEL_FLASH_DEEP;
-    } else if (!isModelUnavailable(MODEL_FLASH_FAST)) {
-      currentAutoPrimary = MODEL_FLASH_FAST;
-    } else {
-      currentAutoPrimary = MODEL_FLASH_LITE_PREVIEW;
-    }
+    const orderedCandidates = [
+      ...(nvidiaConfigured ? NVIDIA_FREE_TEXT_MODEL_IDS : []),
+      ...(geminiConfigured || !nvidiaConfigured
+        ? [MODEL_FLASH_DEEP, MODEL_FLASH_FAST, MODEL_FLASH_LITE_PREVIEW, MODEL_FLASH_LATEST]
+        : []),
+    ];
+
+    const currentAutoPrimary =
+      orderedCandidates.find((id) => !isModelUnavailable(id)) || orderedCandidates[0] || MODEL_FLASH_DEEP;
 
     const isAutoFallenBack = nvidiaConfigured
       ? isModelUnavailable(MODEL_NVIDIA_NEMOTRON_ULTRA)

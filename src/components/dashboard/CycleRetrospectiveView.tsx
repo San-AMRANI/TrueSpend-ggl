@@ -343,7 +343,7 @@ Golden Rule: ${retrospective.goldenRule}`;
             </button>
 
             {showModelMenu && (
-              <div className="absolute right-0 mt-1 w-64 bg-white dark:bg-gray-800 rounded-xl shadow-xl border border-gray-200 dark:border-gray-700 p-1.5 z-20 text-xs">
+              <div className="absolute right-0 mt-1 w-68 max-h-72 overflow-y-auto bg-white dark:bg-gray-800 rounded-xl shadow-xl border border-gray-200 dark:border-gray-700 p-1.5 z-20 text-xs">
                 <div className="px-2 py-1 text-[10px] font-semibold text-gray-400 uppercase">
                   Select Routing Model
                 </div>

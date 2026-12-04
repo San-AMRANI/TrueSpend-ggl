@@ -18,7 +18,10 @@ import {
   clearAllModelQuotas,
 } from '../server/services/GeminiClient.js';
 import {
+  NVIDIA_NIM_FREE_MODELS,
   buildOpenAiCompatibleMessages,
+  isNvidiaModel,
+  isNvidiaVisionModel,
   stripNvidiaThinkingTags,
 } from '../server/services/NvidiaClient.js';
 
@@ -580,4 +583,116 @@ test('getChatCompletion routes explicitly selected NVIDIA Nemotron 3 Ultra throu
     clearAllModelQuotas();
   }
 });
+
+test('all 14 NVIDIA NIM free models are registered with correct vendor slug and VLM vision detection', () => {
+  assert.equal(NVIDIA_NIM_FREE_MODELS.length, 14);
+  for (const model of NVIDIA_NIM_FREE_MODELS) {
+    assert.ok(isNvidiaModel(model.id), `Expected isNvidiaModel(${model.id}) to be true`);
+    const entry = SUPPORTED_MODELS_METADATA.find((m) => m.id === model.id);
+    assert.ok(entry, `Expected ${model.id} in SUPPORTED_MODELS_METADATA`);
+    assert.equal(entry.provider, 'nvidia');
+  }
+
+  // Non-nvidia vendor slugs must still route to NVIDIA NIM, not Gemini SDK
+  assert.equal(isNvidiaModel('mistralai/mistral-large-4-1t-a52b'), true);
+  assert.equal(isNvidiaModel('google/gemma-3-12b-it'), true);
+  assert.equal(isNvidiaModel('z-ai/glm-5.3-flash'), true);
+  assert.equal(isNvidiaModel('gemini-3-flash-preview'), false);
+
+  assert.equal(isNvidiaVisionModel('mistralai/mistral-large-4-1t-a52b'), true);
+  assert.equal(isNvidiaVisionModel('google/gemma-3-12b-it'), true);
+  assert.equal(isNvidiaVisionModel('nvidia/nemotron-3-ultra-550b-a55b'), false);
+});
+
+test('buildOpenAiCompatibleMessages attaches image_url parts only when includeImages is true', () => {
+  const sampleImage = { data: 'aGVsbG8=', mimeType: 'image/png' };
+
+  const textOnly = buildOpenAiCompatibleMessages(
+    'System',
+    [{ role: 'user', content: 'Log this receipt' }],
+    sampleImage,
+    false,
+  );
+  assert.equal(typeof textOnly[1].content, 'string');
+
+  const withVision = buildOpenAiCompatibleMessages(
+    'System',
+    [{ role: 'user', content: 'Log this receipt' }],
+    sampleImage,
+    true,
+  );
+  assert.ok(Array.isArray(withVision[1].content));
+  const parts = withVision[1].content as any[];
+  assert.equal(parts[0].type, 'text');
+  assert.equal(parts[1].type, 'image_url');
+  assert.equal(parts[1].image_url.url, 'data:image/png;base64,aGVsbG8=');
+});
+
+test('getChatCompletion fails over from rate-limited primary NVIDIA model to secondary NVIDIA model and surfaces modelUsed & fallbackReason', async () => {
+  const prevNvidiaKey = process.env.NVIDIA_API_KEY;
+  const prevFetch = globalThis.fetch;
+  clearAllModelQuotas();
+  process.env.NVIDIA_API_KEY = 'nvapi-test-mock-key';
+
+  const calledModels: string[] = [];
+
+  globalThis.fetch = (async (_url: any, init: any) => {
+    const body = JSON.parse(String(init?.body || '{}'));
+    calledModels.push(body.model);
+
+    if (body.model === 'nvidia/nemotron-3-ultra-550b-a55b') {
+      return new Response(JSON.stringify({ error: { message: '429 rate limit exceeded' } }), {
+        status: 429,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                reply: 'Handled via Mistral Large 4 failover, sir.',
+                actions: [],
+                suggestions: ['Check budget'],
+              }),
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  }) as typeof fetch;
+
+  try {
+    const result = await getChatCompletion(
+      [{ role: 'user', content: 'How much can I spend today?' }],
+      { kpis: { safeToSpend: 4200 } },
+      undefined,
+      undefined,
+      'nvidia/nemotron-3-ultra-550b-a55b',
+      true,
+      ['all'],
+      'balanced',
+    );
+
+    assert.equal(calledModels[0], 'nvidia/nemotron-3-ultra-550b-a55b');
+    assert.equal(calledModels[1], 'mistralai/mistral-large-4-1t-a52b');
+    assert.equal(result.quotaFallback, true);
+    assert.equal(result.requestedModel, 'nvidia/nemotron-3-ultra-550b-a55b');
+    assert.equal(result.modelUsed, 'mistralai/mistral-large-4-1t-a52b');
+    assert.ok(result.fallbackReason && result.fallbackReason.includes('mistralai/mistral-large-4-1t-a52b'));
+
+    const chatUiSource = fs.readFileSync(path.join(process.cwd(), 'src/components/AIChat.tsx'), 'utf-8');
+    assert.ok(chatUiSource.includes('failover →'));
+    assert.ok(chatUiSource.includes('formatAiModelShortName(msg.modelUsed)'));
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevNvidiaKey === undefined) delete process.env.NVIDIA_API_KEY;
+    else process.env.NVIDIA_API_KEY = prevNvidiaKey;
+    clearAllModelQuotas();
+  }
+});
+
 

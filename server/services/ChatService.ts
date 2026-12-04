@@ -9,9 +9,12 @@ import {
   MODEL_TTS,
   MODEL_FLASH_TTS,
   MODEL_NVIDIA_NEMOTRON_ULTRA,
+  NVIDIA_FREE_TEXT_MODEL_IDS,
+  NVIDIA_FREE_VISION_MODEL_IDS,
   isGeminiConfigured,
   isNvidiaConfigured,
   isNvidiaModel,
+  isNvidiaVisionModel,
   isModelQuotaExhausted,
   isModelUnavailable,
   markModelQuotaExhausted,
@@ -735,7 +738,7 @@ export async function getChatCompletion(
   const hasImages = Boolean(imageInput || chatMessages.some((m) => Boolean(m.image)));
 
   // ── Smart & Resilient Multi-Provider Model Sequencing ───────────────────────
-  const nvidiaAvailable = !hasImages && isNvidiaConfigured();
+  const nvidiaAvailable = isNvidiaConfigured();
   const geminiModels = [
     MODEL_FLASH_DEEP,          // 'gemini-4-hydrogen' - deep reasoning
     MODEL_FLASH_FAST,          // 'gemini-3-flash-preview' - fast multimodal
@@ -743,12 +746,21 @@ export async function getChatCompletion(
     MODEL_FLASH_LATEST,        // 'gemini-2.5-flash' - reliable fallback
   ];
 
-  // Prioritize NVIDIA Nemotron 3 Ultra when configured for non-vision turns, then cascade across Gemini
+  // For vision turns, include Gemini multimodal models + NVIDIA VLM free endpoints;
+  // for text turns, prioritize all 14 free NVIDIA NIM chat models then Gemini failover.
   const autoPool: string[] = Array.from(
-    new Set([
-      ...(nvidiaAvailable ? [MODEL_NVIDIA_NEMOTRON_ULTRA] : []),
-      ...(isGeminiConfigured() || !nvidiaAvailable ? geminiModels : []),
-    ]),
+    new Set(
+      hasImages
+        ? [
+            ...(isGeminiConfigured() ? geminiModels : []),
+            ...(nvidiaAvailable ? NVIDIA_FREE_VISION_MODEL_IDS : []),
+            ...(!isGeminiConfigured() && !nvidiaAvailable ? geminiModels : []),
+          ]
+        : [
+            ...(nvidiaAvailable ? NVIDIA_FREE_TEXT_MODEL_IDS : []),
+            ...(isGeminiConfigured() || !nvidiaAvailable ? geminiModels : []),
+          ],
+    ),
   );
 
   let modelsToTry: string[] = [];
@@ -756,15 +768,22 @@ export async function getChatCompletion(
 
   if (isExplicitManual) {
     const manualModel = preferredModel!;
-    if (isNvidiaModel(manualModel) && hasImages) {
-      // Nemotron 3 Ultra is text-only: route vision requests to multimodal Gemini when fallback is allowed
+    if (isNvidiaModel(manualModel) && !isNvidiaVisionModel(manualModel) && hasImages) {
+      // Text-only NVIDIA model selected with an image upload: route to vision-capable models when fallback is allowed
       if (allowFallback) {
-        const availableVision = geminiModels.filter((m) => !isModelUnavailable(m));
-        const cooldownVision = geminiModels.filter((m) => isModelUnavailable(m));
+        const visionPool = Array.from(
+          new Set([
+            ...(isGeminiConfigured() ? geminiModels : []),
+            ...(nvidiaAvailable ? NVIDIA_FREE_VISION_MODEL_IDS : []),
+            ...geminiModels,
+          ]),
+        );
+        const availableVision = visionPool.filter((m) => !isModelUnavailable(m));
+        const cooldownVision = visionPool.filter((m) => isModelUnavailable(m));
         modelsToTry = [...availableVision, ...cooldownVision];
       } else {
         throw new Error(
-          'NVIDIA Nemotron 3 Ultra is text-only and does not support receipt image analysis. Enable auto-fallback or switch to a Gemini model for image uploads.',
+          `Model ${manualModel} is text-only and does not support receipt image analysis. Enable auto-fallback or pick a multimodal VLM / Gemini model.`,
         );
       }
     } else if (allowFallback) {
@@ -783,9 +802,15 @@ export async function getChatCompletion(
   let lastError: any = null;
   let quotaFallbackHappened = false;
   let fallbackReason = '';
-  if (isExplicitManual && isNvidiaModel(preferredModel) && hasImages && allowFallback) {
+  if (
+    isExplicitManual &&
+    isNvidiaModel(preferredModel) &&
+    !isNvidiaVisionModel(preferredModel) &&
+    hasImages &&
+    allowFallback
+  ) {
     quotaFallbackHappened = true;
-    fallbackReason = 'Image/receipt vision routed to multimodal Gemini model (Nemotron 3 Ultra is text-only).';
+    fallbackReason = `Image/receipt vision routed away from text-only ${preferredModel}.`;
   }
 
   const temperature =
@@ -810,8 +835,13 @@ export async function getChatCompletion(
     ]);
   }
 
+  let nvidiaAuthFailed = false;
+
   for (let i = 0; i < modelsToTry.length; i++) {
     const model = modelsToTry[i];
+    if (nvidiaAuthFailed && isNvidiaModel(model)) {
+      continue;
+    }
     try {
       let responseText = '';
 
@@ -820,6 +850,7 @@ export async function getChatCompletion(
           model,
           systemInstruction,
           messages: chatMessages,
+          imageInput,
           temperature: responseDepth === 'concise' ? 0.45 : 0.65,
           topP: 0.95,
           maxTokens: maxOutputTokens,
@@ -885,7 +916,9 @@ export async function getChatCompletion(
         responseTimeMs: Date.now() - startTime,
         quotaFallback: isFallback,
         fallbackReason: isFallback
-          ? (fallbackReason || `Auto-routed to resilient model ${model}`)
+          ? fallbackReason
+            ? `${fallbackReason} Responding via ${model}.`
+            : `Auto-routed to resilient model ${model}.`
           : undefined,
       };
     } catch (err: any) {
@@ -928,6 +961,7 @@ export async function getChatCompletion(
         quotaFallbackHappened = true;
         fallbackReason = `Model ${model} was unavailable (404). Auto-switched to next model.`;
       } else if (isKeyMissing) {
+        if (isNvidiaModel(model)) nvidiaAuthFailed = true;
         quotaFallbackHappened = true;
         fallbackReason = `Model ${model} is not configured cleanly in server env. Auto-switched to next model.`;
       }

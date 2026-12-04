@@ -5,6 +5,7 @@ import {
   MODEL_FLASH_LITE,
   MODEL_FLASH_LATEST,
   MODEL_NVIDIA_NEMOTRON_ULTRA,
+  NVIDIA_FREE_TEXT_MODEL_IDS,
   isGeminiConfigured,
   isNvidiaConfigured,
   isNvidiaModel,
@@ -662,7 +663,7 @@ export class CycleRetrospectiveService {
 
     const configuredModels: string[] = [];
     if (isNvidiaConfigured()) {
-      configuredModels.push(MODEL_NVIDIA_NEMOTRON_ULTRA);
+      configuredModels.push(...NVIDIA_FREE_TEXT_MODEL_IDS);
     }
     if (isGeminiConfigured() || configuredModels.length === 0) {
       configuredModels.push(MODEL_FLASH_DEEP, MODEL_FLASH_LITE, MODEL_FLASH_LATEST);
@@ -717,8 +718,10 @@ ${JSON.stringify(payload, null, 2)}
 Provide the complete AI Cycle Wrap-Up and Payday Retrospective.`;
 
     let lastError: any = null;
+    let nvidiaAuthFailed = false;
 
     for (const model of modelsToTry) {
+      if (nvidiaAuthFailed && isNvidiaModel(model)) continue;
       try {
         let rawText = '';
         if (isNvidiaModel(model)) {
@@ -780,6 +783,8 @@ Provide the complete AI Cycle Wrap-Up and Payday Retrospective.`;
           markModelQuotaExhausted(model, 10 * 60 * 1000); // 10 min cooldown
         } else if (status === 503 || status === 404 || msgLower.includes('503') || msgLower.includes('not_found') || msgLower.includes('unavailable')) {
           markModelTemporaryOverload(model, 2 * 60 * 1000);
+        } else if (status === 401 || status === 403 || err?.code === 'NVIDIA_KEY_MISSING') {
+          if (isNvidiaModel(model)) nvidiaAuthFailed = true;
         }
       }
     }

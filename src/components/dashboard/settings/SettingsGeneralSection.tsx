@@ -427,7 +427,7 @@ export const SettingsGeneralSection: React.FC<SettingsGeneralSectionProps> = ({
             <Cpu className="h-4 w-4 text-indigo-600 dark:text-indigo-400 mt-0.5 shrink-0" />
             <div>
               <h4 className="text-sm font-medium text-gray-900 dark:text-white">
-                AI Copilot Engine (NVIDIA Nemotron &amp; Gemini)
+                AI Copilot Engine (NVIDIA Build &amp; Gemini)
               </h4>
               <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
                 {activeAiModelMeta.description}

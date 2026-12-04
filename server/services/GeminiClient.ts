@@ -2,8 +2,12 @@ import { GoogleGenAI } from '@google/genai';
 import dotenv from 'dotenv';
 import {
   MODEL_NVIDIA_NEMOTRON_ULTRA,
+  NVIDIA_NIM_FREE_MODELS,
+  NVIDIA_FREE_TEXT_MODEL_IDS,
+  NVIDIA_FREE_VISION_MODEL_IDS,
   isNvidiaConfigured,
   isNvidiaModel,
+  isNvidiaVisionModel,
 } from './NvidiaClient.js';
 
 dotenv.config();
@@ -32,7 +36,15 @@ export const MODEL_FLASH_TTS = 'gemini-3.8-flash-tts';         // Standard Flash
 export const MODEL_LIVE = 'gemini-3.8-live';                   // Real-time bidirectional voice (Live API)
 export const MODEL_LIVE_EXTENDED = 'gemini-3.8-live-extended-thinking'; // Live API secondary failover
 
-export { MODEL_NVIDIA_NEMOTRON_ULTRA, isNvidiaConfigured, isNvidiaModel };
+export {
+  MODEL_NVIDIA_NEMOTRON_ULTRA,
+  NVIDIA_NIM_FREE_MODELS,
+  NVIDIA_FREE_TEXT_MODEL_IDS,
+  NVIDIA_FREE_VISION_MODEL_IDS,
+  isNvidiaConfigured,
+  isNvidiaModel,
+  isNvidiaVisionModel,
+};
 
 export const PRIMARY_GEMINI_MODEL = MODEL_FLASH_FAST;
 export const FALLBACK_GEMINI_MODEL = MODEL_FLASH_DEEP;
@@ -48,6 +60,7 @@ export interface ModelCatalogEntry {
   badge: string;
   dailyQuota: number | string;
   rpm: number;
+  supportsVision?: boolean;
   description: string;
   recommendedFor: string;
   isAvailable: boolean;
@@ -56,16 +69,17 @@ export interface ModelCatalogEntry {
 }
 
 export const SUPPORTED_MODELS_METADATA: Array<Omit<ModelCatalogEntry, 'isAvailable' | 'isExhausted' | 'cooldownRemainingSeconds'>> = [
-  {
-    id: MODEL_NVIDIA_NEMOTRON_ULTRA,
-    provider: 'nvidia',
-    name: 'NVIDIA Nemotron 3 Ultra (550B)',
-    badge: 'NVIDIA NIM • 550B',
-    dailyQuota: 'NVIDIA API',
-    rpm: 40,
-    description: 'Frontier 550B MoE (55B active) model with 1M context via NVIDIA NIM. High-reliability engine & Gemini failover.',
-    recommendedFor: 'Full 360° telemetry audits, portfolio math & dependable chat responses',
-  },
+  ...NVIDIA_NIM_FREE_MODELS.map((m) => ({
+    id: m.id,
+    provider: 'nvidia' as const,
+    name: m.name,
+    badge: m.badge,
+    dailyQuota: m.dailyQuota,
+    rpm: m.rpm,
+    supportsVision: m.supportsVision,
+    description: m.description,
+    recommendedFor: m.recommendedFor,
+  })),
   {
     id: MODEL_FLASH_DEEP,
     provider: 'gemini',
@@ -73,6 +87,7 @@ export const SUPPORTED_MODELS_METADATA: Array<Omit<ModelCatalogEntry, 'isAvailab
     badge: 'Deep Intelligence',
     dailyQuota: 50,
     rpm: 10,
+    supportsVision: true,
     description: 'Premier multimodal model with deep financial reasoning, simulation, and comprehensive audits.',
     recommendedFor: 'Complex financial queries, receipt vision & deep reviews',
   },
@@ -83,6 +98,7 @@ export const SUPPORTED_MODELS_METADATA: Array<Omit<ModelCatalogEntry, 'isAvailab
     badge: 'High Availability',
     dailyQuota: 500,
     rpm: 15,
+    supportsVision: true,
     description: 'Ultra-fast multimodal model with strong uptime resilience and receipt vision support.',
     recommendedFor: 'Fast responses, multimodal receipts & instant failover',
   },
@@ -93,6 +109,7 @@ export const SUPPORTED_MODELS_METADATA: Array<Omit<ModelCatalogEntry, 'isAvailab
     badge: '500 Requests/Day',
     dailyQuota: 500,
     rpm: 15,
+    supportsVision: true,
     description: 'High-throughput, ultra-fast model with massive daily quota allowance.',
     recommendedFor: 'Frequent chat, rapid logs, and continuous day-to-day queries',
   },
@@ -103,6 +120,7 @@ export const SUPPORTED_MODELS_METADATA: Array<Omit<ModelCatalogEntry, 'isAvailab
     badge: 'Reliable Fallback',
     dailyQuota: 100,
     rpm: 10,
+    supportsVision: true,
     description: 'Standard stable release fallback model for high reliability and general finance tasks.',
     recommendedFor: 'General usage & redundant failover',
   },

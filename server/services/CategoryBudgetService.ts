@@ -19,6 +19,7 @@ import {
   MODEL_FLASH_LITE_PREVIEW,
   MODEL_FLASH_LATEST,
   MODEL_NVIDIA_NEMOTRON_ULTRA,
+  NVIDIA_FREE_TEXT_MODEL_IDS,
   isGeminiConfigured,
   isNvidiaConfigured,
   isNvidiaModel,
@@ -268,7 +269,7 @@ ${expenseCategories.map((c) => `- "${c}"`).join('\n')}`;
 
     const rawCandidates: string[] = [];
     if (isNvidiaConfigured()) {
-      rawCandidates.push(MODEL_NVIDIA_NEMOTRON_ULTRA);
+      rawCandidates.push(...NVIDIA_FREE_TEXT_MODEL_IDS);
     }
     if (isGeminiConfigured()) {
       rawCandidates.push(
@@ -289,9 +290,11 @@ ${expenseCategories.map((c) => `- "${c}"`).join('\n')}`;
       allocations?: { category: string; amount: number; reasoning: string }[];
     } | null = null;
     let modelUsed = 'spex-pattern-engine';
+    let nvidiaAuthFailed = false;
 
     if (modelsToRun.length > 0) {
       for (const model of modelsToRun) {
+        if (nvidiaAuthFailed && isNvidiaModel(model)) continue;
         try {
           let rawText = '';
           if (isNvidiaModel(model)) {
@@ -383,6 +386,8 @@ Respond with ONLY a valid JSON object matching this exact schema:
             markModelQuotaExhausted(model);
           } else if (status === 503 || status === 404 || msgLower.includes('503') || msgLower.includes('unavailable') || msgLower.includes('not_found')) {
             markModelTemporaryOverload(model);
+          } else if (status === 401 || status === 403 || err?.code === 'NVIDIA_KEY_MISSING') {
+            if (isNvidiaModel(model)) nvidiaAuthFailed = true;
           }
           console.warn(`[SpexBudgetPlan] Model ${model} failed, trying fallback:`, msg);
         }

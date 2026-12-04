@@ -11,6 +11,7 @@ import {
   MODEL_TRANSCRIBE,
   MODEL_TTS,
   MODEL_NVIDIA_NEMOTRON_ULTRA,
+  NVIDIA_FREE_TEXT_MODEL_IDS,
   isGeminiConfigured,
   isNvidiaConfigured,
   isNvidiaModel,
@@ -377,7 +378,7 @@ async function runHttpModelAndTtsFallback(
       );
     }
     if (isNvidiaConfigured()) {
-      rawCandidates.push(MODEL_NVIDIA_NEMOTRON_ULTRA);
+      rawCandidates.push(...NVIDIA_FREE_TEXT_MODEL_IDS);
     }
   }
   const allCandidates = Array.from(new Set(rawCandidates));
@@ -386,9 +387,11 @@ async function runHttpModelAndTtsFallback(
 
   let parsed: { userTranscript?: string; spokenReply?: string } | null = null;
   let lastError: any = null;
+  let nvidiaAuthFailed = false;
 
   for (const model of candidateModels) {
     if (params.signal?.aborted) return;
+    if (nvidiaAuthFailed && isNvidiaModel(model)) continue;
     try {
       let raw = '';
       if (isNvidiaModel(model)) {
@@ -442,6 +445,8 @@ async function runHttpModelAndTtsFallback(
         markModelQuotaExhausted(model, 1000 * 60 * 30);
       } else if (err?.status === 503 || err?.status === 404 || msgLower.includes('503') || msgLower.includes('high demand') || msgLower.includes('unavailable') || msgLower.includes('not_found')) {
         markModelTemporaryOverload(model, 1000 * 60 * 2);
+      } else if (err?.status === 401 || err?.status === 403 || err?.code === 'NVIDIA_KEY_MISSING') {
+        if (isNvidiaModel(model)) nvidiaAuthFailed = true;
       }
     }
   }
