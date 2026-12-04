@@ -18,10 +18,18 @@ import {
   MODEL_FLASH_FAST,
   MODEL_FLASH_LITE_PREVIEW,
   MODEL_FLASH_LATEST,
+  MODEL_NVIDIA_NEMOTRON_ULTRA,
+  isGeminiConfigured,
+  isNvidiaConfigured,
+  isNvidiaModel,
   isModelUnavailable,
   markModelQuotaExhausted,
   markModelTemporaryOverload,
 } from './GeminiClient.js';
+import {
+  callNvidiaChatCompletion,
+  stripNvidiaThinkingTags,
+} from './NvidiaClient.js';
 
 export interface UpsertCategoryBudgetDTO {
   category: string;
@@ -258,12 +266,20 @@ ${expenseCategories.map((c) => `- "${c}"`).join('\n')}`;
       2,
     );
 
-    const candidateModels = [
-      MODEL_FLASH_DEEP,
-      MODEL_FLASH_FAST,
-      MODEL_FLASH_LITE_PREVIEW,
-      MODEL_FLASH_LATEST,
-    ].filter((m) => !isModelUnavailable(m));
+    const rawCandidates: string[] = [];
+    if (isNvidiaConfigured()) {
+      rawCandidates.push(MODEL_NVIDIA_NEMOTRON_ULTRA);
+    }
+    if (isGeminiConfigured()) {
+      rawCandidates.push(
+        MODEL_FLASH_DEEP,
+        MODEL_FLASH_FAST,
+        MODEL_FLASH_LITE_PREVIEW,
+        MODEL_FLASH_LATEST,
+      );
+    }
+    const candidateModels = rawCandidates.filter((m) => !isModelUnavailable(m));
+    const modelsToRun = candidateModels.length > 0 ? candidateModels : rawCandidates;
 
     let aiResult: {
       planName?: string;
@@ -274,56 +290,85 @@ ${expenseCategories.map((c) => `- "${c}"`).join('\n')}`;
     } | null = null;
     let modelUsed = 'spex-pattern-engine';
 
-    if (process.env.GEMINI_API_KEY) {
-      for (const model of candidateModels) {
+    if (modelsToRun.length > 0) {
+      for (const model of modelsToRun) {
         try {
-          const response = await gemini.models.generateContent({
-            model,
-            contents: userPayload,
-            config: {
-              systemInstruction: systemPrompt,
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  planName: {
-                    type: Type.STRING,
-                    description: 'Short title for this personalized Spex budget plan.',
-                  },
-                  executiveSummary: {
-                    type: Type.STRING,
-                    description: '2-3 sentence executive summary explaining the multi-period pattern (oldest to current), net reimbursement filtering, and overall strategy.',
-                  },
-                  patternInsights: {
-                    type: Type.ARRAY,
-                    items: { type: Type.STRING },
-                    description: '3 to 4 crisp bullet insights citing exact numbers from the chronological financial periods.',
-                  },
-                  userNotesApplied: {
-                    type: Type.STRING,
-                    description: 'Explanation of how the user comments for next month were applied (or empty string if none).',
-                  },
-                  allocations: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        category: { type: Type.STRING },
-                        amount: { type: Type.NUMBER },
-                        reasoning: { type: Type.STRING },
+          let rawText = '';
+          if (isNvidiaModel(model)) {
+            const nvidiaSystemPrompt = `${systemPrompt}
+
+Respond with ONLY a valid JSON object matching this exact schema:
+{
+  "planName": "Short title for this personalized Spex budget plan.",
+  "executiveSummary": "2-3 sentence executive summary explaining the multi-period pattern (oldest to current), net reimbursement filtering, and overall strategy.",
+  "patternInsights": ["3 to 4 crisp bullet insights citing exact numbers from the chronological financial periods."],
+  "userNotesApplied": "Explanation of how the user comments for next month were applied (or empty string if none).",
+  "allocations": [{ "category": "exact category name", "amount": 0, "reasoning": "short explanation" }]
+}`;
+            rawText = await callNvidiaChatCompletion({
+              model,
+              systemInstruction: nvidiaSystemPrompt,
+              messages: [{ role: 'user', content: userPayload }],
+              temperature: 0.2,
+              maxTokens: 4096,
+              jsonMode: true,
+              enableThinking: false,
+            });
+          } else {
+            const response = await gemini.models.generateContent({
+              model,
+              contents: userPayload,
+              config: {
+                systemInstruction: systemPrompt,
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    planName: {
+                      type: Type.STRING,
+                      description: 'Short title for this personalized Spex budget plan.',
+                    },
+                    executiveSummary: {
+                      type: Type.STRING,
+                      description: '2-3 sentence executive summary explaining the multi-period pattern (oldest to current), net reimbursement filtering, and overall strategy.',
+                    },
+                    patternInsights: {
+                      type: Type.ARRAY,
+                      items: { type: Type.STRING },
+                      description: '3 to 4 crisp bullet insights citing exact numbers from the chronological financial periods.',
+                    },
+                    userNotesApplied: {
+                      type: Type.STRING,
+                      description: 'Explanation of how the user comments for next month were applied (or empty string if none).',
+                    },
+                    allocations: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          category: { type: Type.STRING },
+                          amount: { type: Type.NUMBER },
+                          reasoning: { type: Type.STRING },
+                        },
+                        required: ['category', 'amount', 'reasoning'],
                       },
-                      required: ['category', 'amount', 'reasoning'],
                     },
                   },
+                  required: ['planName', 'executiveSummary', 'patternInsights', 'allocations'],
                 },
-                required: ['planName', 'executiveSummary', 'patternInsights', 'allocations'],
               },
-            },
-          });
+            });
+            rawText = (response.text ?? '').trim();
+          }
 
-          const rawText = (response.text ?? '').trim();
-          if (rawText) {
-            const parsed = JSON.parse(rawText);
+          const cleanedText = stripNvidiaThinkingTags(rawText)
+            .replace(/^```json\s*/i, '')
+            .replace(/^```\s*/i, '')
+            .replace(/```\s*$/i, '')
+            .trim();
+          if (cleanedText) {
+            const jsonMatch = cleanedText.match(/\{[\s\S]*\}/);
+            const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : cleanedText);
             if (parsed && Array.isArray(parsed.allocations) && parsed.allocations.length > 0) {
               aiResult = parsed;
               modelUsed = model;
@@ -333,9 +378,10 @@ ${expenseCategories.map((c) => `- "${c}"`).join('\n')}`;
         } catch (err: any) {
           const status = err?.status || err?.code;
           const msg = String(err?.message || '');
-          if (status === 429 || msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
+          const msgLower = msg.toLowerCase();
+          if (status === 429 || msgLower.includes('429') || msgLower.includes('resource_exhausted') || msgLower.includes('quota')) {
             markModelQuotaExhausted(model);
-          } else if (status === 503 || msg.includes('503') || msg.includes('UNAVAILABLE')) {
+          } else if (status === 503 || status === 404 || msgLower.includes('503') || msgLower.includes('unavailable') || msgLower.includes('not_found')) {
             markModelTemporaryOverload(model);
           }
           console.warn(`[SpexBudgetPlan] Model ${model} failed, trying fallback:`, msg);

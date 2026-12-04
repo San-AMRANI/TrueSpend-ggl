@@ -5,6 +5,7 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Cpu,
   Landmark,
   Layers,
   LogOut,
@@ -16,6 +17,12 @@ import { Button } from '../../ui/Button';
 import { TemplatesGallery } from '../../onboarding/TemplatesGallery';
 import { useVoiceSettings } from '../../../hooks/useVoiceSettings';
 import { getMesmVoiceById } from '../../../lib/voiceSettings';
+import {
+  AVAILABLE_AI_MODELS,
+  getSavedPreferredAiModel,
+  savePreferredAiModel,
+  AI_MODEL_CHANGED_EVENT,
+} from '../../../lib/aiModels';
 import type { DashboardTab, ExperienceTier, Wallet } from '../../../types';
 
 interface PreservedSummary {
@@ -83,8 +90,22 @@ export const SettingsGeneralSection: React.FC<SettingsGeneralSectionProps> = ({
   onOpenVoiceSettings,
 }) => {
   const [templatesOpen, setTemplatesOpen] = useState(false);
+  const [selectedAiModel, setSelectedAiModel] = useState<string>(() => getSavedPreferredAiModel());
   const { voiceSettings } = useVoiceSettings();
   const activeVoice = getMesmVoiceById(voiceSettings.voiceId);
+
+  React.useEffect(() => {
+    const syncModel = () => setSelectedAiModel(getSavedPreferredAiModel());
+    window.addEventListener(AI_MODEL_CHANGED_EVENT, syncModel);
+    window.addEventListener('storage', syncModel);
+    return () => {
+      window.removeEventListener(AI_MODEL_CHANGED_EVENT, syncModel);
+      window.removeEventListener('storage', syncModel);
+    };
+  }, []);
+
+  const activeAiModelMeta =
+    AVAILABLE_AI_MODELS.find((m) => m.id === selectedAiModel) || AVAILABLE_AI_MODELS[0];
 
   const initials = (
     user?.displayName?.[0] ||
@@ -399,6 +420,37 @@ export const SettingsGeneralSection: React.FC<SettingsGeneralSectionProps> = ({
               Open <ArrowRight className="h-3.5 w-3.5" />
             </Button>
           )}
+        </div>
+
+        <div className="p-4 sm:px-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <Cpu className="h-4 w-4 text-indigo-600 dark:text-indigo-400 mt-0.5 shrink-0" />
+            <div>
+              <h4 className="text-sm font-medium text-gray-900 dark:text-white">
+                AI Copilot Engine (NVIDIA Nemotron &amp; Gemini)
+              </h4>
+              <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+                {activeAiModelMeta.description}
+              </p>
+            </div>
+          </div>
+          <div className="shrink-0 sm:w-64">
+            <label htmlFor="settings-ai-model" className="sr-only">
+              Preferred AI Copilot Engine
+            </label>
+            <select
+              id="settings-ai-model"
+              value={selectedAiModel}
+              onChange={(e) => setSelectedAiModel(savePreferredAiModel(e.target.value))}
+              className="w-full h-9 px-3 text-xs font-medium rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
+            >
+              {AVAILABLE_AI_MODELS.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.name}
+                </option>
+              ))}
+            </select>
+          </div>
         </div>
 
         <div className="p-4 sm:px-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3">

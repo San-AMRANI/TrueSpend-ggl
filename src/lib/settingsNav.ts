@@ -44,6 +44,12 @@ export const SETTINGS_SECTIONS: SettingsSectionMeta[] = [
       'users',
       'roles',
       'sign out',
+      'ai',
+      'copilot',
+      'model',
+      'nvidia',
+      'nemotron',
+      'gemini',
     ],
   },
   {

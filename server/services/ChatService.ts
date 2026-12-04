@@ -8,11 +8,16 @@ import {
   MODEL_FLASH_LATEST,
   MODEL_TTS,
   MODEL_FLASH_TTS,
+  MODEL_NVIDIA_NEMOTRON_ULTRA,
+  isGeminiConfigured,
+  isNvidiaConfigured,
+  isNvidiaModel,
   isModelQuotaExhausted,
   isModelUnavailable,
   markModelQuotaExhausted,
   markModelTemporaryOverload,
 } from './GeminiClient.js';
+import { callNvidiaChatCompletion, stripNvidiaThinkingTags } from './NvidiaClient.js';
 import { generateLocalFinancialResponse } from './LocalFinancialEngine.js';
 
 dotenv.config();
@@ -146,7 +151,7 @@ export function serializeContextForPrompt(
   }
 }
 
-function createSystemInstruction(
+export function createSystemInstruction(
   contextData?: unknown,
   focusScopes?: string[],
   responseDepth: 'deep_creative' | 'balanced' | 'concise' = 'deep_creative',
@@ -521,7 +526,7 @@ export function parseStructuredAiResponse(rawText: string): {
     '📊 Review my variable bills, upcoming commitments & category burn',
   ];
 
-  const cleaned = String(rawText || '')
+  const cleaned = stripNvidiaThinkingTags(String(rawText || ''))
     .trim()
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/\s*```$/i, '')
@@ -727,36 +732,61 @@ export async function getChatCompletion(
     });
   }
 
-  // ── Smart & Resilient Model Sequencing ──────────────────────────────────────
-  const allModels = Array.from(
-    new Set([
-      MODEL_FLASH_FAST,          // 'gemini-3-flash-preview' - high-availability, instant response
-      MODEL_FLASH_DEEP,          // 'gemini-4-hydrogen' - deep reasoning
-      MODEL_FLASH_LITE,          // 'gemini-3.1-flash-lite' - ultra high throughput
-      MODEL_FLASH_LATEST,        // 'gemini-2.5-flash' - reliable fallback
-    ])
-  );
-  let modelsToTry: string[] = [];
+  const hasImages = Boolean(imageInput || chatMessages.some((m) => Boolean(m.image)));
 
+  // ── Smart & Resilient Multi-Provider Model Sequencing ───────────────────────
+  const nvidiaAvailable = !hasImages && isNvidiaConfigured();
+  const geminiModels = [
+    MODEL_FLASH_DEEP,          // 'gemini-4-hydrogen' - deep reasoning
+    MODEL_FLASH_FAST,          // 'gemini-3-flash-preview' - fast multimodal
+    MODEL_FLASH_LITE,          // 'gemini-3.1-flash-lite' - ultra high throughput
+    MODEL_FLASH_LATEST,        // 'gemini-2.5-flash' - reliable fallback
+  ];
+
+  // Prioritize NVIDIA Nemotron 3 Ultra when configured for non-vision turns, then cascade across Gemini
+  const autoPool: string[] = Array.from(
+    new Set([
+      ...(nvidiaAvailable ? [MODEL_NVIDIA_NEMOTRON_ULTRA] : []),
+      ...(isGeminiConfigured() || !nvidiaAvailable ? geminiModels : []),
+    ]),
+  );
+
+  let modelsToTry: string[] = [];
   const isExplicitManual = Boolean(preferredModel && preferredModel !== 'auto');
 
   if (isExplicitManual) {
-    if (allowFallback) {
-      const availableFallbacks = allModels.filter((m) => m !== preferredModel && !isModelUnavailable(m));
-      const remainingFallbacks = allModels.filter((m) => m !== preferredModel && isModelUnavailable(m));
-      modelsToTry = [preferredModel!, ...availableFallbacks, ...remainingFallbacks];
+    const manualModel = preferredModel!;
+    if (isNvidiaModel(manualModel) && hasImages) {
+      // Nemotron 3 Ultra is text-only: route vision requests to multimodal Gemini when fallback is allowed
+      if (allowFallback) {
+        const availableVision = geminiModels.filter((m) => !isModelUnavailable(m));
+        const cooldownVision = geminiModels.filter((m) => isModelUnavailable(m));
+        modelsToTry = [...availableVision, ...cooldownVision];
+      } else {
+        throw new Error(
+          'NVIDIA Nemotron 3 Ultra is text-only and does not support receipt image analysis. Enable auto-fallback or switch to a Gemini model for image uploads.',
+        );
+      }
+    } else if (allowFallback) {
+      const availableFallbacks = autoPool.filter((m) => m !== manualModel && !isModelUnavailable(m));
+      const remainingFallbacks = autoPool.filter((m) => m !== manualModel && isModelUnavailable(m));
+      modelsToTry = [manualModel, ...availableFallbacks, ...remainingFallbacks];
     } else {
-      modelsToTry = [preferredModel!];
+      modelsToTry = [manualModel];
     }
   } else {
-    const available = allModels.filter((m) => !isModelUnavailable(m));
-    modelsToTry = available.length > 0 ? available : allModels;
+    const available = autoPool.filter((m) => !isModelUnavailable(m));
+    modelsToTry = available.length > 0 ? available : autoPool;
   }
 
   const startTime = Date.now();
   let lastError: any = null;
   let quotaFallbackHappened = false;
   let fallbackReason = '';
+  if (isExplicitManual && isNvidiaModel(preferredModel) && hasImages && allowFallback) {
+    quotaFallbackHappened = true;
+    fallbackReason = 'Image/receipt vision routed to multimodal Gemini model (Nemotron 3 Ultra is text-only).';
+  }
 
   const temperature =
     responseDepth === 'deep_creative' ? 0.8 : responseDepth === 'concise' ? 0.45 : 0.65;
@@ -783,28 +813,44 @@ export async function getChatCompletion(
   for (let i = 0; i < modelsToTry.length; i++) {
     const model = modelsToTry[i];
     try {
-      const isGemini4 = model.startsWith('gemini-4');
-      const response = await withTimeout(
-        gemini.models.generateContent({
-          model,
-          contents,
-          config: isGemini4
-            ? {
-                systemInstruction,
-                responseMimeType: 'application/json',
-              }
-            : {
-                systemInstruction,
-                responseMimeType: 'application/json',
-                temperature,
-                maxOutputTokens,
-              },
-        }),
-        28000,
-        model
-      );
+      let responseText = '';
 
-      const responseText = response.text || '';
+      if (isNvidiaModel(model)) {
+        responseText = await callNvidiaChatCompletion({
+          model,
+          systemInstruction,
+          messages: chatMessages,
+          temperature: responseDepth === 'concise' ? 0.45 : 0.65,
+          topP: 0.95,
+          maxTokens: maxOutputTokens,
+          jsonMode: true,
+          enableThinking: false,
+          timeoutMs: 42_000,
+        });
+      } else {
+        const isGemini4 = model.startsWith('gemini-4');
+        const response = await withTimeout(
+          gemini.models.generateContent({
+            model,
+            contents,
+            config: isGemini4
+              ? {
+                  systemInstruction,
+                  responseMimeType: 'application/json',
+                }
+              : {
+                  systemInstruction,
+                  responseMimeType: 'application/json',
+                  temperature,
+                  maxOutputTokens,
+                },
+          }),
+          28000,
+          model
+        );
+        responseText = response.text || '';
+      }
+
       const parsed = parseStructuredAiResponse(responseText);
 
       if (!parsed.reply) {
@@ -845,17 +891,29 @@ export async function getChatCompletion(
     } catch (err: any) {
       console.warn(`[ChatService] Model ${model} returned error:`, err?.status || err?.message || err);
 
+      const errMsg = String(err?.message || '').toLowerCase();
       const is503 =
         err?.status === 503 ||
-        String(err?.message || '').includes('503') ||
-        String(err?.message || '').toLowerCase().includes('high demand') ||
-        String(err?.message || '').toLowerCase().includes('timed out') ||
-        String(err?.message || '').toLowerCase().includes('temporarily unavailable');
+        err?.status === 502 ||
+        err?.status === 504 ||
+        errMsg.includes('503') ||
+        errMsg.includes('high demand') ||
+        errMsg.includes('timed out') ||
+        errMsg.includes('temporarily unavailable');
       const is429 =
         err?.status === 429 ||
-        String(err?.message || '').toLowerCase().includes('quota') ||
-        String(err?.message || '').toLowerCase().includes('resource_exhausted') ||
-        String(err?.message || '').includes('rate limit');
+        errMsg.includes('quota') ||
+        errMsg.includes('resource_exhausted') ||
+        errMsg.includes('rate limit');
+      const isNotFound =
+        err?.status === 404 ||
+        errMsg.includes('not_found') ||
+        errMsg.includes('not found');
+      const isKeyMissing =
+        err?.code === 'NVIDIA_KEY_MISSING' ||
+        err?.status === 401 ||
+        err?.status === 403 ||
+        errMsg.includes('api key');
 
       if (is429) {
         markModelQuotaExhausted(model, 1000 * 60 * 30);
@@ -865,6 +923,13 @@ export async function getChatCompletion(
         markModelTemporaryOverload(model, 1000 * 60 * 2);
         quotaFallbackHappened = true;
         fallbackReason = `Model ${model} had temporary high demand (503). Auto-switched to next model.`;
+      } else if (isNotFound) {
+        markModelQuotaExhausted(model, 1000 * 60 * 30);
+        quotaFallbackHappened = true;
+        fallbackReason = `Model ${model} was unavailable (404). Auto-switched to next model.`;
+      } else if (isKeyMissing) {
+        quotaFallbackHappened = true;
+        fallbackReason = `Model ${model} is not configured cleanly in server env. Auto-switched to next model.`;
       }
 
       lastError = err;
@@ -886,6 +951,8 @@ export async function getChatCompletion(
     requestedModel: preferredModel || 'auto',
     responseTimeMs: Date.now() - startTime,
     quotaFallback: true,
-    fallbackReason: 'Cloud AI is currently experiencing high demand. Computed instantly via TrueSpend Live Financial Engine.',
+    fallbackReason: lastError?.message
+      ? `Cloud AI unavailable (${String(lastError.message).slice(0, 120)}). Computed instantly via TrueSpend Live Financial Engine.`
+      : 'Cloud AI is currently experiencing high demand. Computed instantly via TrueSpend Live Financial Engine.',
   };
 }

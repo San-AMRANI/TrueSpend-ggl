@@ -57,6 +57,13 @@ import { speakText, stopAllSpeech } from '../lib/speechEngine';
 import { useVoiceSettings } from '../hooks/useVoiceSettings';
 import { getMesmVoiceById } from '../lib/voiceSettings';
 import { mesmTts } from '../lib/mesmTtsEngine';
+import {
+  AVAILABLE_AI_MODELS as AVAILABLE_MODELS,
+  type AiModelOption as ModelOption,
+  getSavedPreferredAiModel,
+  savePreferredAiModel,
+  AI_MODEL_CHANGED_EVENT,
+} from '../lib/aiModels';
 import type { AiActionImpactSimulation } from '../types';
 import { getApiUrl } from '../lib/capacitorBridge';
 import { LiveVoiceSessionModal } from './chat/LiveVoiceSessionModal';
@@ -367,65 +374,11 @@ const FALLBACK_SUGGESTIONS = [
   '💳 Analyze all my transactions and spending categories',
 ];
 
-export interface ModelOption {
-  id: string;
-  name: string;
-  shortName: string;
-  badge: string;
-  quotaSummary: string;
-  description: string;
-}
-
-export const AVAILABLE_MODELS: ModelOption[] = [
-  {
-    id: 'auto',
-    name: 'Auto (Smart Fallback)',
-    shortName: 'Smart Auto',
-    badge: 'Recommended',
-    quotaSummary: 'Dynamic • Auto failover',
-    description:
-      'Prioritizes high-speed Gemini 3 Flash and auto-cascades to Gemini 4 Flash (Hydrogen), 3.1 Flash Lite & 2.5 Flash.',
-  },
-  {
-    id: 'gemini-3-flash-preview',
-    name: 'Gemini 3 Flash',
-    shortName: '3 Flash',
-    badge: 'High Availability',
-    quotaSummary: '500 req/day (Free Tier)',
-    description:
-      'Ultra-responsive, high-capacity model with exceptional resilience during peak traffic and demand spikes.',
-  },
-  {
-    id: 'gemini-4-hydrogen',
-    name: 'Gemini 4 Flash (Hydrogen)',
-    shortName: '4 Hydrogen',
-    badge: 'Deep Intelligence',
-    quotaSummary: '50 req/day (Free Tier)',
-    description:
-      'Premier multimodal financial reasoning, stock forensics, scenario forecasting, and high-accuracy receipt parsing.',
-  },
-  {
-    id: 'gemini-3.1-flash-lite',
-    name: 'Gemini 3.1 Flash Lite',
-    shortName: '3.1 Flash Lite',
-    badge: '500 req/day',
-    quotaSummary: '500 req/day (Free Tier)',
-    description:
-      'Massive daily free quota, ultra-low latency, optimal for high-frequency day-to-day transaction logging.',
-  },
-  {
-    id: 'gemini-2.5-flash',
-    name: 'Gemini 2.5 Flash',
-    shortName: '2.5 Flash',
-    badge: 'Reliable Fallback',
-    quotaSummary: '100 req/day (Free Tier)',
-    description:
-      'Production stable release fallback for high reliability and general finance management.',
-  },
-];
+export { AVAILABLE_MODELS, type ModelOption };
 
 export interface ModelStatusInfo {
   id: string;
+  provider?: 'nvidia' | 'gemini';
   name: string;
   badge: string;
   dailyQuota: number | string;
@@ -1398,10 +1351,7 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
   };
 
   // Model Routing & Quota Failover state
-  const [selectedModel, setSelectedModel] = useState<string>(() => {
-    const saved = localStorage.getItem('truespend_selected_model') || 'auto';
-    return AVAILABLE_MODELS.some((m) => m.id === saved) ? saved : 'auto';
-  });
+  const [selectedModel, setSelectedModel] = useState<string>(() => getSavedPreferredAiModel());
   const [allowFallback, setAllowFallback] = useState<boolean>(() => {
     return localStorage.getItem('truespend_allow_fallback') !== 'false';
   });
@@ -1426,6 +1376,18 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
     () => 'webkitSpeechRecognition' in window || 'SpeechRecognition' in window,
   );
   const { token, user } = useAuth();
+
+  useEffect(() => {
+    const syncModel = () => {
+      setSelectedModel(getSavedPreferredAiModel());
+    };
+    window.addEventListener(AI_MODEL_CHANGED_EVENT, syncModel);
+    window.addEventListener('storage', syncModel);
+    return () => {
+      window.removeEventListener(AI_MODEL_CHANGED_EVENT, syncModel);
+      window.removeEventListener('storage', syncModel);
+    };
+  }, []);
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -1473,8 +1435,8 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
   }, [fetchModelStatuses]);
 
   const handleModelChange = (modelId: string) => {
-    setSelectedModel(modelId);
-    localStorage.setItem('truespend_selected_model', modelId);
+    const valid = savePreferredAiModel(modelId);
+    setSelectedModel(valid);
     setShowModelDropdown(false);
   };
 
@@ -1922,7 +1884,7 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
         let userFacingError =
           error.message && error.message !== 'Failed to fetch'
             ? error.message
-            : 'Sorry, I ran into a temporary error communicating with Gemini. Please try again.';
+            : 'Sorry, I ran into a temporary error communicating with the cloud AI engine. Please try again.';
         try {
           const raw = String(userFacingError).replace(/^⚠️\s*/, '').trim();
           if (raw.startsWith('{') && raw.endsWith('}')) {
@@ -2906,6 +2868,7 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
                       const isSelected = selectedModel === model.id;
                       const status = modelStatuses.find((s) => s.id === model.id);
                       const isExhausted = status?.isExhausted;
+                      const isMissingKey = Boolean(status && !status.isAvailable);
 
                       return (
                         <button
@@ -2929,12 +2892,14 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
                             <span
                               className={cn(
                                 'text-[10px] font-mono tabular-nums',
-                                isExhausted
-                                  ? 'text-amber-600 dark:text-amber-400 font-semibold'
-                                  : 'text-gray-400 dark:text-gray-500',
+                                isMissingKey
+                                  ? 'text-gray-400 dark:text-gray-500 font-semibold'
+                                  : isExhausted
+                                    ? 'text-amber-600 dark:text-amber-400 font-semibold'
+                                    : 'text-gray-400 dark:text-gray-500',
                               )}
                             >
-                              {isExhausted ? 'Rate Limited' : model.badge}
+                              {isMissingKey ? 'Env Key Not Set' : isExhausted ? 'Rate Limited' : model.badge}
                             </span>
                           </div>
                           <p className="text-[11px] text-gray-500 dark:text-gray-400 leading-tight">
@@ -2957,9 +2922,9 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
                         className="mt-0.5 rounded border-gray-300 text-indigo-600 focus:ring-indigo-500 h-3.5 w-3.5"
                       />
                       <div>
-                        <span className="font-semibold block">Auto-fallback on rate limits</span>
+                        <span className="font-semibold block">Auto-fallback on errors &amp; rate limits</span>
                         <span className="text-[10px] text-gray-400 dark:text-gray-500 block leading-tight">
-                          Auto-switches to 3.1 Lite (500/day) if the active model hits a limit.
+                          Automatically fails over across NVIDIA Nemotron 3 Ultra &amp; Gemini models (and routes image uploads to multimodal Gemini).
                         </span>
                       </div>
                     </label>
@@ -3466,10 +3431,10 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
                 </div>
                 <div>
                   <h3 className="text-base font-bold leading-tight">
-                    Gemini Model Routing &amp; Quotas
+                    AI Model Routing &amp; Quotas
                   </h3>
                   <p className="text-xs text-indigo-200/90 leading-tight">
-                    Smart auto failover, manual switching &amp; real-time quota diagnostics
+                    Multi-provider routing across NVIDIA Nemotron 3 Ultra &amp; Google Gemini
                   </p>
                 </div>
               </div>
@@ -3486,12 +3451,13 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
               <div className="rounded-xl p-4 bg-indigo-50/80 dark:bg-indigo-950/50 border border-indigo-100 dark:border-indigo-900/50 space-y-2">
                 <div className="flex items-center gap-2 text-indigo-900 dark:text-indigo-200 font-bold text-xs">
                   <Sparkles className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
-                  <span>How Gemini Free Tier Quotas Work Across Models</span>
+                  <span>Multi-Provider Failover: NVIDIA NIM + Google Gemini</span>
                 </div>
                 <p className="text-xs leading-relaxed text-indigo-800 dark:text-indigo-300">
-                  Google Gemini API quotas (RPD = Requests Per Day, RPM = Requests Per Minute) are{' '}
-                  <strong>tracked separately per model</strong>. When Gemini 3.8 Flash hits its 20
-                  requests/day limit, <strong>Gemini 3.1 Flash Lite still has 500 requests/day available</strong>!
+                  <strong>Smart Auto</strong> prioritizes <strong>NVIDIA Nemotron 3 Ultra (550B)</strong> when{' '}
+                  <code className="font-mono">NVIDIA_API_KEY</code> is configured in your environment, and
+                  automatically fails over to <strong>Gemini 4 Flash, 3 Flash, 3.1 Flash Lite &amp; 2.5 Flash</strong>{' '}
+                  (and routes uploaded receipt images to multimodal Gemini).
                 </p>
               </div>
 
@@ -3504,6 +3470,7 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
                     const isSelected = selectedModel === model.id;
                     const status = modelStatuses.find((s) => s.id === model.id);
                     const isExhausted = status?.isExhausted;
+                    const isMissingKey = Boolean(status && !status.isAvailable);
 
                     return (
                       <div
@@ -3519,7 +3486,7 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
                         <div className="flex items-start gap-3">
                           <input
                             type="radio"
-                            name="gemini-model"
+                            name="ai-routing-model"
                             checked={isSelected}
                             onChange={() => handleModelChange(model.id)}
                             className="mt-1 text-indigo-600 focus:ring-indigo-500"
@@ -3532,12 +3499,14 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
                               <span
                                   className={cn(
                                     'text-[10px] font-mono font-medium',
-                                    isExhausted
-                                      ? 'text-amber-600 dark:text-amber-400'
-                                      : 'text-indigo-600 dark:text-indigo-400',
+                                    isMissingKey
+                                      ? 'text-gray-400 dark:text-gray-500'
+                                      : isExhausted
+                                        ? 'text-amber-600 dark:text-amber-400'
+                                        : 'text-indigo-600 dark:text-indigo-400',
                                   )}
                                 >
-                                  {isExhausted ? 'Quota Cooldown' : model.badge}
+                                  {isMissingKey ? 'Env Key Not Set' : isExhausted ? 'Quota Cooldown' : model.badge}
                                 </span>
                               </div>
                               <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5 leading-snug">
@@ -3580,16 +3549,24 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
                           <span
                             className={cn(
                               'h-2 w-2 rounded-full',
-                              m.isExhausted ? 'bg-amber-500' : 'bg-emerald-500',
+                              !m.isAvailable
+                                ? 'bg-gray-400'
+                                : m.isExhausted
+                                  ? 'bg-amber-500'
+                                  : 'bg-emerald-500',
                             )}
                           />
                           <span className="font-semibold text-gray-900 dark:text-white">{m.name}</span>
                           <span className="text-[11px] text-gray-400 font-mono tabular-nums">
-                            ({m.dailyQuota} req/day)
+                            ({typeof m.dailyQuota === 'number' ? `${m.dailyQuota} req/day` : m.dailyQuota})
                           </span>
                         </div>
                         <div>
-                          {m.isExhausted ? (
+                          {!m.isAvailable ? (
+                            <span className="text-[11px] font-mono text-gray-500 dark:text-gray-400">
+                              Env Key Not Set
+                            </span>
+                          ) : m.isExhausted ? (
                             <span className="text-[11px] font-mono tabular-nums text-amber-600 dark:text-amber-400">
                               Cooldown: {Math.ceil(m.cooldownRemainingSeconds / 60)}m left
                             </span>
@@ -3600,11 +3577,21 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
                           )}
                         </div>
                       </div>
-                  ))}
+                    ))}
+                  </div>
                 </div>
-              </div>
 
               <div className="pt-2 border-t border-gray-200 dark:border-gray-800 flex flex-wrap items-center gap-3">
+                <a
+                  href="https://build.nvidia.com/nvidia/nemotron-3-ultra-550b-a55b"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  NVIDIA Nemotron 3 Ultra (NIM)
+                </a>
+                <span className="text-gray-300 dark:text-gray-700">•</span>
                 <a
                   href="https://console.cloud.google.com/apis/api/generativelanguage.googleapis.com/quotas"
                   target="_blank"
@@ -3612,7 +3599,7 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
                   className="inline-flex items-center gap-1.5 text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline"
                 >
                   <ExternalLink className="w-3.5 h-3.5" />
-                  View Live Quotas on Google Cloud Console
+                  Google Cloud Quotas
                 </a>
                 <span className="text-gray-300 dark:text-gray-700">•</span>
                 <a
@@ -3622,7 +3609,7 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
                   className="inline-flex items-center gap-1.5 text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline"
                 >
                   <ExternalLink className="w-3.5 h-3.5" />
-                  Google AI Studio Plan Information
+                  AI Studio Plan
                 </a>
               </div>
             </div>

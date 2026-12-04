@@ -5,8 +5,22 @@ import path from 'node:path';
 import { buildAiContextSnapshot } from '../src/lib/aiContext.js';
 import { compactLiveContext } from '../src/lib/liveVoiceHelpers.js';
 import { sanitizeAiActions } from '../server/services/AiActionGateway.js';
-import { serializeContextForPrompt } from '../server/services/ChatService.js';
+import {
+  serializeContextForPrompt,
+  createSystemInstruction,
+  parseStructuredAiResponse,
+  getChatCompletion,
+} from '../server/services/ChatService.js';
 import { buildLiveVoiceSystemInstruction } from '../server/services/LiveVoiceGateway.js';
+import {
+  MODEL_NVIDIA_NEMOTRON_ULTRA,
+  SUPPORTED_MODELS_METADATA,
+  clearAllModelQuotas,
+} from '../server/services/GeminiClient.js';
+import {
+  buildOpenAiCompatibleMessages,
+  stripNvidiaThinkingTags,
+} from '../server/services/NvidiaClient.js';
 
 const sampleKpis: any = {
   safeToSpend: 4200,
@@ -444,3 +458,126 @@ test('serializeContextForPrompt emits compact valid JSON without corrupting 360�
   assert.equal(parsedTight.externalWealth.netExternalWealthMad, 120000);
   assert.equal(parsedTight.operationalRadar.upcomingCommitments[0].title, 'Fiber Internet');
 });
+
+test('SUPPORTED_MODELS_METADATA includes NVIDIA Nemotron 3 Ultra alongside Gemini models', () => {
+  const nvidiaEntry = SUPPORTED_MODELS_METADATA.find((m) => m.id === MODEL_NVIDIA_NEMOTRON_ULTRA);
+  assert.ok(nvidiaEntry, 'Expected Nemotron 3 Ultra in SUPPORTED_MODELS_METADATA');
+  assert.equal(nvidiaEntry.provider, 'nvidia');
+  assert.equal(nvidiaEntry.id, 'nvidia/nemotron-3-ultra-550b-a55b');
+
+  const geminiEntries = SUPPORTED_MODELS_METADATA.filter((m) => m.provider === 'gemini');
+  assert.ok(geminiEntries.length >= 4, 'Expected all Gemini models preserved');
+});
+
+test('stripNvidiaThinkingTags and parseStructuredAiResponse extract structured JSON even with <think> blocks', () => {
+  const withThink = `<think>Analyzing user cashflow and debt APR...</think>\n\`\`\`json\n${JSON.stringify({
+    reply: 'Your safe-to-spend stands at 4,200 MAD, sir.',
+    actions: [{ type: 'create_transaction', summary: 'Log coffee', parameters: { amount: 25 } }],
+    suggestions: ['Show spending pace'],
+  })}\n\`\`\``;
+
+  assert.equal(stripNvidiaThinkingTags(withThink).startsWith('```json'), true);
+
+  const parsed = parseStructuredAiResponse(withThink);
+  assert.equal(parsed.reply, 'Your safe-to-spend stands at 4,200 MAD, sir.');
+  assert.equal(parsed.actions.length, 1);
+  assert.equal(parsed.actions[0].type, 'create_transaction');
+  assert.deepEqual(parsed.suggestions, ['Show spending pace']);
+});
+
+test('buildOpenAiCompatibleMessages and createSystemInstruction preserve full 360° telemetry and sir persona for NVIDIA Nemotron', () => {
+  const sysPrompt = createSystemInstruction(
+    {
+      userProfile: { displayName: 'Amine', baseCurrency: 'MAD' },
+      externalWealth: { netExternalWealthMad: 120000 },
+      operationalRadar: { upcomingCommitments: [{ title: 'Lydec' }] },
+      kpis: { safeToSpend: 4200 },
+    },
+    ['all'],
+    'deep_creative',
+  );
+
+  assert.ok(sysPrompt.includes('sir'));
+  assert.ok(sysPrompt.includes('externalWealth'));
+  assert.ok(sysPrompt.includes('operationalRadar'));
+  assert.ok(sysPrompt.includes('4200'));
+
+  const openAiMsgs = buildOpenAiCompatibleMessages(sysPrompt, [
+    { role: 'user', content: 'Audit my net worth' },
+    { role: 'assistant', content: 'Checking your accounts, sir.' },
+    { role: 'user', content: 'What about Dacia Duster?' },
+  ]);
+
+  assert.equal(openAiMsgs[0].role, 'system');
+  assert.equal(openAiMsgs[0].content, sysPrompt);
+  assert.equal(openAiMsgs[1].role, 'user');
+  assert.equal(openAiMsgs[2].role, 'assistant');
+  assert.equal(openAiMsgs[3].role, 'user');
+});
+
+test('getChatCompletion routes explicitly selected NVIDIA Nemotron 3 Ultra through NVIDIA NIM endpoint with full 360° system prompt', async () => {
+  const prevNvidiaKey = process.env.NVIDIA_API_KEY;
+  const prevFetch = globalThis.fetch;
+  clearAllModelQuotas();
+  process.env.NVIDIA_API_KEY = 'nvapi-test-mock-key';
+
+  let capturedUrl = '';
+  let capturedBody: any = null;
+  let capturedAuth = '';
+
+  globalThis.fetch = (async (url: any, init: any) => {
+    capturedUrl = String(url);
+    capturedAuth = init?.headers?.Authorization || '';
+    capturedBody = JSON.parse(String(init?.body || '{}'));
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                reply: 'Analysis complete via Nemotron, sir.',
+                actions: [],
+                suggestions: ['Review debts'],
+              }),
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  }) as typeof fetch;
+
+  try {
+    const result = await getChatCompletion(
+      [{ role: 'user', content: 'How is my cash flow?' }],
+      {
+        kpis: { safeToSpend: 4200 },
+        externalWealth: { netExternalWealthMad: 120000 },
+        operationalRadar: { upcomingCommitments: [{ title: 'Lydec' }] },
+      },
+      undefined,
+      undefined,
+      MODEL_NVIDIA_NEMOTRON_ULTRA,
+      false,
+      ['all'],
+      'balanced',
+    );
+
+    assert.equal(capturedUrl, 'https://integrate.api.nvidia.com/v1/chat/completions');
+    assert.equal(capturedAuth, 'Bearer nvapi-test-mock-key');
+    assert.equal(capturedBody.model, 'nvidia/nemotron-3-ultra-550b-a55b');
+    assert.equal(capturedBody.messages[0].role, 'system');
+    assert.ok(capturedBody.messages[0].content.includes('externalWealth'));
+    assert.ok(capturedBody.messages[0].content.includes('operationalRadar'));
+    assert.equal(result.modelUsed, MODEL_NVIDIA_NEMOTRON_ULTRA);
+    const parsed = parseStructuredAiResponse(result.choices[0].message.content);
+    assert.equal(parsed.reply, 'Analysis complete via Nemotron, sir.');
+    assert.deepEqual(parsed.suggestions, ['Review debts']);
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevNvidiaKey === undefined) delete process.env.NVIDIA_API_KEY;
+    else process.env.NVIDIA_API_KEY = prevNvidiaKey;
+    clearAllModelQuotas();
+  }
+});
+

@@ -3,9 +3,16 @@ import {
   PRIMARY_GEMINI_MODEL,
   FALLBACK_GEMINI_MODEL,
   MODEL_FLASH_LATEST,
+  MODEL_NVIDIA_NEMOTRON_ULTRA,
+  isGeminiConfigured,
+  isNvidiaConfigured,
   isModelQuotaExhausted,
   markModelQuotaExhausted,
 } from './GeminiClient.js';
+import {
+  callNvidiaChatCompletion,
+  stripNvidiaThinkingTags,
+} from './NvidiaClient.js';
 
 export interface ReceiptProposal {
   amount: number | null;
@@ -132,26 +139,78 @@ Notes on rules:
 
   parts.push({ text: promptText });
 
-  const models = isModelQuotaExhausted(PRIMARY_GEMINI_MODEL)
-    ? [FALLBACK_GEMINI_MODEL, MODEL_FLASH_LATEST]
-    : [PRIMARY_GEMINI_MODEL, FALLBACK_GEMINI_MODEL, MODEL_FLASH_LATEST];
+  if (isGeminiConfigured()) {
+    const models = isModelQuotaExhausted(PRIMARY_GEMINI_MODEL)
+      ? [FALLBACK_GEMINI_MODEL, MODEL_FLASH_LATEST]
+      : [PRIMARY_GEMINI_MODEL, FALLBACK_GEMINI_MODEL, MODEL_FLASH_LATEST];
 
-  for (const model of models) {
+    for (const model of models) {
+      try {
+        const isGemini4 = model.startsWith('gemini-4');
+        const response = await gemini.models.generateContent({
+          model,
+          contents: { parts },
+          config: isGemini4
+            ? { responseMimeType: 'application/json' }
+            : {
+                responseMimeType: 'application/json',
+                temperature: 0.1,
+              },
+        });
+
+        const responseText = response.text || '';
+        const parsed = JSON.parse(responseText.trim());
+
+        const amount = typeof parsed.amount === 'number' && Number.isFinite(parsed.amount) ? parsed.amount : null;
+        const merchant = typeof parsed.merchant === 'string' && parsed.merchant.trim() ? parsed.merchant.trim() : null;
+        const transactionDate = typeof parsed.transactionDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsed.transactionDate) ? parsed.transactionDate : null;
+        const category = typeof parsed.category === 'string' && parsed.category.trim() ? parsed.category.trim() : '🛒 Groceries';
+        const confidence = typeof parsed.confidence === 'number' ? Math.max(0, Math.min(100, parsed.confidence)) : 80;
+        const missing = Array.isArray(parsed.missing) ? parsed.missing : [
+          ...(amount === null ? ['amount'] : []),
+          ...(merchant === null ? ['merchant'] : []),
+        ];
+
+        return {
+          amount,
+          merchant,
+          transactionDate,
+          category,
+          walletId: input.walletId || 'Bank',
+          confidence,
+          missing,
+          notes: parsed.notes || merchant || undefined,
+          items: Array.isArray(parsed.items) ? parsed.items : undefined,
+        };
+      } catch (err: any) {
+        console.warn(`[ReceiptGemini] Error with model ${model}:`, err?.message || err);
+        if (err?.status === 429 || String(err?.message || '').includes('429') || String(err?.message || '').toLowerCase().includes('quota')) {
+          markModelQuotaExhausted(model, 1000 * 60 * 30);
+        }
+        // Try next model
+      }
+    }
+  }
+
+  // NVIDIA Nemotron 3 Ultra text/OCR receipt fallback when text is available
+  if (input.text && isNvidiaConfigured()) {
     try {
-      const isGemini4 = model.startsWith('gemini-4');
-      const response = await gemini.models.generateContent({
-        model,
-        contents: { parts },
-        config: isGemini4
-          ? { responseMimeType: 'application/json' }
-          : {
-              responseMimeType: 'application/json',
-              temperature: 0.1,
-            },
+      const responseText = await callNvidiaChatCompletion({
+        model: MODEL_NVIDIA_NEMOTRON_ULTRA,
+        systemInstruction: 'You are a precise financial receipt extraction engine. Return ONLY valid JSON.',
+        messages: [{ role: 'user', content: promptText }],
+        temperature: 0.1,
+        maxTokens: 1024,
+        jsonMode: true,
+        enableThinking: false,
       });
-
-      const responseText = response.text || '';
-      const parsed = JSON.parse(responseText.trim());
+      const cleaned = stripNvidiaThinkingTags(responseText)
+        .replace(/^```json\s*/i, '')
+        .replace(/^```\s*/i, '')
+        .replace(/```\s*$/i, '')
+        .trim();
+      const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
+      const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : cleaned);
 
       const amount = typeof parsed.amount === 'number' && Number.isFinite(parsed.amount) ? parsed.amount : null;
       const merchant = typeof parsed.merchant === 'string' && parsed.merchant.trim() ? parsed.merchant.trim() : null;
@@ -175,15 +234,11 @@ Notes on rules:
         items: Array.isArray(parsed.items) ? parsed.items : undefined,
       };
     } catch (err: any) {
-      console.warn(`[ReceiptGemini] Error with model ${model}:`, err?.message || err);
-      if (err?.status === 429 || String(err?.message || '').includes('429') || String(err?.message || '').toLowerCase().includes('quota')) {
-        markModelQuotaExhausted(model, 1000 * 60 * 30);
-      }
-      // Try next model
+      console.warn('[ReceiptNvidia] Error with Nemotron:', err?.message || err);
     }
   }
 
-  // Fallback to regex parser if Gemini unavailable or text provided
+  // Fallback to regex parser if AI unavailable or text provided
   if (input.text) {
     return parseReceiptText(input.text);
   }

@@ -4,9 +4,18 @@ import {
   MODEL_FLASH_DEEP,
   MODEL_FLASH_LITE,
   MODEL_FLASH_LATEST,
-  isModelQuotaExhausted,
+  MODEL_NVIDIA_NEMOTRON_ULTRA,
+  isGeminiConfigured,
+  isNvidiaConfigured,
+  isNvidiaModel,
+  isModelUnavailable,
   markModelQuotaExhausted,
+  markModelTemporaryOverload,
 } from './GeminiClient.js';
+import {
+  callNvidiaChatCompletion,
+  stripNvidiaThinkingTags,
+} from './NvidiaClient.js';
 import { transactionService } from './TransactionService.js';
 import { payrollRepository } from '../repositories/PayrollRepository.js';
 import { debtRepository } from '../repositories/DebtRepository.js';
@@ -651,22 +660,25 @@ export class CycleRetrospectiveService {
   }> {
     const { preferredModel = 'auto', allowFallback = true } = options;
 
-    const allModels = [MODEL_FLASH_DEEP, MODEL_FLASH_LITE, MODEL_FLASH_LATEST];
+    const configuredModels: string[] = [];
+    if (isNvidiaConfigured()) {
+      configuredModels.push(MODEL_NVIDIA_NEMOTRON_ULTRA);
+    }
+    if (isGeminiConfigured() || configuredModels.length === 0) {
+      configuredModels.push(MODEL_FLASH_DEEP, MODEL_FLASH_LITE, MODEL_FLASH_LATEST);
+    }
     let modelsToTry: string[] = [];
 
     if (preferredModel && preferredModel !== 'auto') {
       if (allowFallback) {
-        const remaining = allModels.filter((m) => m !== preferredModel && !isModelQuotaExhausted(m));
+        const remaining = configuredModels.filter((m) => m !== preferredModel && !isModelUnavailable(m));
         modelsToTry = [preferredModel, ...remaining];
       } else {
         modelsToTry = [preferredModel];
       }
     } else {
-      if (isModelQuotaExhausted(MODEL_FLASH_DEEP)) {
-        modelsToTry = [MODEL_FLASH_LITE, MODEL_FLASH_LATEST];
-      } else {
-        modelsToTry = [MODEL_FLASH_DEEP, MODEL_FLASH_LITE, MODEL_FLASH_LATEST];
-      }
+      const available = configuredModels.filter((m) => !isModelUnavailable(m));
+      modelsToTry = available.length > 0 ? available : configuredModels;
     }
 
     const systemPrompt = `You are TrueSpend's Principal Financial Strategist and Payday Auditor.
@@ -708,24 +720,43 @@ Provide the complete AI Cycle Wrap-Up and Payday Retrospective.`;
 
     for (const model of modelsToTry) {
       try {
-        const isGemini4 = model.startsWith('gemini-4');
-        const response = await gemini.models.generateContent({
-          model,
-          contents: userPrompt,
-          config: isGemini4
-            ? {
-                systemInstruction: systemPrompt,
-                responseMimeType: 'application/json',
-              }
-            : {
-                systemInstruction: systemPrompt,
-                responseMimeType: 'application/json',
-                temperature: 0.3,
-              },
-        });
+        let rawText = '';
+        if (isNvidiaModel(model)) {
+          rawText = await callNvidiaChatCompletion({
+            model,
+            systemInstruction: systemPrompt,
+            messages: [{ role: 'user', content: userPrompt }],
+            temperature: 0.3,
+            maxTokens: 4096,
+            jsonMode: true,
+            enableThinking: false,
+          });
+        } else {
+          const isGemini4 = model.startsWith('gemini-4');
+          const response = await gemini.models.generateContent({
+            model,
+            contents: userPrompt,
+            config: isGemini4
+              ? {
+                  systemInstruction: systemPrompt,
+                  responseMimeType: 'application/json',
+                }
+              : {
+                  systemInstruction: systemPrompt,
+                  responseMimeType: 'application/json',
+                  temperature: 0.3,
+                },
+          });
+          rawText = response.text || '';
+        }
 
-        const text = response.text || '';
-        const parsed = JSON.parse(text);
+        const cleaned = stripNvidiaThinkingTags(rawText)
+          .replace(/^```json\s*/i, '')
+          .replace(/^```\s*/i, '')
+          .replace(/```\s*$/i, '')
+          .trim();
+        const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
+        const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : cleaned);
 
         return {
           letterGrade: parsed.letterGrade || payload.letterGrade,
@@ -743,8 +774,12 @@ Provide the complete AI Cycle Wrap-Up and Payday Retrospective.`;
       } catch (err: any) {
         lastError = err;
         const msg = String(err?.message || '');
-        if (msg.includes('429') || msg.includes('quota') || msg.includes('exhausted') || msg.includes('ResourceExhausted')) {
+        const msgLower = msg.toLowerCase();
+        const status = err?.status || err?.code;
+        if (status === 429 || msgLower.includes('429') || msgLower.includes('quota') || msgLower.includes('exhausted') || msgLower.includes('resource_exhausted')) {
           markModelQuotaExhausted(model, 10 * 60 * 1000); // 10 min cooldown
+        } else if (status === 503 || status === 404 || msgLower.includes('503') || msgLower.includes('not_found') || msgLower.includes('unavailable')) {
+          markModelTemporaryOverload(model, 2 * 60 * 1000);
         }
       }
     }

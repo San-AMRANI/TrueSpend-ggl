@@ -4,6 +4,10 @@ import {
   getModelStatusList,
   clearAllModelQuotas,
   isModelUnavailable,
+  isGeminiConfigured,
+  isNvidiaConfigured,
+  MODEL_NVIDIA_NEMOTRON_ULTRA,
+  MODEL_FLASH_DEEP,
   MODEL_FLASH_FAST,
   MODEL_FLASH_LITE_PREVIEW,
 } from '../services/GeminiClient.js';
@@ -79,11 +83,30 @@ export const chatWithAi = async (req: Request, res: Response) => {
 export const getChatModels = (_req: Request, res: Response) => {
   try {
     const models = getModelStatusList();
-    const isPrimaryUnavailable = isModelUnavailable(MODEL_FLASH_FAST);
+    const nvidiaConfigured = isNvidiaConfigured();
+    const geminiConfigured = isGeminiConfigured();
+
+    let currentAutoPrimary = MODEL_FLASH_DEEP;
+    if (nvidiaConfigured && !isModelUnavailable(MODEL_NVIDIA_NEMOTRON_ULTRA)) {
+      currentAutoPrimary = MODEL_NVIDIA_NEMOTRON_ULTRA;
+    } else if (!isModelUnavailable(MODEL_FLASH_DEEP)) {
+      currentAutoPrimary = MODEL_FLASH_DEEP;
+    } else if (!isModelUnavailable(MODEL_FLASH_FAST)) {
+      currentAutoPrimary = MODEL_FLASH_FAST;
+    } else {
+      currentAutoPrimary = MODEL_FLASH_LITE_PREVIEW;
+    }
+
+    const isAutoFallenBack = nvidiaConfigured
+      ? isModelUnavailable(MODEL_NVIDIA_NEMOTRON_ULTRA)
+      : isModelUnavailable(MODEL_FLASH_DEEP);
+
     res.json({
       models,
-      currentAutoPrimary: isPrimaryUnavailable ? MODEL_FLASH_LITE_PREVIEW : MODEL_FLASH_FAST,
-      isAutoFallenBack: isPrimaryUnavailable,
+      currentAutoPrimary,
+      isAutoFallenBack,
+      nvidiaConfigured,
+      geminiConfigured,
     });
   } catch (error: any) {
     res.status(500).json({ error: error.message || 'Failed to get models status' });
@@ -95,7 +118,7 @@ export const resetModelCooldowns = (_req: Request, res: Response) => {
     clearAllModelQuotas();
     res.json({
       success: true,
-      message: 'All Gemini model cooldown timers have been cleared.',
+      message: 'All AI model cooldown timers (NVIDIA & Gemini) have been cleared.',
       models: getModelStatusList(),
     });
   } catch (error: any) {

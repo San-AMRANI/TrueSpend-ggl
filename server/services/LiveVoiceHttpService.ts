@@ -10,10 +10,18 @@ import {
   MODEL_LIVE_EXTENDED,
   MODEL_TRANSCRIBE,
   MODEL_TTS,
+  MODEL_NVIDIA_NEMOTRON_ULTRA,
+  isGeminiConfigured,
+  isNvidiaConfigured,
+  isNvidiaModel,
   isModelUnavailable,
   markModelQuotaExhausted,
   markModelTemporaryOverload,
 } from './GeminiClient.js';
+import {
+  callNvidiaChatCompletion,
+  stripNvidiaThinkingTags,
+} from './NvidiaClient.js';
 import {
   LIVE_VOICE_OPTIONS,
   LiveVoiceName,
@@ -229,6 +237,7 @@ async function synthesizeVoicePcm(
 ): Promise<{ result: SynthesizedVoiceResult | null; failureReason?: string }> {
   const spokenText = text.trim().slice(0, 1200);
   if (!spokenText) return { result: null, failureReason: 'EMPTY_TEXT' };
+  if (!isGeminiConfigured()) return { result: null, failureReason: 'GEMINI_KEY_MISSING' };
 
   const allTtsModels = [MODEL_TTS, MODEL_FLASH_TTS];
   const candidateModels = allTtsModels.filter((m) => !isModelUnavailable(m));
@@ -346,20 +355,31 @@ async function runHttpModelAndTtsFallback(
     throw new Error('Either spoken audio or a prompt is required.');
   }
 
-  const rawCandidates = params.pcmBuffer && params.pcmBuffer.length > 0
-    ? [
+  const hasAudio = Boolean(params.pcmBuffer && params.pcmBuffer.length > 0);
+  const rawCandidates: string[] = [];
+  if (hasAudio) {
+    if (isGeminiConfigured()) {
+      rawCandidates.push(
         MODEL_FLASH_DEEP,
         MODEL_TRANSCRIBE,
         MODEL_FLASH_LITE,
         MODEL_FLASH_FAST,
         MODEL_FLASH_LATEST,
-      ]
-    : [
+      );
+    }
+  } else {
+    if (isGeminiConfigured()) {
+      rawCandidates.push(
         MODEL_FLASH_DEEP,
         MODEL_FLASH_LITE,
         MODEL_FLASH_FAST,
         MODEL_FLASH_LATEST,
-      ];
+      );
+    }
+    if (isNvidiaConfigured()) {
+      rawCandidates.push(MODEL_NVIDIA_NEMOTRON_ULTRA);
+    }
+  }
   const allCandidates = Array.from(new Set(rawCandidates));
   const available = allCandidates.filter((m) => !isModelUnavailable(m));
   const candidateModels = available.length > 0 ? available : allCandidates;
@@ -370,25 +390,49 @@ async function runHttpModelAndTtsFallback(
   for (const model of candidateModels) {
     if (params.signal?.aborted) return;
     try {
-      const resp = await gemini.models.generateContent({
-        model,
-        contents: [{ role: 'user', parts }],
-        config: {
+      let raw = '';
+      if (isNvidiaModel(model)) {
+        raw = await callNvidiaChatCompletion({
+          model,
           systemInstruction: params.systemInstruction,
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              userTranscript: { type: Type.STRING },
-              spokenReply: { type: Type.STRING },
+          messages: [
+            {
+              role: 'user',
+              content: `User message: ${params.textPrompt || ''}\n\nReply concisely in natural spoken sentences (no markdown tables or code blocks) in Spex's composed J.A.R.V.I.S.-style persona, naturally addressing the user as "sir". Return ONLY valid JSON with {"userTranscript": "...", "spokenReply": "..."}.`,
             },
-            required: ['spokenReply'],
+          ],
+          temperature: 0.4,
+          maxTokens: 1024,
+          jsonMode: true,
+          enableThinking: false,
+        });
+      } else {
+        const resp = await gemini.models.generateContent({
+          model,
+          contents: [{ role: 'user', parts }],
+          config: {
+            systemInstruction: params.systemInstruction,
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                userTranscript: { type: Type.STRING },
+                spokenReply: { type: Type.STRING },
+              },
+              required: ['spokenReply'],
+            },
           },
-        },
-      });
-      const raw = (resp.text || '').trim();
+        });
+        raw = (resp.text || '').trim();
+      }
       if (raw) {
-        parsed = JSON.parse(raw);
+        const cleaned = stripNvidiaThinkingTags(raw)
+          .replace(/^```json\s*/i, '')
+          .replace(/^```\s*/i, '')
+          .replace(/```\s*$/i, '')
+          .trim();
+        const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
+        parsed = JSON.parse(jsonMatch ? jsonMatch[0] : cleaned);
         if (parsed?.spokenReply) break;
       }
     } catch (err: any) {
@@ -396,7 +440,7 @@ async function runHttpModelAndTtsFallback(
       const msgLower = String(err?.message || '').toLowerCase();
       if (err?.status === 429 || msgLower.includes('quota') || msgLower.includes('resource_exhausted')) {
         markModelQuotaExhausted(model, 1000 * 60 * 30);
-      } else if (err?.status === 503 || msgLower.includes('503') || msgLower.includes('high demand') || msgLower.includes('unavailable')) {
+      } else if (err?.status === 503 || err?.status === 404 || msgLower.includes('503') || msgLower.includes('high demand') || msgLower.includes('unavailable') || msgLower.includes('not_found')) {
         markModelTemporaryOverload(model, 1000 * 60 * 2);
       }
     }
@@ -459,10 +503,10 @@ export async function streamLiveVoiceTurn(
   input: LiveVoiceTurnInput,
   onEvent: (evt: LiveSseEvent) => void,
 ): Promise<void> {
-  if (!process.env.GEMINI_API_KEY) {
+  if (!isGeminiConfigured() && !isNvidiaConfigured()) {
     onEvent({
       type: 'error',
-      error: 'GEMINI_API_KEY is not configured on the server. Please check Settings > Secrets.',
+      error: 'Neither GEMINI_API_KEY nor NVIDIA_API_KEY is configured on the server.',
     });
     return;
   }
@@ -488,31 +532,34 @@ export async function streamLiveVoiceTurn(
 
   onEvent({ type: 'ready', transport: 'sse', voiceName });
 
-  // 1. Primary: low-latency Gemini Live burst session over SSE (with secondary Live model failover)
-  let liveOk = await tryGeminiLiveBurstTurn(
-    {
-      pcmBuffer,
-      textPrompt,
-      voiceName,
-      systemInstruction,
-      liveModel: MODEL_LIVE,
-      signal: input.signal,
-    },
-    onEvent,
-  );
-
-  if (!liveOk && !input.signal?.aborted) {
+  // 1. Primary: low-latency Gemini Live burst session over SSE (when GEMINI_API_KEY is available)
+  let liveOk = false;
+  if (isGeminiConfigured()) {
     liveOk = await tryGeminiLiveBurstTurn(
       {
         pcmBuffer,
         textPrompt,
         voiceName,
         systemInstruction,
-        liveModel: MODEL_LIVE_EXTENDED,
+        liveModel: MODEL_LIVE,
         signal: input.signal,
       },
       onEvent,
     );
+
+    if (!liveOk && !input.signal?.aborted) {
+      liveOk = await tryGeminiLiveBurstTurn(
+        {
+          pcmBuffer,
+          textPrompt,
+          voiceName,
+          systemInstruction,
+          liveModel: MODEL_LIVE_EXTENDED,
+          signal: input.signal,
+        },
+        onEvent,
+      );
+    }
   }
 
   if (liveOk || input.signal?.aborted) {

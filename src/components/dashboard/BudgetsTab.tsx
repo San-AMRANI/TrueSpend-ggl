@@ -5,6 +5,7 @@ import { dashboardService } from '../../services/api/dashboardService';
 import { SpexAvatar } from '../common/SpexAvatar';
 import { TemplatesGallery } from '../onboarding/TemplatesGallery';
 import { expenseCategories, normalizeCategory } from '../../lib/categories';
+import { formatAiModelDisplayName } from '../../lib/aiModels';
 import {
   budgetFor,
   getBudgetStatus,
@@ -2728,7 +2729,7 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
                     <div className="flex items-center justify-between gap-2 pt-1">
                       <p className="text-[11px] text-gray-500 dark:text-gray-400">
                         {spexPlanResult
-                          ? `✓ Calculated by ${spexPlanResult.modelUsed && spexPlanResult.modelUsed !== 'pattern-fallback' ? 'Spex AI (Gemini)' : 'Spex Pattern Engine'} across ${spexPlanResult.periodsAnalyzed.length} financial periods.`
+                          ? `✓ Calculated by ${spexPlanResult.modelUsed && spexPlanResult.modelUsed !== 'pattern-fallback' && spexPlanResult.modelUsed !== 'spex-pattern-engine' ? `Spex AI (${formatAiModelDisplayName(spexPlanResult.modelUsed)})` : 'Spex Pattern Engine'} across ${spexPlanResult.periodsAnalyzed.length} financial periods.`
                           : `Showing baseline TrueSpend Pattern across ${localPatternSummary.periodsOldestToCurrent.length} periods. Click to run Spex AI synthesis:`}
                       </p>
                       <Button

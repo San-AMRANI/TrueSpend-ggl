@@ -1,5 +1,10 @@
 import { GoogleGenAI } from '@google/genai';
 import dotenv from 'dotenv';
+import {
+  MODEL_NVIDIA_NEMOTRON_ULTRA,
+  isNvidiaConfigured,
+  isNvidiaModel,
+} from './NvidiaClient.js';
 
 dotenv.config();
 
@@ -15,7 +20,7 @@ export const gemini = new GoogleGenAI({
   },
 });
 
-// Model Constants (aligned with @google/genai valid model IDs)
+// Model Constants (aligned with @google/genai valid model IDs + NVIDIA NIM)
 export const MODEL_FLASH_DEEP = 'gemini-4-hydrogen';           // Premier reasoning & multimodal Flash model
 export const MODEL_FLASH_FAST = 'gemini-3-flash-preview';      // High-speed, high-availability resilient model
 export const MODEL_FLASH_LITE = 'gemini-3.1-flash-lite';       // High-throughput 500 requests/day model
@@ -27,11 +32,18 @@ export const MODEL_FLASH_TTS = 'gemini-3.8-flash-tts';         // Standard Flash
 export const MODEL_LIVE = 'gemini-3.8-live';                   // Real-time bidirectional voice (Live API)
 export const MODEL_LIVE_EXTENDED = 'gemini-3.8-live-extended-thinking'; // Live API secondary failover
 
+export { MODEL_NVIDIA_NEMOTRON_ULTRA, isNvidiaConfigured, isNvidiaModel };
+
 export const PRIMARY_GEMINI_MODEL = MODEL_FLASH_FAST;
 export const FALLBACK_GEMINI_MODEL = MODEL_FLASH_DEEP;
 
+export function isGeminiConfigured(): boolean {
+  return Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0);
+}
+
 export interface ModelCatalogEntry {
   id: string;
+  provider: 'nvidia' | 'gemini';
   name: string;
   badge: string;
   dailyQuota: number | string;
@@ -43,27 +55,40 @@ export interface ModelCatalogEntry {
   cooldownRemainingSeconds: number;
 }
 
-export const SUPPORTED_MODELS_METADATA = [
+export const SUPPORTED_MODELS_METADATA: Array<Omit<ModelCatalogEntry, 'isAvailable' | 'isExhausted' | 'cooldownRemainingSeconds'>> = [
   {
-    id: MODEL_FLASH_FAST,
-    name: 'Gemini 3 Flash',
-    badge: 'High Availability',
-    dailyQuota: 500,
-    rpm: 15,
-    description: 'Ultra-fast model with maximum uptime resilience and immunity to peak demand congestion.',
-    recommendedFor: 'Fast responses, high reliability & instant failover',
+    id: MODEL_NVIDIA_NEMOTRON_ULTRA,
+    provider: 'nvidia',
+    name: 'NVIDIA Nemotron 3 Ultra (550B)',
+    badge: 'NVIDIA NIM • 550B',
+    dailyQuota: 'NVIDIA API',
+    rpm: 40,
+    description: 'Frontier 550B MoE (55B active) model with 1M context via NVIDIA NIM. High-reliability engine & Gemini failover.',
+    recommendedFor: 'Full 360° telemetry audits, portfolio math & dependable chat responses',
   },
   {
     id: MODEL_FLASH_DEEP,
+    provider: 'gemini',
     name: 'Gemini 4 Flash (Hydrogen)',
     badge: 'Deep Intelligence',
     dailyQuota: 50,
     rpm: 10,
     description: 'Premier multimodal model with deep financial reasoning, simulation, and comprehensive audits.',
-    recommendedFor: 'Complex financial queries & deep reviews',
+    recommendedFor: 'Complex financial queries, receipt vision & deep reviews',
+  },
+  {
+    id: MODEL_FLASH_FAST,
+    provider: 'gemini',
+    name: 'Gemini 3 Flash',
+    badge: 'High Availability',
+    dailyQuota: 500,
+    rpm: 15,
+    description: 'Ultra-fast multimodal model with strong uptime resilience and receipt vision support.',
+    recommendedFor: 'Fast responses, multimodal receipts & instant failover',
   },
   {
     id: MODEL_FLASH_LITE,
+    provider: 'gemini',
     name: 'Gemini 3.1 Flash Lite',
     badge: '500 Requests/Day',
     dailyQuota: 500,
@@ -73,6 +98,7 @@ export const SUPPORTED_MODELS_METADATA = [
   },
   {
     id: MODEL_FLASH_LATEST,
+    provider: 'gemini',
     name: 'Gemini 2.5 Flash',
     badge: 'Reliable Fallback',
     dailyQuota: 100,
@@ -142,12 +168,14 @@ export function clearAllModelQuotas(): void {
 }
 
 export function getModelStatusList(): ModelCatalogEntry[] {
+  const nvidiaReady = isNvidiaConfigured();
+  const geminiReady = isGeminiConfigured();
   return SUPPORTED_MODELS_METADATA.map((m) => {
     const isExhausted = isModelUnavailable(m.id);
     const cooldownRemainingSeconds = getModelCooldownRemainingSeconds(m.id);
     return {
       ...m,
-      isAvailable: true,
+      isAvailable: m.provider === 'nvidia' ? nvidiaReady : geminiReady,
       isExhausted,
       cooldownRemainingSeconds,
     };

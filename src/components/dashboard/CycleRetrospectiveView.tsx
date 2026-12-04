@@ -8,6 +8,13 @@ import {
 } from '../../types';
 import { dashboardService } from '../../services/api/dashboardService';
 import { useAuth } from '../../context/AuthContext';
+import {
+  AVAILABLE_AI_MODELS,
+  formatAiModelDisplayName,
+  getSavedPreferredAiModel,
+  savePreferredAiModel,
+  AI_MODEL_CHANGED_EVENT,
+} from '../../lib/aiModels';
 import { Card, CardContent, CardHeader, CardTitle } from '../ui/Card';
 import { Button } from '../ui/Button';
 import {
@@ -71,8 +78,14 @@ export const CycleRetrospectiveView: React.FC<CycleRetrospectiveViewProps> = ({
   const [error, setError] = useState<string | null>(null);
 
   // Model selection
-  const [selectedModel, setSelectedModel] = useState<string>('auto');
+  const [selectedModel, setSelectedModel] = useState<string>(() => getSavedPreferredAiModel());
   const [showModelMenu, setShowModelMenu] = useState(false);
+
+  useEffect(() => {
+    const syncModel = () => setSelectedModel(getSavedPreferredAiModel());
+    window.addEventListener(AI_MODEL_CHANGED_EVENT, syncModel);
+    return () => window.removeEventListener(AI_MODEL_CHANGED_EVENT, syncModel);
+  }, []);
 
   // Audio & Copy state
   const [isSpeaking, setIsSpeaking] = useState(false);
@@ -323,35 +336,23 @@ Golden Rule: ${retrospective.goldenRule}`;
             >
               <Cpu className="w-3.5 h-3.5 text-indigo-500" />
               <span>
-                {selectedModel === 'auto'
-                  ? 'Auto Smart Routing'
-                  : selectedModel === 'gemini-3-flash-preview'
-                  ? 'Gemini 3 Flash'
-                  : selectedModel === 'gemini-4-hydrogen'
-                  ? 'Gemini 4 Flash'
-                  : selectedModel === 'gemini-3.1-flash-lite'
-                  ? '3.1 Flash Lite'
-                  : 'Gemini 2.5 Flash'}
+                {AVAILABLE_AI_MODELS.find((m) => m.id === selectedModel)?.shortName ||
+                  formatAiModelDisplayName(selectedModel)}
               </span>
               <ChevronDown className="w-3 h-3 text-gray-400" />
             </button>
 
             {showModelMenu && (
-              <div className="absolute right-0 mt-1 w-56 bg-white dark:bg-gray-800 rounded-xl shadow-xl border border-gray-200 dark:border-gray-700 p-1.5 z-20 text-xs">
+              <div className="absolute right-0 mt-1 w-64 bg-white dark:bg-gray-800 rounded-xl shadow-xl border border-gray-200 dark:border-gray-700 p-1.5 z-20 text-xs">
                 <div className="px-2 py-1 text-[10px] font-semibold text-gray-400 uppercase">
                   Select Routing Model
                 </div>
-                {[
-                  { id: 'auto', label: 'Auto (Smart Fallback)', desc: 'Prioritizes fast/deep routing, fails over smoothly' },
-                  { id: 'gemini-3-flash-preview', label: 'Gemini 3 Flash', desc: 'High availability & speed' },
-                  { id: 'gemini-4-hydrogen', label: 'Gemini 4 Flash (Hydrogen)', desc: 'Deep intelligence & reasoning' },
-                  { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite', desc: '500 calls/day high quota' },
-                  { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', desc: 'Standard production fallback' },
-                ].map((m) => (
+                {AVAILABLE_AI_MODELS.map((m) => (
                   <button
                     key={m.id}
                     onClick={() => {
-                      setSelectedModel(m.id);
+                      const valid = savePreferredAiModel(m.id);
+                      setSelectedModel(valid);
                       setShowModelMenu(false);
                     }}
                     className={`w-full text-left px-2.5 py-1.5 rounded-lg flex flex-col transition ${
@@ -360,8 +361,8 @@ Golden Rule: ${retrospective.goldenRule}`;
                         : 'text-gray-700 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-700/50'
                     }`}
                   >
-                    <span>{m.label}</span>
-                    <span className="text-[10px] text-gray-400">{m.desc}</span>
+                    <span>{m.name}</span>
+                    <span className="text-[10px] text-gray-400">{m.badge} • {m.quotaSummary}</span>
                   </button>
                 ))}
               </div>
@@ -460,7 +461,7 @@ Golden Rule: ${retrospective.goldenRule}`;
             <div className="flex items-center gap-3 pt-1 text-xs text-gray-400">
               <span className="flex items-center gap-1">
                 <Cpu className="w-3.5 h-3.5 text-indigo-400" />
-                {retrospective.modelUsed}
+                {formatAiModelDisplayName(retrospective.modelUsed)}
               </span>
               <span>•</span>
               <span>Audited on {new Date(retrospective.generatedAt).toLocaleDateString()}</span>
