@@ -66,6 +66,7 @@ import {
   savePreferredAiModel,
   AI_MODEL_CHANGED_EVENT,
 } from '../lib/aiModels';
+import { prepareImageForAiUpload, formatImageBytes } from '../lib/imageUpload';
 import type { AiActionImpactSimulation } from '../types';
 import { getApiUrl } from '../lib/capacitorBridge';
 import { LiveVoiceSessionModal } from './chat/LiveVoiceSessionModal';
@@ -1188,14 +1189,24 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
     [setMessages],
   );
 
-  // Persist all conversations and keep legacy key synced with active thread
+  // Persist all conversations safely (omit heavy inline base64 images from localStorage so quota never overflows)
   useEffect(() => {
     try {
-      localStorage.setItem(CONVERSATIONS_STORAGE_KEY, JSON.stringify(conversations));
+      const stripHeavyImages = (msgs: Message[]) =>
+        msgs.map((m) =>
+          m.imageUrl && m.imageUrl.startsWith('data:') && m.imageUrl.length > 60_000
+            ? { ...m, imageUrl: undefined }
+            : m,
+        );
+      const safeConversations = conversations.map((conv) => ({
+        ...conv,
+        messages: stripHeavyImages(conv.messages),
+      }));
+      localStorage.setItem(CONVERSATIONS_STORAGE_KEY, JSON.stringify(safeConversations));
       if (activeConversation?.messages) {
         localStorage.setItem(
           'truespend_chat_history_v2',
-          JSON.stringify(activeConversation.messages),
+          JSON.stringify(stripHeavyImages(activeConversation.messages)),
         );
       }
     } catch (e) {
@@ -1384,7 +1395,9 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
     data: string;
     mimeType: string;
     previewUrl: string;
+    sizeLabel?: string;
   } | null>(null);
+  const [isProcessingImage, setIsProcessingImage] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [voiceSupported] = useState(
@@ -1845,6 +1858,11 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
           if (response.status === 401) {
             window.dispatchEvent(new Event('auth:unauthorized'));
           }
+          if (response.status === 413) {
+            throw new Error(
+              'The uploaded image exceeded the server payload limit. Please try a smaller or cropped image.',
+            );
+          }
           const errorData = await response.json().catch(() => ({}));
           throw new Error(errorData.error || 'Failed to get response');
         }
@@ -2091,21 +2109,60 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
     ta.style.height = `${Math.min(ta.scrollHeight, 150)}px`;
   };
 
+  const processSelectedImageFile = useCallback(async (file: File | Blob) => {
+    setIsProcessingImage(true);
+    try {
+      const prepared = await prepareImageForAiUpload(file);
+      setSelectedImage({
+        data: prepared.data,
+        mimeType: prepared.mimeType,
+        previewUrl: prepared.previewUrl,
+        sizeLabel: formatImageBytes(prepared.compressedBytes),
+      });
+    } catch (err: any) {
+      console.error('Image upload processing failed:', err);
+      window.dispatchEvent(
+        new CustomEvent('truespend:toast', {
+          detail: {
+            message: err?.message || 'Could not process this image. Please try a PNG or JPG screenshot/photo.',
+            type: 'error',
+          },
+        }),
+      );
+    } finally {
+      setIsProcessingImage(false);
+    }
+  }, []);
+
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
-
-    const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = reader.result as string;
-      setSelectedImage({
-        data: dataUrl,
-        mimeType: file.type || 'image/jpeg',
-        previewUrl: dataUrl,
-      });
-    };
-    reader.readAsDataURL(file);
     if (fileInputRef.current) fileInputRef.current.value = '';
+    if (!file) return;
+    void processSelectedImageFile(file);
+  };
+
+  const handleTextareaPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const blob = item.getAsFile();
+        if (blob) {
+          e.preventDefault();
+          void processSelectedImageFile(blob);
+          return;
+        }
+      }
+    }
+  };
+
+  const handleComposerDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    const file = e.dataTransfer?.files?.[0];
+    if (file && (file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(file.name))) {
+      e.preventDefault();
+      void processSelectedImageFile(file);
+    }
   };
 
   const handleVoice = useCallback(() => {
@@ -2865,7 +2922,7 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
                         AI Model Routing ({AVAILABLE_MODELS.length - 1} Cloud Engines)
                       </p>
                       <p className="text-[11px] text-gray-500 dark:text-gray-400">
-                        14 NVIDIA NIM free endpoints + 4 Gemini models
+                        12 NVIDIA NIM free endpoints + 4 Gemini models
                       </p>
                     </div>
                     <button
@@ -3298,10 +3355,15 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
                 <div className="flex flex-col">
                   <span className="text-[11px] font-semibold text-indigo-900 dark:text-indigo-200 flex items-center gap-1">
                     <Sparkles className="w-3 h-3 text-indigo-600 dark:text-indigo-400" />
-                    Receipt Attached
+                    Image Ready{selectedImage.sizeLabel ? ` · ${selectedImage.sizeLabel}` : ''}
                   </span>
                   <span className="text-[10px] text-indigo-600 dark:text-indigo-400">
-                    Vision will extract store &amp; amount
+                    {selectedModel !== 'auto' &&
+                    AVAILABLE_MODELS.find((m) => m.id === selectedModel)?.supportsVision === false
+                      ? allowFallback
+                        ? 'Auto-routing through Vision VLM model'
+                        : 'Selected model is text-only — switch model or enable Auto-Fallback'
+                      : 'Vision will analyze details & propose action'}
                   </span>
                 </div>
                 <button
@@ -3315,16 +3377,23 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
               </div>
             )}
 
-            <div className="relative flex items-end gap-1.5 sm:gap-2 bg-gray-50 dark:bg-gray-900 rounded-2xl border border-gray-200 dark:border-gray-800 focus-within:border-indigo-400 dark:focus-within:border-indigo-500 focus-within:ring-2 focus-within:ring-indigo-400/20 transition-all">
+            <div
+              onDragOver={(e) => {
+                if (e.dataTransfer?.types?.includes('Files')) e.preventDefault();
+              }}
+              onDrop={handleComposerDrop}
+              className="relative flex items-end gap-1.5 sm:gap-2 bg-gray-50 dark:bg-gray-900 rounded-2xl border border-gray-200 dark:border-gray-800 focus-within:border-indigo-400 dark:focus-within:border-indigo-500 focus-within:ring-2 focus-within:ring-indigo-400/20 transition-all"
+            >
               <textarea
                 ref={inputRef}
                 rows={1}
                 value={input}
                 onChange={handleTextareaInput}
                 onKeyDown={handleKeyDown}
+                onPaste={handleTextareaPaste}
                 placeholder={
                   selectedImage
-                    ? 'Add a note about this receipt…'
+                    ? 'Add a note about this image or receipt…'
                     : `Ask Spex (${
                         focusScopes.includes('all')
                           ? 'All Data'
@@ -3359,11 +3428,15 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  disabled={isLoading}
-                  title="Scan receipt or invoice"
-                  className="p-2 rounded-full transition-colors text-gray-400 dark:text-gray-500 hover:text-indigo-500 dark:hover:text-indigo-400 hover:bg-gray-100 dark:hover:bg-gray-800"
+                  disabled={isLoading || isProcessingImage}
+                  title="Upload or scan receipt image (JPG, PNG, WebP)"
+                  className="p-2 rounded-full transition-colors text-gray-400 dark:text-gray-500 hover:text-indigo-500 dark:hover:text-indigo-400 hover:bg-gray-100 dark:hover:bg-gray-800 disabled:opacity-50"
                 >
-                  <Camera className="w-4 h-4" />
+                  {isProcessingImage ? (
+                    <Loader2 className="w-4 h-4 animate-spin text-indigo-500" />
+                  ) : (
+                    <Camera className="w-4 h-4" />
+                  )}
                 </button>
 
                 {voiceSupported && (
@@ -3472,8 +3545,8 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
                   <span>Multi-Provider Failover: NVIDIA NIM + Google Gemini</span>
                 </div>
                 <p className="text-xs leading-relaxed text-indigo-800 dark:text-indigo-300">
-                  <strong>Smart Auto</strong> routes across all <strong>14 NVIDIA Build / NIM free endpoints</strong>{' '}
-                  (starting with Nemotron 3 Ultra, Mistral Large 4, Kimi K3.1 Pro, Nemotron 3.5 Super VL, Step 5 &amp; GLM 5.3 Flash)
+                  <strong>Smart Auto</strong> routes across all <strong>12 verified NVIDIA Build / NIM free endpoints</strong>{' '}
+                  (starting with Nemotron 3 Ultra, Mistral Large 4, Nemotron 3.5 Super VL, Kimi K3.1 Pro, Step 5 &amp; GLM 5.3 Flash)
                   when <code className="font-mono">NVIDIA_API_KEY</code> is set, and fails over cleanly across{' '}
                   <strong>Gemini 4 Flash, 3 Flash, 3.1 Flash Lite &amp; 2.5 Flash</strong>. Every message header shows the exact responding model if failover triggers.
                 </p>

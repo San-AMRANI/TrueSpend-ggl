@@ -584,8 +584,8 @@ test('getChatCompletion routes explicitly selected NVIDIA Nemotron 3 Ultra throu
   }
 });
 
-test('all 14 NVIDIA NIM free models are registered with correct vendor slug and VLM vision detection', () => {
-  assert.equal(NVIDIA_NIM_FREE_MODELS.length, 14);
+test('all 12 verified NVIDIA NIM free models are registered cleanly without paid/removed Gemma NIM entries', () => {
+  assert.equal(NVIDIA_NIM_FREE_MODELS.length, 12);
   for (const model of NVIDIA_NIM_FREE_MODELS) {
     assert.ok(isNvidiaModel(model.id), `Expected isNvidiaModel(${model.id}) to be true`);
     const entry = SUPPORTED_MODELS_METADATA.find((m) => m.id === model.id);
@@ -593,19 +593,26 @@ test('all 14 NVIDIA NIM free models are registered with correct vendor slug and 
     assert.equal(entry.provider, 'nvidia');
   }
 
+  // Deprecated/non-free Gemma NIM entries must not appear in NVIDIA_NIM_FREE_MODELS or SUPPORTED_MODELS_METADATA
+  assert.equal(NVIDIA_NIM_FREE_MODELS.some((m) => m.id === 'google/gemma-3-12b-it'), false);
+  assert.equal(NVIDIA_NIM_FREE_MODELS.some((m) => m.id === 'google/gemma-3-4b-it'), false);
+  assert.equal(SUPPORTED_MODELS_METADATA.some((m) => m.id === 'google/gemma-3-12b-it'), false);
+  assert.equal(SUPPORTED_MODELS_METADATA.some((m) => m.id === 'google/gemma-3-4b-it'), false);
+
   // Non-nvidia vendor slugs must still route to NVIDIA NIM, not Gemini SDK
   assert.equal(isNvidiaModel('mistralai/mistral-large-4-1t-a52b'), true);
-  assert.equal(isNvidiaModel('google/gemma-3-12b-it'), true);
+  assert.equal(isNvidiaModel('moonshotai/kimi-k3.1-pro'), true);
   assert.equal(isNvidiaModel('z-ai/glm-5.3-flash'), true);
   assert.equal(isNvidiaModel('gemini-3-flash-preview'), false);
 
   assert.equal(isNvidiaVisionModel('mistralai/mistral-large-4-1t-a52b'), true);
-  assert.equal(isNvidiaVisionModel('google/gemma-3-12b-it'), true);
+  assert.equal(isNvidiaVisionModel('nvidia/nemotron-3.5-super-vl-120b-a12b'), true);
+  assert.equal(isNvidiaVisionModel('z-ai/glm-5.3-flash'), false);
   assert.equal(isNvidiaVisionModel('nvidia/nemotron-3-ultra-550b-a55b'), false);
 });
 
 test('buildOpenAiCompatibleMessages attaches image_url parts only when includeImages is true', () => {
-  const sampleImage = { data: 'aGVsbG8=', mimeType: 'image/png' };
+  const sampleImage = { data: 'aGVsbG8=\n', mimeType: 'image/png' };
 
   const textOnly = buildOpenAiCompatibleMessages(
     'System',
@@ -694,5 +701,81 @@ test('getChatCompletion fails over from rate-limited primary NVIDIA model to sec
     clearAllModelQuotas();
   }
 });
+
+test('getChatCompletion routes image uploads directly to NVIDIA VLM endpoints and fails over on HTTP 402 paid-credit blocks', async () => {
+  const prevNvidiaKey = process.env.NVIDIA_API_KEY;
+  const prevFetch = globalThis.fetch;
+  clearAllModelQuotas();
+  process.env.NVIDIA_API_KEY = 'nvapi-test-mock-key';
+
+  const calls: Array<{ model: string; hasImagePart: boolean }> = [];
+
+  globalThis.fetch = (async (_url: any, init: any) => {
+    const body = JSON.parse(String(init?.body || '{}'));
+    const lastMsg = body.messages?.[body.messages.length - 1];
+    const hasImagePart = Array.isArray(lastMsg?.content) && lastMsg.content.some((p: any) => p.type === 'image_url');
+    calls.push({ model: body.model, hasImagePart });
+
+    if (body.model === 'mistralai/mistral-large-4-1t-a52b') {
+      return new Response(JSON.stringify({ error: { message: 'Payment required: insufficient credits' } }), {
+        status: 402,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                reply: 'Extracted Marjane receipt for 142.50 MAD via Super VL, sir.',
+                actions: [],
+                suggestions: ['Log receipt'],
+              }),
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  }) as typeof fetch;
+
+  try {
+    const result = await getChatCompletion(
+      [{ role: 'user', content: 'Scan this receipt' }],
+      { kpis: { safeToSpend: 4200 } },
+      undefined,
+      { data: 'data:image/jpeg;base64,/9j/4AAQSkZJRg==\n', mimeType: 'image/jpeg' },
+      'auto',
+      true,
+      ['all'],
+      'balanced',
+    );
+
+    assert.equal(calls[0].model, 'mistralai/mistral-large-4-1t-a52b');
+    assert.equal(calls[0].hasImagePart, true);
+    assert.equal(calls[1].model, 'nvidia/nemotron-3.5-super-vl-120b-a12b');
+    assert.equal(calls[1].hasImagePart, true);
+    assert.equal(result.quotaFallback, true);
+    assert.equal(result.modelUsed, 'nvidia/nemotron-3.5-super-vl-120b-a12b');
+    assert.ok(result.fallbackReason?.includes('paid tier/credits'));
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevNvidiaKey === undefined) delete process.env.NVIDIA_API_KEY;
+    else process.env.NVIDIA_API_KEY = prevNvidiaKey;
+    clearAllModelQuotas();
+  }
+});
+
+test('imageUpload helpers validate image extensions and normalize base64 byte sizes cleanly', async () => {
+  const { isSupportedImageFile, estimateBase64DecodedBytes, formatImageBytes } = await import('../src/lib/imageUpload.js');
+  assert.equal(isSupportedImageFile({ type: 'image/jpeg', name: 'receipt.jpg' }), true);
+  assert.equal(isSupportedImageFile({ type: '', name: 'photo.webp' }), true);
+  assert.equal(isSupportedImageFile({ type: 'application/pdf', name: 'bank.pdf' }), false);
+  assert.equal(estimateBase64DecodedBytes('data:image/png;base64,aGVsbG8='), 5);
+  assert.equal(formatImageBytes(245_760), '240 KB');
+});
+
 
 

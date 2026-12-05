@@ -21,10 +21,10 @@ export const AVAILABLE_AI_MODELS: AiModelOption[] = [
     name: 'Auto (Smart Multi-Provider)',
     shortName: 'Smart Auto',
     badge: 'Recommended',
-    quotaSummary: '14 NVIDIA + 4 Gemini failover',
+    quotaSummary: '12 NVIDIA Free + 4 Gemini failover',
     supportsVision: true,
     description:
-      'Prioritizes NVIDIA NIM free endpoints (Nemotron 3 Ultra, Mistral Large 4, Kimi K3.1 Pro, GLM 5.3 Flash…) and cascades cleanly across Gemini models.',
+      'Prioritizes verified NVIDIA NIM free endpoints (Nemotron 3 Ultra, Mistral Large 4, Super VL, Kimi K3.1 Pro…) and cascades cleanly across Gemini models.',
   },
   {
     id: 'nvidia/nemotron-3-ultra-550b-a55b',
@@ -87,10 +87,10 @@ export const AVAILABLE_AI_MODELS: AiModelOption[] = [
     name: 'Z.AI GLM 5.3 Flash (320B)',
     shortName: 'GLM 5.3 Flash',
     badge: 'NVIDIA NIM · Flash',
-    quotaSummary: '128K Context · Vision + Text',
-    supportsVision: true,
+    quotaSummary: '128K Context · NVIDIA Free',
+    supportsVision: false,
     description:
-      'Fast 320B (18B active) flash VLM model optimized for quick agentic actions and visual receipts.',
+      'Fast 320B (18B active) flash model optimized for quick agentic actions and budget checks.',
   },
   {
     id: 'minimaxai/minimax-m3.1-flash',
@@ -148,17 +148,6 @@ export const AVAILABLE_AI_MODELS: AiModelOption[] = [
       'Crisp 33B (3B active) MoE model suited for structured numeric formatting and JSON outputs.',
   },
   {
-    id: 'google/gemma-3-12b-it',
-    provider: 'nvidia',
-    name: 'Gemma 3 12B Instruct (NVIDIA NIM)',
-    shortName: 'Gemma 3 12B (NIM)',
-    badge: 'NVIDIA NIM · 12B',
-    quotaSummary: '128K Context · Vision + Text',
-    supportsVision: true,
-    description:
-      'Google Gemma 3 12B multimodal instruct hosted on NVIDIA NIM free serverless tier.',
-  },
-  {
     id: 'nvidia/nemotron-3.5-bolt-e4b',
     provider: 'nvidia',
     name: 'NVIDIA Nemotron 3.5 Bolt (8B)',
@@ -168,17 +157,6 @@ export const AVAILABLE_AI_MODELS: AiModelOption[] = [
     supportsVision: false,
     description:
       'Ultra-low-latency 8B (4B active) assistant model for instant replies and voice turns.',
-  },
-  {
-    id: 'google/gemma-3-4b-it',
-    provider: 'nvidia',
-    name: 'Gemma 3 4B Instruct (NVIDIA NIM)',
-    shortName: 'Gemma 3 4B (NIM)',
-    badge: 'NVIDIA NIM · 4B Lite',
-    quotaSummary: '128K Context · Vision + Text',
-    supportsVision: true,
-    description:
-      'Lightweight 4B multimodal instruct on NVIDIA NIM for dependable low-latency failover.',
   },
   {
     id: 'gemini-4-hydrogen',

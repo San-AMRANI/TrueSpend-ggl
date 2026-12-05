@@ -41,6 +41,33 @@ export type ChatMessage = {
   };
 };
 
+function normalizeImageInput(rawImage: unknown): { data: string; mimeType: string } | undefined {
+  if (!rawImage || typeof rawImage !== 'object') return undefined;
+  const rawObj = rawImage as { data?: unknown; mimeType?: unknown };
+  if (typeof rawObj.data !== 'string') return undefined;
+
+  const trimmed = rawObj.data.trim();
+  if (!trimmed) return undefined;
+
+  const dataUrlMatch = trimmed.match(/^data:([^;]+);base64,(.*)$/is);
+  const rawBase64 = (dataUrlMatch ? dataUrlMatch[2] : trimmed).replace(/\s+/g, '');
+  if (!rawBase64) return undefined;
+
+  const explicitMime = typeof rawObj.mimeType === 'string' ? rawObj.mimeType.trim().toLowerCase() : '';
+  const detectedMime = dataUrlMatch?.[1]?.trim().toLowerCase() || '';
+  const mimeType =
+    detectedMime && detectedMime.startsWith('image/')
+      ? detectedMime
+      : explicitMime && explicitMime.startsWith('image/')
+        ? explicitMime
+        : 'image/jpeg';
+
+  return {
+    data: rawBase64,
+    mimeType,
+  };
+}
+
 function normalizeMessages(messages: unknown): ChatMessage[] {
   if (!Array.isArray(messages)) return [];
 
@@ -55,12 +82,7 @@ function normalizeMessages(messages: unknown): ChatMessage[] {
     .map((message: any) => ({
       role: message.role === 'assistant' ? 'assistant' : 'user',
       content: typeof message.content === 'string' ? message.content.trim().slice(0, MAX_MESSAGE_CHARS) : '',
-      image: message.image && typeof message.image.data === 'string' && typeof message.image.mimeType === 'string'
-        ? {
-            data: message.image.data.replace(/^data:[^;]+;base64,/, ''),
-            mimeType: message.image.mimeType,
-          }
-        : undefined,
+      image: normalizeImageInput(message.image),
     }));
 }
 
@@ -682,6 +704,7 @@ export async function getChatCompletion(
     throw new Error('At least one chat message or image is required');
   }
 
+  const normalizedImageInput = normalizeImageInput(imageInput);
   const systemInstruction = createSystemInstruction(contextData, focusScopes, responseDepth);
 
   // Build the conversation contents for Gemini
@@ -701,11 +724,11 @@ export async function getChatCompletion(
           data: msg.image.data,
         },
       });
-    } else if (isLast && !isModel && imageInput) {
+    } else if (isLast && !isModel && normalizedImageInput) {
       parts.push({
         inlineData: {
-          mimeType: imageInput.mimeType,
-          data: imageInput.data.replace(/^data:[^;]+;base64,/, ''),
+          mimeType: normalizedImageInput.mimeType,
+          data: normalizedImageInput.data,
         },
       });
     }
@@ -720,14 +743,14 @@ export async function getChatCompletion(
     });
   }
 
-  if (!contents.length && imageInput) {
+  if (!contents.length && normalizedImageInput) {
     contents.push({
       role: 'user',
       parts: [
         {
           inlineData: {
-            mimeType: imageInput.mimeType,
-            data: imageInput.data.replace(/^data:[^;]+;base64,/, ''),
+            mimeType: normalizedImageInput.mimeType,
+            data: normalizedImageInput.data,
           },
         },
         { text: 'Please analyze this receipt/document, extract the financial details, and propose a transaction action.' },
@@ -735,7 +758,7 @@ export async function getChatCompletion(
     });
   }
 
-  const hasImages = Boolean(imageInput || chatMessages.some((m) => Boolean(m.image)));
+  const hasImages = Boolean(normalizedImageInput || chatMessages.some((m) => Boolean(m.image)));
 
   // ── Smart & Resilient Multi-Provider Model Sequencing ───────────────────────
   const nvidiaAvailable = isNvidiaConfigured();
@@ -746,15 +769,14 @@ export async function getChatCompletion(
     MODEL_FLASH_LATEST,        // 'gemini-2.5-flash' - reliable fallback
   ];
 
-  // For vision turns, include Gemini multimodal models + NVIDIA VLM free endpoints;
-  // for text turns, prioritize all 14 free NVIDIA NIM chat models then Gemini failover.
+  // Prioritize verified free NVIDIA endpoints first (VLMs for images, full 12-model pool for text),
+  // with Gemini models right behind as cross-provider failover so slow/failing Gemini keys never block uploads.
   const autoPool: string[] = Array.from(
     new Set(
       hasImages
         ? [
-            ...(isGeminiConfigured() ? geminiModels : []),
             ...(nvidiaAvailable ? NVIDIA_FREE_VISION_MODEL_IDS : []),
-            ...(!isGeminiConfigured() && !nvidiaAvailable ? geminiModels : []),
+            ...(isGeminiConfigured() || !nvidiaAvailable ? geminiModels : []),
           ]
         : [
             ...(nvidiaAvailable ? NVIDIA_FREE_TEXT_MODEL_IDS : []),
@@ -773,8 +795,8 @@ export async function getChatCompletion(
       if (allowFallback) {
         const visionPool = Array.from(
           new Set([
-            ...(isGeminiConfigured() ? geminiModels : []),
             ...(nvidiaAvailable ? NVIDIA_FREE_VISION_MODEL_IDS : []),
+            ...(isGeminiConfigured() ? geminiModels : []),
             ...geminiModels,
           ]),
         );
@@ -850,13 +872,13 @@ export async function getChatCompletion(
           model,
           systemInstruction,
           messages: chatMessages,
-          imageInput,
+          imageInput: normalizedImageInput,
           temperature: responseDepth === 'concise' ? 0.45 : 0.65,
           topP: 0.95,
           maxTokens: maxOutputTokens,
           jsonMode: true,
           enableThinking: false,
-          timeoutMs: 42_000,
+          timeoutMs: hasImages ? 24_000 : 30_000,
         });
       } else {
         const isGemini4 = model.startsWith('gemini-4');
@@ -876,7 +898,7 @@ export async function getChatCompletion(
                   maxOutputTokens,
                 },
           }),
-          28000,
+          20_000,
           model
         );
         responseText = response.text || '';
@@ -933,6 +955,12 @@ export async function getChatCompletion(
         errMsg.includes('high demand') ||
         errMsg.includes('timed out') ||
         errMsg.includes('temporarily unavailable');
+      const isPaidOrCredits =
+        err?.status === 402 ||
+        errMsg.includes('payment required') ||
+        errMsg.includes('credit') ||
+        errMsg.includes('billing') ||
+        errMsg.includes('subscription');
       const is429 =
         err?.status === 429 ||
         errMsg.includes('quota') ||
@@ -948,7 +976,11 @@ export async function getChatCompletion(
         err?.status === 403 ||
         errMsg.includes('api key');
 
-      if (is429) {
+      if (isPaidOrCredits) {
+        markModelQuotaExhausted(model, 1000 * 60 * 60 * 6);
+        quotaFallbackHappened = true;
+        fallbackReason = `Model ${model} requires paid tier/credits. Auto-switched to free endpoint.`;
+      } else if (is429) {
         markModelQuotaExhausted(model, 1000 * 60 * 30);
         quotaFallbackHappened = true;
         fallbackReason = `Model ${model} reached rate/quota limit. Auto-switched to next model.`;
@@ -964,6 +996,9 @@ export async function getChatCompletion(
         if (isNvidiaModel(model)) nvidiaAuthFailed = true;
         quotaFallbackHappened = true;
         fallbackReason = `Model ${model} is not configured cleanly in server env. Auto-switched to next model.`;
+      } else {
+        quotaFallbackHappened = true;
+        fallbackReason = `Model ${model} encountered an upstream error (${err?.status || 'request rejected'}). Auto-switched to next model.`;
       }
 
       lastError = err;

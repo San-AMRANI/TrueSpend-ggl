@@ -108,14 +108,27 @@ export async function parseReceiptWithGemini(input: {
   walletId?: string;
 }): Promise<ReceiptProposal> {
   const parts: any[] = [];
+  let normalizedImage: { data: string; mimeType: string } | undefined;
 
-  if (input.image?.data && input.image?.mimeType) {
-    parts.push({
-      inlineData: {
-        mimeType: input.image.mimeType,
-        data: input.image.data.replace(/^data:[^;]+;base64,/, ''),
-      },
-    });
+  if (input.image?.data) {
+    const rawTrimmed = String(input.image.data).trim();
+    const dataUrlMatch = rawTrimmed.match(/^data:([^;]+);base64,(.*)$/is);
+    const cleanBase64 = (dataUrlMatch ? dataUrlMatch[2] : rawTrimmed).replace(/\s+/g, '');
+    const cleanMime =
+      dataUrlMatch?.[1]?.trim().toLowerCase() ||
+      (typeof input.image.mimeType === 'string' && input.image.mimeType.startsWith('image/')
+        ? input.image.mimeType.trim().toLowerCase()
+        : 'image/jpeg');
+
+    if (cleanBase64) {
+      normalizedImage = { data: cleanBase64, mimeType: cleanMime };
+      parts.push({
+        inlineData: {
+          mimeType: cleanMime,
+          data: cleanBase64,
+        },
+      });
+    }
   }
 
   const promptText = `Analyze this receipt / invoice / ticket carefully and extract the financial data.
@@ -141,6 +154,67 @@ Notes on rules:
 
   parts.push({ text: promptText });
 
+  const parseReceiptJsonResult = (rawJsonText: string): ReceiptProposal => {
+    const cleaned = stripNvidiaThinkingTags(rawJsonText)
+      .replace(/^```json\s*/i, '')
+      .replace(/^```\s*/i, '')
+      .replace(/```\s*$/i, '')
+      .trim();
+    const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
+    const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : cleaned);
+
+    const amount = typeof parsed.amount === 'number' && Number.isFinite(parsed.amount) ? parsed.amount : null;
+    const merchant = typeof parsed.merchant === 'string' && parsed.merchant.trim() ? parsed.merchant.trim() : null;
+    const transactionDate = typeof parsed.transactionDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsed.transactionDate) ? parsed.transactionDate : null;
+    const category = typeof parsed.category === 'string' && parsed.category.trim() ? parsed.category.trim() : '🛒 Groceries';
+    const confidence = typeof parsed.confidence === 'number' ? Math.max(0, Math.min(100, parsed.confidence)) : 80;
+    const missing = Array.isArray(parsed.missing) ? parsed.missing : [
+      ...(amount === null ? ['amount'] : []),
+      ...(merchant === null ? ['merchant'] : []),
+    ];
+
+    return {
+      amount,
+      merchant,
+      transactionDate,
+      category,
+      walletId: input.walletId || 'Bank',
+      confidence,
+      missing,
+      notes: parsed.notes || merchant || undefined,
+      items: Array.isArray(parsed.items) ? parsed.items : undefined,
+    };
+  };
+
+  // Prioritize NVIDIA NIM Free VLM/Text endpoints when configured, then fail over to Gemini
+  if (isNvidiaConfigured() && (normalizedImage?.data || input.text)) {
+    const nvidiaCandidates = normalizedImage?.data
+      ? NVIDIA_FREE_VISION_MODEL_IDS.slice(0, 6)
+      : NVIDIA_FREE_TEXT_MODEL_IDS.slice(0, 5);
+    for (const model of nvidiaCandidates) {
+      try {
+        const responseText = await callNvidiaChatCompletion({
+          model,
+          systemInstruction: 'You are a precise financial receipt extraction engine. Return ONLY valid JSON.',
+          messages: [{ role: 'user', content: promptText }],
+          imageInput: normalizedImage,
+          temperature: 0.1,
+          maxTokens: 1024,
+          jsonMode: true,
+          enableThinking: false,
+          timeoutMs: 24_000,
+        });
+        return parseReceiptJsonResult(responseText);
+      } catch (err: any) {
+        console.warn(`[ReceiptNvidia] Error with ${model}:`, err?.message || err);
+        if (err?.status === 401 || err?.status === 403 || err?.code === 'NVIDIA_KEY_MISSING') break;
+        if (err?.status === 429 || err?.status === 402 || err?.status === 404) {
+          markModelQuotaExhausted(model, 1000 * 60 * 30);
+        }
+      }
+    }
+  }
+
   if (isGeminiConfigured()) {
     const models = isModelQuotaExhausted(PRIMARY_GEMINI_MODEL)
       ? [FALLBACK_GEMINI_MODEL, MODEL_FLASH_LATEST]
@@ -161,88 +235,12 @@ Notes on rules:
         });
 
         const responseText = response.text || '';
-        const parsed = JSON.parse(responseText.trim());
-
-        const amount = typeof parsed.amount === 'number' && Number.isFinite(parsed.amount) ? parsed.amount : null;
-        const merchant = typeof parsed.merchant === 'string' && parsed.merchant.trim() ? parsed.merchant.trim() : null;
-        const transactionDate = typeof parsed.transactionDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsed.transactionDate) ? parsed.transactionDate : null;
-        const category = typeof parsed.category === 'string' && parsed.category.trim() ? parsed.category.trim() : '🛒 Groceries';
-        const confidence = typeof parsed.confidence === 'number' ? Math.max(0, Math.min(100, parsed.confidence)) : 80;
-        const missing = Array.isArray(parsed.missing) ? parsed.missing : [
-          ...(amount === null ? ['amount'] : []),
-          ...(merchant === null ? ['merchant'] : []),
-        ];
-
-        return {
-          amount,
-          merchant,
-          transactionDate,
-          category,
-          walletId: input.walletId || 'Bank',
-          confidence,
-          missing,
-          notes: parsed.notes || merchant || undefined,
-          items: Array.isArray(parsed.items) ? parsed.items : undefined,
-        };
+        return parseReceiptJsonResult(responseText);
       } catch (err: any) {
         console.warn(`[ReceiptGemini] Error with model ${model}:`, err?.message || err);
         if (err?.status === 429 || String(err?.message || '').includes('429') || String(err?.message || '').toLowerCase().includes('quota')) {
           markModelQuotaExhausted(model, 1000 * 60 * 30);
         }
-        // Try next model
-      }
-    }
-  }
-
-  // NVIDIA NIM fallback: use VLM models when image is provided, or text models when OCR text is provided
-  if (isNvidiaConfigured() && (input.image?.data || input.text)) {
-    const nvidiaCandidates = input.image?.data
-      ? NVIDIA_FREE_VISION_MODEL_IDS.slice(0, 5)
-      : NVIDIA_FREE_TEXT_MODEL_IDS.slice(0, 5);
-    for (const model of nvidiaCandidates) {
-      try {
-        const responseText = await callNvidiaChatCompletion({
-          model,
-          systemInstruction: 'You are a precise financial receipt extraction engine. Return ONLY valid JSON.',
-          messages: [{ role: 'user', content: promptText }],
-          imageInput: input.image,
-          temperature: 0.1,
-          maxTokens: 1024,
-          jsonMode: true,
-          enableThinking: false,
-        });
-        const cleaned = stripNvidiaThinkingTags(responseText)
-          .replace(/^```json\s*/i, '')
-          .replace(/^```\s*/i, '')
-          .replace(/```\s*$/i, '')
-          .trim();
-        const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
-        const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : cleaned);
-
-        const amount = typeof parsed.amount === 'number' && Number.isFinite(parsed.amount) ? parsed.amount : null;
-        const merchant = typeof parsed.merchant === 'string' && parsed.merchant.trim() ? parsed.merchant.trim() : null;
-        const transactionDate = typeof parsed.transactionDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsed.transactionDate) ? parsed.transactionDate : null;
-        const category = typeof parsed.category === 'string' && parsed.category.trim() ? parsed.category.trim() : '🛒 Groceries';
-        const confidence = typeof parsed.confidence === 'number' ? Math.max(0, Math.min(100, parsed.confidence)) : 80;
-        const missing = Array.isArray(parsed.missing) ? parsed.missing : [
-          ...(amount === null ? ['amount'] : []),
-          ...(merchant === null ? ['merchant'] : []),
-        ];
-
-        return {
-          amount,
-          merchant,
-          transactionDate,
-          category,
-          walletId: input.walletId || 'Bank',
-          confidence,
-          missing,
-          notes: parsed.notes || merchant || undefined,
-          items: Array.isArray(parsed.items) ? parsed.items : undefined,
-        };
-      } catch (err: any) {
-        console.warn(`[ReceiptNvidia] Error with ${model}:`, err?.message || err);
-        if (err?.status === 401 || err?.status === 403 || err?.code === 'NVIDIA_KEY_MISSING') break;
       }
     }
   }

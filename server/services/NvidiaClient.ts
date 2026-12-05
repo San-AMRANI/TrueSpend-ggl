@@ -19,8 +19,9 @@ export interface NvidiaNimModelDefinition {
 }
 
 /**
- * Complete catalog of live free-tier serverless chat & VLM endpoints hosted on
- * NVIDIA Build / NIM (https://build.nvidia.com/explore/discover -> integrate.api.nvidia.com/v1/models).
+ * Complete catalog of verified free-tier serverless chat & VLM endpoints hosted on
+ * NVIDIA Build / NIM (https://build.nvidia.com/models -> "Free Endpoint").
+ * Paid, deprecated, or non-free endpoints are excluded.
  */
 export const NVIDIA_NIM_FREE_MODELS: NvidiaNimModelDefinition[] = [
   {
@@ -48,18 +49,6 @@ export const NVIDIA_NIM_FREE_MODELS: NvidiaNimModelDefinition[] = [
     recommendedFor: 'Deep reasoning, receipt vision & complex financial breakdowns',
   },
   {
-    id: 'moonshotai/kimi-k3.1-pro',
-    name: 'Moonshot Kimi K3.1 Pro',
-    shortName: 'Kimi K3.1 Pro',
-    badge: 'NVIDIA NIM · 1M VLM',
-    dailyQuota: 'NVIDIA Free Endpoint',
-    rpm: 40,
-    supportsVision: true,
-    supportsThinking: true,
-    description: 'Moonshot flagship 1M-context VLM with structured JSON & research depth.',
-    recommendedFor: 'Long-ledger audits, investment forensics & receipt vision',
-  },
-  {
     id: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
     name: 'NVIDIA Nemotron 3.5 Super VL (120B)',
     shortName: 'Nemotron 3.5 Super VL',
@@ -72,52 +61,16 @@ export const NVIDIA_NIM_FREE_MODELS: NvidiaNimModelDefinition[] = [
     recommendedFor: 'Receipt image scanning & fast multimodal finance Q&A',
   },
   {
-    id: 'stepfun-ai/step-5-preview',
-    name: 'StepFun Step 5 Preview (600B)',
-    shortName: 'Step 5 Preview',
-    badge: 'NVIDIA NIM · 600B',
+    id: 'moonshotai/kimi-k3.1-pro',
+    name: 'Moonshot Kimi K3.1 Pro',
+    shortName: 'Kimi K3.1 Pro',
+    badge: 'NVIDIA NIM · 1M VLM',
     dailyQuota: 'NVIDIA Free Endpoint',
     rpm: 40,
     supportsVision: true,
     supportsThinking: true,
-    description: '600B sparse-attention multimodal MoE with 1M token window.',
-    recommendedFor: 'Strategic forecasting, multi-period pattern & vision checks',
-  },
-  {
-    id: 'z-ai/glm-5.3-flash',
-    name: 'Z.AI GLM 5.3 Flash (320B)',
-    shortName: 'GLM 5.3 Flash',
-    badge: 'NVIDIA NIM · Flash',
-    dailyQuota: 'NVIDIA Free Endpoint',
-    rpm: 40,
-    supportsVision: true,
-    supportsThinking: true,
-    description: 'High-speed 320B (18B active) flash VLM for rapid agent workflows.',
-    recommendedFor: 'Low-latency daily advice, action proposals & visual receipts',
-  },
-  {
-    id: 'minimaxai/minimax-m3.1-flash',
-    name: 'MiniMax M3.1 Flash',
-    shortName: 'MiniMax M3.1 Flash',
-    badge: 'NVIDIA NIM · Flash',
-    dailyQuota: 'NVIDIA Free Endpoint',
-    rpm: 40,
-    supportsVision: true,
-    supportsThinking: true,
-    description: 'Fast multimodal MoE tuned for snappy responses and tool execution.',
-    recommendedFor: 'Rapid chat turns, expense logging & backup failover',
-  },
-  {
-    id: 'nvidia/nemotron-3.5-lightning-30b-a3b',
-    name: 'NVIDIA Nemotron 3.5 Lightning (30B)',
-    shortName: 'Nemotron 3.5 Lightning',
-    badge: 'NVIDIA NIM · Fast 30B',
-    dailyQuota: 'NVIDIA Free Endpoint',
-    rpm: 40,
-    supportsVision: false,
-    supportsThinking: true,
-    description: 'Compact 30B (3B active) high-throughput reasoning engine.',
-    recommendedFor: 'Quick budget checks, spending pace & high-frequency failover',
+    description: 'Moonshot flagship 1M-context VLM with structured JSON & research depth.',
+    recommendedFor: 'Long-ledger audits, investment forensics & receipt vision',
   },
   {
     id: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
@@ -135,13 +88,61 @@ export const NVIDIA_NIM_FREE_MODELS: NvidiaNimModelDefinition[] = [
     id: 'thinkingmachines/inkling-2-small',
     name: 'Thinking Machines Inkling 2 Small',
     shortName: 'Inkling 2 Small',
-    badge: 'NVIDIA NIM · 1M',
+    badge: 'NVIDIA NIM · 1M VLM',
     dailyQuota: 'NVIDIA Free Endpoint',
     rpm: 40,
     supportsVision: true,
     supportsThinking: true,
     description: 'Open-weight 1M-context multimodal reasoning MoE model.',
-    recommendedFor: 'Document reviews, scenario checks & resilient failover',
+    recommendedFor: 'Document reviews, receipt uploads & resilient failover',
+  },
+  {
+    id: 'minimaxai/minimax-m3.1-flash',
+    name: 'MiniMax M3.1 Flash',
+    shortName: 'MiniMax M3.1 Flash',
+    badge: 'NVIDIA NIM · Flash VLM',
+    dailyQuota: 'NVIDIA Free Endpoint',
+    rpm: 40,
+    supportsVision: true,
+    supportsThinking: true,
+    description: 'Fast multimodal MoE tuned for snappy responses and tool execution.',
+    recommendedFor: 'Rapid chat turns, expense logging & backup failover',
+  },
+  {
+    id: 'stepfun-ai/step-5-preview',
+    name: 'StepFun Step 5 Preview (600B)',
+    shortName: 'Step 5 Preview',
+    badge: 'NVIDIA NIM · 600B VLM',
+    dailyQuota: 'NVIDIA Free Endpoint',
+    rpm: 40,
+    supportsVision: true,
+    supportsThinking: true,
+    description: '600B sparse-attention multimodal MoE with 1M token window.',
+    recommendedFor: 'Strategic forecasting, multi-period pattern & vision checks',
+  },
+  {
+    id: 'z-ai/glm-5.3-flash',
+    name: 'Z.AI GLM 5.3 Flash (320B)',
+    shortName: 'GLM 5.3 Flash',
+    badge: 'NVIDIA NIM · Flash',
+    dailyQuota: 'NVIDIA Free Endpoint',
+    rpm: 40,
+    supportsVision: false,
+    supportsThinking: false,
+    description: 'High-speed 320B (18B active) flash model for rapid agent workflows.',
+    recommendedFor: 'Low-latency daily advice, action proposals & budget checks',
+  },
+  {
+    id: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+    name: 'NVIDIA Nemotron 3.5 Lightning (30B)',
+    shortName: 'Nemotron 3.5 Lightning',
+    badge: 'NVIDIA NIM · Fast 30B',
+    dailyQuota: 'NVIDIA Free Endpoint',
+    rpm: 40,
+    supportsVision: false,
+    supportsThinking: true,
+    description: 'Compact 30B (3B active) high-throughput reasoning engine.',
+    recommendedFor: 'Quick budget checks, spending pace & high-frequency failover',
   },
   {
     id: 'poolside/laguna-xs-2.1',
@@ -156,18 +157,6 @@ export const NVIDIA_NIM_FREE_MODELS: NvidiaNimModelDefinition[] = [
     recommendedFor: 'Structured action extraction & crisp numerical breakdowns',
   },
   {
-    id: 'google/gemma-3-12b-it',
-    name: 'Gemma 3 12B Instruct (NVIDIA NIM)',
-    shortName: 'Gemma 3 12B (NIM)',
-    badge: 'NVIDIA NIM · 12B',
-    dailyQuota: 'NVIDIA Free Endpoint',
-    rpm: 40,
-    supportsVision: true,
-    supportsThinking: false,
-    description: 'Google Gemma 3 12B multimodal instruct hosted free on NVIDIA NIM.',
-    recommendedFor: 'Lightweight chat, image receipts & reliable cross-host fallback',
-  },
-  {
     id: 'nvidia/nemotron-3.5-bolt-e4b',
     name: 'NVIDIA Nemotron 3.5 Bolt (8B)',
     shortName: 'Nemotron 3.5 Bolt',
@@ -178,18 +167,6 @@ export const NVIDIA_NIM_FREE_MODELS: NvidiaNimModelDefinition[] = [
     supportsThinking: false,
     description: 'Ultra-low-latency 8B (4B active) assistant model for instant replies.',
     recommendedFor: 'Instant Q&A, quick logs & voice-turn text generation',
-  },
-  {
-    id: 'google/gemma-3-4b-it',
-    name: 'Gemma 3 4B Instruct (NVIDIA NIM)',
-    shortName: 'Gemma 3 4B (NIM)',
-    badge: 'NVIDIA NIM · 4B Lite',
-    dailyQuota: 'NVIDIA Free Endpoint',
-    rpm: 40,
-    supportsVision: true,
-    supportsThinking: false,
-    description: 'Ultra-lightweight 4B multimodal instruct hosted on NVIDIA NIM.',
-    recommendedFor: 'Emergency cloud failover when larger models are busy',
   },
 ];
 
@@ -248,10 +225,13 @@ export interface NvidiaInputMessage {
 }
 
 function toDataUrl(image: { data: string; mimeType: string }): string {
-  const raw = String(image.data || '').trim();
-  if (raw.startsWith('data:')) return raw;
-  const mime = image.mimeType || 'image/jpeg';
-  return `data:${mime};base64,${raw}`;
+  const raw = String(image.data || '').replace(/\s+/g, '').trim();
+  const safeMime =
+    image.mimeType && /^image\/[a-z0-9.+-]+$/i.test(image.mimeType) ? image.mimeType : 'image/jpeg';
+  if (raw.startsWith('data:')) {
+    return raw;
+  }
+  return `data:${safeMime};base64,${raw}`;
 }
 
 export function buildOpenAiCompatibleMessages(
