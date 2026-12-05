@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Bell, ChevronDown, ChevronUp, Send } from 'lucide-react';
+import { ArrowRight, Bell, BellRing, ChevronDown, ChevronUp, Send } from 'lucide-react';
 import { Button } from '../../ui/Button';
 import { SettingsVoiceSection } from './SettingsVoiceSection';
 import type {
@@ -35,6 +35,7 @@ export interface SettingsNotificationsSectionProps {
   onToggleNotifications: () => void;
   onSendTest: (preferredCategory?: NotificationCategory) => void;
   showToast?: (msg: string) => void;
+  onOpenNotificationListener?: () => void;
 }
 
 const CHANNELS = [
@@ -75,20 +76,31 @@ export const SettingsNotificationsSection: React.FC<SettingsNotificationsSection
   onToggleNotifications,
   onSendTest,
   showToast,
+  onOpenNotificationListener,
 }) => {
   const [testPanelOpen, setTestPanelOpen] = useState(false);
 
   const isMasterEnabled =
-    notifications.serverSettings?.enabled ?? notifications.settings.enabled;
+    notifications.serverSettings?.enabled ?? notifications.settings?.enabled ?? false;
+
+  const normalizedPermission: NotificationPermission =
+    notifications.permission === 'granted'
+      ? 'granted'
+      : notifications.permission === 'denied'
+      ? 'denied'
+      : 'default';
 
   const permissionStatus: Record<NotificationPermission, { label: string; color: string }> = {
     granted: { label: 'Allowed', color: 'text-emerald-600 dark:text-emerald-400' },
     denied: {
-      label: 'Blocked in browser settings',
+      label: notifications.native
+        ? 'Blocked in Android app settings'
+        : 'Blocked in browser settings',
       color: 'text-rose-600 dark:text-rose-400',
     },
     default: { label: 'Not requested yet', color: 'text-amber-600 dark:text-amber-400' },
   };
+  const currentPermissionStatus = permissionStatus[normalizedPermission];
 
   return (
     <div className="space-y-6">
@@ -130,14 +142,14 @@ export const SettingsNotificationsSection: React.FC<SettingsNotificationsSection
                   Master Push Delivery
                 </p>
                 <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
-                  Browser permission:{' '}
-                  <span className={`font-medium ${permissionStatus[notifications.permission].color}`}>
-                    {permissionStatus[notifications.permission].label}
+                  {notifications.native ? 'App permission:' : 'Browser permission:'}{' '}
+                  <span className={`font-medium ${currentPermissionStatus.color}`}>
+                    {currentPermissionStatus.label}
                   </span>
                 </p>
               </div>
               <div className="flex items-center gap-3 shrink-0">
-                {notifications.permission === 'default' && (
+                {normalizedPermission === 'default' && (
                   <Button
                     type="button"
                     variant="outline"
@@ -148,7 +160,7 @@ export const SettingsNotificationsSection: React.FC<SettingsNotificationsSection
                     Allow Push
                   </Button>
                 )}
-                {notifications.permission !== 'denied' && (
+                {normalizedPermission !== 'denied' && (
                   <button
                     type="button"
                     id="notif-toggle"
@@ -181,7 +193,7 @@ export const SettingsNotificationsSection: React.FC<SettingsNotificationsSection
                 </label>
                 <select
                   id="notif-cadence"
-                  value={notifications.settings.channels?.cadence || 'realtime_priority'}
+                  value={notifications.settings?.channels?.cadence || 'realtime_priority'}
                   onChange={(e) =>
                     notifications.updateChannelPrefs?.({
                       cadence: e.target.value as NotifChannelPrefs['cadence'],
@@ -262,7 +274,7 @@ export const SettingsNotificationsSection: React.FC<SettingsNotificationsSection
 
         <div className="divide-y divide-gray-100 dark:divide-gray-800">
           {CHANNELS.map((ch) => {
-            const isOn = notifications.settings.channels?.[ch.key] ?? true;
+            const isOn = notifications.settings?.channels?.[ch.key] ?? true;
             return (
               <div
                 key={ch.key}
@@ -350,6 +362,33 @@ export const SettingsNotificationsSection: React.FC<SettingsNotificationsSection
           </div>
         )}
       </section>
+
+      {/* 3. Bank Notification Auto-Logging Shortcut */}
+      {onOpenNotificationListener && (
+        <section className="rounded-xl border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 p-4 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-start gap-3 min-w-0">
+            <BellRing className="h-4 w-4 text-indigo-600 dark:text-indigo-400 mt-0.5 shrink-0" />
+            <div className="min-w-0">
+              <h3 className="text-sm font-semibold text-gray-900 dark:text-white">
+                Bank Notification Auto-Logging Listener
+              </h3>
+              <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5 leading-relaxed">
+                Detect incoming bank notifications on Android, configure keyword rules, and sync background auto-logging.
+              </p>
+            </div>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={onOpenNotificationListener}
+            className="w-full sm:w-auto h-11 sm:h-9 px-4 text-xs whitespace-nowrap gap-1.5 shrink-0 justify-center"
+          >
+            Configure Listener
+            <ArrowRight className="h-3.5 w-3.5" />
+          </Button>
+        </section>
+      )}
     </div>
   );
 };

@@ -698,7 +698,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             type="search"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search settings (payday, theme, voice, spex…)"
+            placeholder="Search settings (voice, spex, listener, payday…)"
             aria-label="Search settings"
             className="w-full h-9 pl-9 pr-8 text-xs rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-gray-900 dark:text-white placeholder:text-gray-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
           />
@@ -715,12 +715,13 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         </div>
       </div>
 
-      {/* ── Mobile Section Tabs (hidden on lg+) ── */}
+      {/* ── Mobile & Tablet Section Grid (all 6 sections visible, zero off-screen clipping) ── */}
       <nav
         aria-label="Settings sections"
-        className="lg:hidden flex items-center gap-1 p-1 rounded-lg bg-gray-100 dark:bg-gray-800/80 overflow-x-auto"
+        className="lg:hidden grid grid-cols-3 sm:grid-cols-6 gap-1.5 p-1.5 rounded-xl bg-gray-100 dark:bg-gray-800/80"
       >
         {SETTINGS_SECTIONS.map((sec) => {
+          const Icon = SECTION_ICONS[sec.id];
           const isActive = activeSection === sec.id && !isSearching;
           return (
             <button
@@ -728,13 +729,14 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               type="button"
               onClick={() => jumpToSection(sec.id)}
               aria-current={isActive ? 'page' : undefined}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+              className={`min-h-[44px] px-2 py-2 flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-1.5 text-[11px] sm:text-xs font-medium rounded-lg transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 cursor-pointer ${
                 isActive
-                  ? 'bg-white dark:bg-gray-900 text-gray-900 dark:text-white shadow-2xs'
+                  ? 'bg-white dark:bg-gray-900 text-indigo-700 dark:text-indigo-300 shadow-2xs'
                   : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white'
               }`}
             >
-              {sec.shortLabel}
+              <Icon className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate">{sec.shortLabel}</span>
             </button>
           );
         })}
@@ -867,6 +869,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
               {activeSection === 'automation' && (
                 <SettingsAutomationSection
+                  user={user}
+                  latestAndroidRelease={latestAndroidRelease}
+                  onDataChange={onDataChange}
                   isAdvanced={isAdvanced}
                   switchingTier={switchingTier}
                   onSwitchTier={handleSwitchTier}
@@ -887,6 +892,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   onToggleNotifications={handleToggleNotifications}
                   onSendTest={handleSendTest}
                   showToast={showToast}
+                  onOpenNotificationListener={() => jumpToSection('automation')}
                 />
               )}
 
@@ -961,6 +967,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   onRefreshOutbox={refreshOutboxState}
                   latestAndroidRelease={latestAndroidRelease}
                   onDataChange={onDataChange}
+                  onOpenNotificationListener={() => jumpToSection('automation')}
                   showToast={showToast}
                 />
               )}

@@ -1,5 +1,6 @@
 import { apiClient, getApiAccessToken } from './apiClient';
 import { getApiUrl } from '../../lib/capacitorBridge';
+import { cleanDisplayTransactionNote } from '../../lib/transactionNotes';
 import {
   CategoryBudget,
   KPI,
@@ -109,38 +110,50 @@ export const dashboardService = {
     if (scope) params.set('scope', scope);
     if (options?.full) params.set('full', '1');
     const qs = params.toString();
-    return apiClient.get<{
-      scope?: 'core' | 'history' | 'radar' | 'ledger' | 'all';
-      kpis?: KPI;
-      transactions?: Transaction[];
-      transactionsWindow?: {
-        isPartial: boolean;
-        totalCount: number;
-        loadedCount: number;
-        windowDays: number;
-        oldestLoadedDate: string | null;
-      };
-      debts?: Debt[];
-      payrolls?: Payroll[];
-      budgets?: CategoryBudget[];
-      settings?: UserSettings;
-      goals?: Goal[];
-      subscriptions?: Subscription[];
-      contexts?: FinancialContext[];
-      investmentsData?: InvestmentsData | null;
-      operationalRadar?: {
-        upcomingCommitments: CommitmentOccurrence[];
-        pendingReviews: FinancialReviewItem[];
-        integritySummary: FinancialIntegrityReport | null;
-        externalWealthSummary: {
-          items: ExternalWealthItem[];
-          totalExternalAssetsMad: number;
-          totalExternalLiabilitiesMad: number;
-          netExternalWealthMad: number;
-          staleCount: number;
+    return apiClient
+      .get<{
+        scope?: 'core' | 'history' | 'radar' | 'ledger' | 'all';
+        kpis?: KPI;
+        transactions?: Transaction[];
+        transactionsWindow?: {
+          isPartial: boolean;
+          totalCount: number;
+          loadedCount: number;
+          windowDays: number;
+          oldestLoadedDate: string | null;
+        };
+        debts?: Debt[];
+        payrolls?: Payroll[];
+        budgets?: CategoryBudget[];
+        settings?: UserSettings;
+        goals?: Goal[];
+        subscriptions?: Subscription[];
+        contexts?: FinancialContext[];
+        investmentsData?: InvestmentsData | null;
+        operationalRadar?: {
+          upcomingCommitments: CommitmentOccurrence[];
+          pendingReviews: FinancialReviewItem[];
+          integritySummary: FinancialIntegrityReport | null;
+          externalWealthSummary: {
+            items: ExternalWealthItem[];
+            totalExternalAssetsMad: number;
+            totalExternalLiabilitiesMad: number;
+            netExternalWealthMad: number;
+            staleCount: number;
+          } | null;
         } | null;
-      } | null;
-    }>(`/api/dashboard-bootstrap${qs ? `?${qs}` : ''}`, token);
+      }>(`/api/dashboard-bootstrap${qs ? `?${qs}` : ''}`, token)
+      .then((res) =>
+        res?.transactions
+          ? {
+              ...res,
+              transactions: res.transactions.map((tx) => ({
+                ...tx,
+                notes: cleanDisplayTransactionNote(tx.notes),
+              })),
+            }
+          : res
+      );
   },
   getKpis: (token: string | null) => apiClient.get<KPI>('/api/kpis', token),
   getWallets: (token: string | null) => apiClient.get<Wallet[]>('/api/wallets', token),
@@ -178,7 +191,15 @@ export const dashboardService = {
   ) => apiClient.put<Wallet>(`/api/wallets/${id}`, payload, token),
   deleteWallet: (id: string, reassignToWalletId: string | undefined, token: string | null) =>
     apiClient.delete<{ success: boolean; message: string }>(`/api/wallets/${id}${reassignToWalletId ? `?reassignTo=${reassignToWalletId}` : ''}`, token),
-  getTransactions: (token: string | null) => apiClient.get<Transaction[]>('/api/transactions', token),
+  getTransactions: (token: string | null) =>
+    apiClient.get<Transaction[]>('/api/transactions', token).then((txs) =>
+      Array.isArray(txs)
+        ? txs.map((tx) => ({
+            ...tx,
+            notes: cleanDisplayTransactionNote(tx.notes),
+          }))
+        : txs
+    ),
   createTransaction: (payload: Record<string, unknown>, token: string | null) =>
     apiClient.post<{ message: string; transaction: Transaction }>('/api/transactions', payload, token),
   getPayrolls: (token: string | null) => apiClient.get<Payroll[]>('/api/payrolls', token),

@@ -120,6 +120,12 @@ const DEFAULT_CHANNELS: NotifChannelPrefs = {
 // Check every 30 seconds for scheduled or random interval delivery
 const CHECK_INTERVAL_MS = 30_000;
 const NATIVE_NOTIFICATION_ID = 1001;
+function normalizeNativePermission(display?: string): NotificationPermission {
+  if (display === 'granted') return 'granted';
+  if (display === 'denied') return 'denied';
+  return 'default';
+}
+
 const NATIVE_CHANNEL_ID = 'truespend-daily-insights';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -1264,7 +1270,7 @@ export function useNotifications() {
             vibration: true,
           });
           const result = await LocalNotifications.checkPermissions();
-          setPermission(result.display as NotificationPermission);
+          setPermission(normalizeNativePermission(result?.display));
         } catch (error) {
           console.error('[TrueSpend] Native notifications unavailable:', error);
           setSupported(false);
@@ -1332,7 +1338,7 @@ export function useNotifications() {
   const requestPermission = useCallback(async (): Promise<boolean> => {
     if (native) {
       const result = await LocalNotifications.requestPermissions();
-      setPermission(result.display as NotificationPermission);
+      setPermission(normalizeNativePermission(result?.display));
       return result.display === 'granted';
     }
     if (!('Notification' in window)) return false;

@@ -30,6 +30,9 @@ const OnboardingFlow = lazy(() =>
 const SpexCompanionPet = lazy(() =>
   import('./common/SpexCompanionPet').then((m) => ({ default: m.SpexCompanionPet }))
 );
+const AndroidUpdatePrompt = lazy(() =>
+  import('./common/AndroidUpdatePrompt').then((m) => ({ default: m.AndroidUpdatePrompt }))
+);
 
 const TransactionsTab = lazy(() =>
   import('./dashboard/TransactionsTab').then((m) => ({ default: m.TransactionsTab }))
@@ -874,6 +877,11 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
           />
         </Suspense>
       )}
+
+      {/* Seamless In-Place Android App Auto-Updater */}
+      <Suspense fallback={null}>
+        <AndroidUpdatePrompt />
+      </Suspense>
 
       {/* Interactive Setup & Onboarding Wizard */}
       {isOnboardingOpen && (
