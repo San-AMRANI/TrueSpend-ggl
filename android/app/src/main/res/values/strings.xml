@@ -11,5 +11,5 @@
     <string name="widget_spend_insights_name">Spending Insights &amp; Activity</string>
     <string name="widget_spend_insights_desc">Top category burn, active budget bars, upcoming bill alert, and latest transactions.</string>
     <string name="widget_quick_glance_name">Quick Glance</string>
-    <string name="widget_quick_glance_desc">Compact 2x2 tile showing today's safe balance, health score, and quick expense shortcut.</string>
+    <string name="widget_quick_glance_desc">Compact 2x2 tile showing daily safe balance, health score, and quick expense shortcut.</string>
 </resources>
