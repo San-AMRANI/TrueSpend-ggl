@@ -3,9 +3,6 @@ import { App as CapApp } from '@capacitor/app';
 import { StatusBar, Style } from '@capacitor/status-bar';
 import { SplashScreen } from '@capacitor/splash-screen';
 import { Haptics, ImpactStyle } from '@capacitor/haptics';
-import { flushOfflineOutbox } from './offlineOutbox';
-import { initBankNotificationCapture } from './bankNotificationCapture';
-import { getApiAccessToken } from '../services/api/apiClient';
 
 const STORAGE_KEY_API_BASE = 'truespend_capacitor_api_base_url';
 const DEFAULT_CLOUD_API_URL =
@@ -188,8 +185,14 @@ export async function initCapacitorBridge(): Promise<void> {
 
   if (typeof window !== 'undefined') {
     window.addEventListener('online', () => {
-      const token = getApiAccessToken();
-      flushOfflineOutbox(token).catch(() => {});
+      void Promise.all([
+        import('../services/api/apiClient'),
+        import('./offlineOutbox'),
+      ])
+        .then(([{ getApiAccessToken }, { flushOfflineOutbox }]) => {
+          return flushOfflineOutbox(getApiAccessToken());
+        })
+        .catch(() => {});
     });
   }
 
@@ -204,6 +207,7 @@ export async function initCapacitorBridge(): Promise<void> {
   } catch {}
 
   try {
+    const { initBankNotificationCapture } = await import('./bankNotificationCapture');
     await initBankNotificationCapture();
   } catch {}
 

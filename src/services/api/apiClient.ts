@@ -1,3 +1,4 @@
+import { Capacitor } from '@capacitor/core';
 import { getApiUrl, isNativePlatform } from '../../lib/capacitorBridge';
 
 const NATIVE_REFRESH_STORAGE_KEY = 'truespend_native_refresh';
@@ -118,8 +119,13 @@ export async function refreshAccessSession(): Promise<RefreshSessionOutcome> {
   refreshInFlight = (async (): Promise<RefreshSessionOutcome> => {
     try {
       let nativeRefresh = getStoredNativeRefreshToken();
-      if (isNativePlatform() && nativeSessionReader) {
-        const nativeSnap = await nativeSessionReader().catch(() => null);
+      if (isNativePlatform()) {
+        const readNativeSession =
+          nativeSessionReader ||
+          (() =>
+            (((Capacitor as any).Plugins?.NotificationCapture?.getNativeSession?.() as Promise<any> | undefined) ??
+              Promise.resolve(null)));
+        const nativeSnap = await readNativeSession().catch(() => null);
         if (nativeSnap?.refreshToken && nativeSnap.refreshToken !== nativeRefresh) {
           nativeRefresh = nativeSnap.refreshToken;
           setStoredNativeRefreshToken(nativeRefresh);

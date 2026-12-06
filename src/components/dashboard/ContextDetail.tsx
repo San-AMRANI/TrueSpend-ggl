@@ -35,7 +35,7 @@ import {
   computeRealTimeContextStatus,
   getContextTimelineMeta,
   toDateKeyStr,
-} from './ContextsTab';
+} from '../../lib/contextTimeline';
 
 function safeFormatDate(
   value: Date | string | null | undefined,

@@ -42,9 +42,13 @@ public class NotificationCapturePlugin extends Plugin {
     public void load() {
         instance = this;
         BankCaptureNotifier.ensureChannel(getContext());
-        ensureListenerConnectedIfGranted();
-        NotificationCaptureDatabase.getInstance(getContext()).claimStaleProcessingEvents(60_000L);
-        NotificationCaptureQueueWorker.enqueueDrain(getContext());
+        APP_LIST_EXECUTOR.execute(() -> {
+            try {
+                ensureListenerConnectedIfGranted();
+                NotificationCaptureDatabase.getInstance(getContext()).claimStaleProcessingEvents(60_000L);
+                NotificationCaptureQueueWorker.enqueueDrain(getContext());
+            } catch (Exception ignored) {}
+        });
     }
 
     public static void emitNotificationCaptured(JSONObject event) {

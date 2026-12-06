@@ -118,9 +118,8 @@ export async function getNativeAuthSession(): Promise<NativeAuthSessionSnapshot 
   }
 }
 
-setNativeSessionReader(getNativeAuthSession);
-
 export async function initBankNotificationCapture(): Promise<void> {
+  setNativeSessionReader(getNativeAuthSession);
   if (!Capacitor.isNativePlatform() || listenersInitialized) return;
   listenersInitialized = true;
   try {
@@ -159,6 +158,7 @@ export async function syncNativeAuthSession(options: {
   enableAutomation?: boolean;
 }): Promise<void> {
   if (!Capacitor.isNativePlatform()) return;
+  setNativeSessionReader(getNativeAuthSession);
   await NotificationCapture.setNativeSession({
     ownerUserId: options.ownerUserId,
     accessToken: options.accessToken,
