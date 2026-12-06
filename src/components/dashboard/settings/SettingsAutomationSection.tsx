@@ -3,6 +3,7 @@ import { ChevronDown, ChevronUp, ShieldCheck, Sparkles } from 'lucide-react';
 import { Button } from '../../ui/Button';
 import { CycleAutomationSettingsCard } from '../CycleAutomationSettingsCard';
 import { NotificationListenerCard } from './NotificationListenerCard';
+import { AndroidWidgetsCard } from './AndroidWidgetsCard';
 import type { AndroidRelease } from '../../../lib/androidRelease';
 import { dashboardService } from '../../../services/api/dashboardService';
 import { parseFinancialRuleDetails } from '../../../lib/auditContracts';
@@ -132,6 +133,11 @@ export const SettingsAutomationSection: React.FC<SettingsAutomationSectionProps>
         user={user}
         token={token}
         latestAndroidRelease={latestAndroidRelease}
+        onDataChange={onDataChange}
+        showToast={showToast}
+      />
+
+      <AndroidWidgetsCard
         onDataChange={onDataChange}
         showToast={showToast}
       />

@@ -245,6 +245,7 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
 
   useEffect(() => {
     const handleSetTab = (e: any) => {
+      delete (window as any).__truespendPendingWidgetAction;
       setActiveTab(e.detail);
     };
     const handleOpenAccountsSection = (e: any) => {
@@ -260,6 +261,7 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
       setIsNotificationCenterOpen((prev) => !prev);
     };
     const handleOpenQuickTransaction = (e: any) => {
+      delete (window as any).__truespendPendingWidgetAction;
       const txType = e?.detail === 'Income' || e?.detail === 'Transfer' ? e.detail : 'Expense';
       setQuickTxModalType(txType);
     };
@@ -320,6 +322,13 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
     window.addEventListener('truespend:tier-changed', handleTierChanged);
     window.addEventListener('truespend:toast', handleToast);
     window.addEventListener('keydown', handleKeyDown);
+
+    void import('../lib/androidWidgets')
+      .then(({ consumeBufferedWidgetAction, dispatchWidgetAction }) => {
+        const pending = consumeBufferedWidgetAction();
+        if (pending) dispatchWidgetAction(pending);
+      })
+      .catch(() => {});
     return () => {
       window.removeEventListener('truespend:setTab', handleSetTab);
       window.removeEventListener('truespend:openAccountsSection', handleOpenAccountsSection);

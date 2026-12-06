@@ -38,6 +38,58 @@
                 <action android:name="android.service.notification.NotificationListenerService" />
             </intent-filter>
         </service>
+
+        <receiver
+            android:name=".widget.DailyPulseWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_daily_pulse_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_daily_pulse_info" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.WealthCashflowWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_wealth_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_wealth_cashflow_info" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.SpendInsightsWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_spend_insights_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_spend_insights_info" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.QuickGlanceWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_quick_glance_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_quick_glance_info" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.WidgetActionReceiver"
+            android:exported="false" />
     </application>
     <queries>
         <intent>

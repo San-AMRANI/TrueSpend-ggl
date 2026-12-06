@@ -212,6 +212,11 @@ export async function initCapacitorBridge(): Promise<void> {
   } catch {}
 
   try {
+    const { initAndroidWidgetsBridge } = await import('./androidWidgets');
+    await initAndroidWidgetsBridge();
+  } catch {}
+
+  try {
     await SplashScreen.hide();
   } catch {}
 

@@ -4,4 +4,12 @@
     <string name="title_activity_main">TrueSpend</string>
     <string name="package_name">com.truespend.app</string>
     <string name="custom_url_scheme">com.truespend.app</string>
+    <string name="widget_daily_pulse_name">Daily Safe-to-Spend &amp; Pulse</string>
+    <string name="widget_daily_pulse_desc">Daily allowance remaining, spending meter, health score, payday countdown, and 1-tap logging.</string>
+    <string name="widget_wealth_name">Balances &amp; Cashflow</string>
+    <string name="widget_wealth_desc">Total liquidity across Bank, Cash, and Savings plus cycle income, expenses, and net cashflow.</string>
+    <string name="widget_spend_insights_name">Spending Insights &amp; Activity</string>
+    <string name="widget_spend_insights_desc">Top category burn, active budget bars, upcoming bill alert, and latest transactions.</string>
+    <string name="widget_quick_glance_name">Quick Glance</string>
+    <string name="widget_quick_glance_desc">Compact 2x2 tile showing today's safe balance, health score, and quick expense shortcut.</string>
 </resources>

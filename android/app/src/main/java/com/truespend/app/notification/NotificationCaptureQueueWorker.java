@@ -1,6 +1,7 @@
 package com.truespend.app.notification;
 
 import android.content.Context;
+import com.truespend.app.widget.WidgetRefreshWorker;
 import android.content.SharedPreferences;
 import android.text.TextUtils;
 
@@ -33,7 +34,6 @@ public class NotificationCaptureQueueWorker extends Worker {
     private static final String DEFAULT_API_BASE_URL = "https://true-spend-ggl.vercel.app";
     private static final String PRIMARY_INGEST_PATH = "/api/transactions/from-bank-notification";
     private static final String FALLBACK_INGEST_PATH = "/api/notifications/ingest";
-    private static final Object TOKEN_REFRESH_LOCK = new Object();
 
     private static final class IngestResult {
         final int code;
@@ -240,6 +240,7 @@ public class NotificationCaptureQueueWorker extends Worker {
         updateAndEmit(db, eventId, status, errorCode, transactionId);
 
         if ("SUCCEEDED".equals(status)) {
+            WidgetRefreshWorker.enqueueImmediateRefresh(getApplicationContext());
             if (db.markEventNotifiedIfNeeded(eventId)) {
                 BankCaptureNotifier.notifySuccess(
                     getApplicationContext(),
@@ -370,40 +371,8 @@ public class NotificationCaptureQueueWorker extends Worker {
     }
 
     private String refreshAccessTokenLocked(OkHttpClient client, String baseUrl, String failedAccessToken,
-                                            SharedPreferences secureSession) throws IOException {
-        synchronized (TOKEN_REFRESH_LOCK) {
-            String latestAccess = secureSession.getString("accessToken", "");
-            if (!TextUtils.isEmpty(latestAccess) && !latestAccess.equals(failedAccessToken)) {
-                return latestAccess;
-            }
-            String currentRefresh = secureSession.getString("refreshToken", "");
-            if (TextUtils.isEmpty(currentRefresh)) {
-                return "";
-            }
-            JSONObject body = new JSONObject();
-            try { body.put("refreshToken", currentRefresh); } catch (Exception ignored) {}
-            Request request = new Request.Builder()
-                .url(baseUrl + "/api/auth/refresh")
-                .post(RequestBody.create(body.toString(), JSON))
-                .header("X-Client-Platform", "capacitor")
-                .build();
-            try (Response response = client.newCall(request).execute()) {
-                if (!response.isSuccessful() || response.body() == null) return "";
-                JSONObject data = new JSONObject(response.body().string());
-                String access = data.optString("accessToken");
-                if (TextUtils.isEmpty(access)) access = data.optString("token");
-                String rotatedRefresh = data.optString("refreshToken");
-                SharedPreferences.Editor editor = secureSession.edit();
-                if (!TextUtils.isEmpty(access)) editor.putString("accessToken", access);
-                if (!TextUtils.isEmpty(rotatedRefresh)) editor.putString("refreshToken", rotatedRefresh);
-                editor.commit();
-                if (!TextUtils.isEmpty(access)) {
-                    NotificationCapturePlugin.emitSessionRefreshed(access, rotatedRefresh);
-                }
-                return access;
-            } catch (Exception error) {
-                return "";
-            }
-        }
+                                            SharedPreferences secureSession) {
+        return SecureSessionStore.refreshAccessTokenLocked(client, baseUrl, failedAccessToken, secureSession);
     }
+
 }

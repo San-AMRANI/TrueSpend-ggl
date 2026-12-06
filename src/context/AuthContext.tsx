@@ -76,6 +76,9 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
     setUser(null);
     setOnboarding(null);
     syncNativeAuthSession({}).catch(() => {});
+    void import('../lib/androidWidgets')
+      .then(({ clearAndroidWidgetsSnapshot }) => clearAndroidWidgetsSnapshot())
+      .catch(() => {});
   }, []);
 
   useEffect(() => {

@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="widget_surface">#FFFFFF</color>
+    <color name="widget_surface_border">#E2E8F0</color>
+    <color name="widget_inner_surface">#F4F7FB</color>
+    <color name="widget_inner_border">#E2E8F0</color>
+    <color name="widget_text_primary">#0F172A</color>
+    <color name="widget_text_secondary">#475569</color>
+    <color name="widget_text_muted">#64748B</color>
+    <color name="widget_divider">#E2E8F0</color>
+    <color name="widget_track_bg">#E2E8F0</color>
+    <color name="widget_emerald">#059669</color>
+    <color name="widget_emerald_bg">#ECFDF5</color>
+    <color name="widget_amber">#D97706</color>
+    <color name="widget_amber_bg">#FFFBEB</color>
+    <color name="widget_rose">#E11D48</color>
+    <color name="widget_rose_bg">#FFF1F2</color>
+    <color name="widget_indigo">#4F46E5</color>
+    <color name="widget_indigo_bg">#EEF2FF</color>
+    <color name="widget_btn_primary_bg">#0F172A</color>
+    <color name="widget_btn_primary_fg">#FFFFFF</color>
+    <color name="widget_btn_subtle_bg">#F1F5F9</color>
+    <color name="widget_btn_subtle_fg">#0F172A</color>
+</resources>

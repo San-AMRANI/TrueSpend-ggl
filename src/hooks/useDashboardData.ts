@@ -1146,6 +1146,23 @@ export function useDashboardData(token: string | null, experienceTier?: Experien
     });
   }, [goals, kpis?.accounts]);
 
+  useEffect(() => {
+    if (loading || !kpis || !token) return;
+    const ownerUserId = String(userSettings?.userId || userSettings?.id || '');
+    void import('../lib/androidWidgets')
+      .then(({ syncAndroidWidgetsSnapshot }) =>
+        syncAndroidWidgetsSnapshot({
+          kpis,
+          transactions,
+          budgets,
+          payrolls,
+          currency: userSettings?.baseCurrency || 'MAD',
+          ownerUserId,
+        })
+      )
+      .catch(() => {});
+  }, [loading, token, kpis, transactions, budgets, payrolls, userSettings]);
+
   return {
     kpis,
     transactions,
