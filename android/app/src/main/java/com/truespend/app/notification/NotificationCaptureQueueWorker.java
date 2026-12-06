@@ -5,26 +5,19 @@ import android.content.SharedPreferences;
 import android.text.TextUtils;
 
 import androidx.annotation.NonNull;
-import androidx.security.crypto.EncryptedSharedPreferences;
-import androidx.security.crypto.MasterKey;
 import androidx.work.Constraints;
+import androidx.work.Data;
 import androidx.work.ExistingWorkPolicy;
 import androidx.work.NetworkType;
 import androidx.work.OneTimeWorkRequest;
 import androidx.work.WorkManager;
 import androidx.work.Worker;
 import androidx.work.WorkerParameters;
-import androidx.work.Data;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.IOException;
-import java.text.SimpleDateFormat;
-import java.util.ArrayList;
-import java.util.Date;
-import java.util.Locale;
-import java.util.TimeZone;
 import java.util.concurrent.TimeUnit;
 
 import okhttp3.MediaType;
@@ -35,6 +28,7 @@ import okhttp3.Response;
 
 public class NotificationCaptureQueueWorker extends Worker {
     public static final String UNIQUE_PREFIX = "truespend-notification-";
+    private static final int MAX_ATTEMPTS = 8;
     private static final MediaType JSON = MediaType.parse("application/json; charset=utf-8");
     private static final String DEFAULT_API_BASE_URL = "https://true-spend-ggl.vercel.app";
     private static final String PRIMARY_INGEST_PATH = "/api/transactions/from-bank-notification";
@@ -55,6 +49,10 @@ public class NotificationCaptureQueueWorker extends Worker {
     }
 
     public static void enqueueEvent(Context context, String eventId) {
+        enqueueEvent(context, eventId, false);
+    }
+
+    public static void enqueueEvent(Context context, String eventId, boolean replaceExisting) {
         Constraints constraints = new Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
             .build();
@@ -64,17 +62,27 @@ public class NotificationCaptureQueueWorker extends Worker {
             .setInputData(new Data.Builder().putString("eventId", eventId).build())
             .addTag(UNIQUE_PREFIX + "event")
             .build();
-        WorkManager.getInstance(context).enqueueUniqueWork(UNIQUE_PREFIX + eventId,
-            ExistingWorkPolicy.KEEP, request);
+        WorkManager.getInstance(context).enqueueUniqueWork(
+            UNIQUE_PREFIX + eventId,
+            replaceExisting ? ExistingWorkPolicy.REPLACE : ExistingWorkPolicy.KEEP,
+            request
+        );
     }
 
     public static void enqueueDrain(Context context) {
+        enqueueDrain(context, false);
+    }
+
+    public static void enqueueDrain(Context context, boolean replacePendingEvents) {
         Constraints constraints = new Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
             .build();
         OneTimeWorkRequest request = new OneTimeWorkRequest.Builder(NotificationCaptureQueueWorker.class)
             .setConstraints(constraints)
-            .setInputData(new Data.Builder().putString("drain", "true").build())
+            .setInputData(new Data.Builder()
+                .putString("drain", "true")
+                .putBoolean("replacePendingEvents", replacePendingEvents)
+                .build())
             .addTag(UNIQUE_PREFIX + "drain")
             .build();
         WorkManager.getInstance(context).enqueueUniqueWork(UNIQUE_PREFIX + "drain",
@@ -86,13 +94,14 @@ public class NotificationCaptureQueueWorker extends Worker {
     public Result doWork() {
         NotificationCaptureDatabase db = NotificationCaptureDatabase.getInstance(getApplicationContext());
         if (getInputData().getBoolean("drain", false) || getInputData().getString("drain") != null) {
-            db.claimStaleProcessingEvents(120_000L);
+            boolean replaceEvents = getInputData().getBoolean("replacePendingEvents", false);
+            db.claimStaleProcessingEvents(60_000L);
             JSONArray history = db.getEventHistory(200, 0);
             for (int i = 0; i < history.length(); i++) {
                 JSONObject event = history.optJSONObject(i);
                 String status = event == null ? "" : event.optString("status");
                 if ("PENDING".equals(status) || "RETRYABLE_FAILED".equals(status)) {
-                    enqueueEvent(getApplicationContext(), event.optString("eventId"));
+                    enqueueEvent(getApplicationContext(), event.optString("eventId"), replaceEvents);
                 }
             }
             return Result.success();
@@ -106,12 +115,12 @@ public class NotificationCaptureQueueWorker extends Worker {
         String ownerId = event.optString("ownerUserId");
         String activeOwner = db.getActiveOwnerUserId();
         if (TextUtils.isEmpty(ownerId) || !ownerId.equals(activeOwner)) {
-            updateAndNotify(db, eventId, "PERMANENT_FAILED", "ACCOUNT_MISMATCH", null);
+            finalizeAndNotify(db, event, "PERMANENT_FAILED", "ACCOUNT_MISMATCH", null, null);
             return Result.success();
         }
 
         try {
-            SharedPreferences session = getSecureSession();
+            SharedPreferences session = SecureSessionStore.open(getApplicationContext());
             String accessToken = session.getString("accessToken", "");
             String refreshToken = session.getString("refreshToken", "");
             String apiBaseUrl = session.getString("apiBaseUrl", "");
@@ -119,7 +128,7 @@ public class NotificationCaptureQueueWorker extends Worker {
             String normalizedBaseUrl = apiBaseUrl.replaceAll("/+$", "");
 
             if (TextUtils.isEmpty(accessToken) && TextUtils.isEmpty(refreshToken)) {
-                updateAndNotify(db, eventId, "PERMANENT_FAILED", "SIGN_IN_REQUIRED", null);
+                finalizeAndNotify(db, event, "PERMANENT_FAILED", "SIGN_IN_REQUIRED", null, null);
                 return Result.success();
             }
 
@@ -128,12 +137,11 @@ public class NotificationCaptureQueueWorker extends Worker {
                 .readTimeout(45, TimeUnit.SECONDS)
                 .build();
 
-            // Only refresh before sending if we have no cached access token at all.
             if (TextUtils.isEmpty(accessToken)) {
                 accessToken = refreshAccessTokenLocked(client, normalizedBaseUrl, "", session);
             }
             if (TextUtils.isEmpty(accessToken)) {
-                updateAndNotify(db, eventId, "PERMANENT_FAILED", "AUTH_REQUIRED", null);
+                finalizeAndNotify(db, event, "PERMANENT_FAILED", "AUTH_REQUIRED", null, null);
                 return Result.success();
             }
 
@@ -171,7 +179,7 @@ public class NotificationCaptureQueueWorker extends Worker {
 
             if (code >= 200 && code < 300) {
                 if ("ignored".equalsIgnoreCase(serverStatus)) {
-                    updateAndNotify(db, eventId, "PERMANENT_FAILED", "IGNORED", transactionId);
+                    finalizeAndNotify(db, event, "PERMANENT_FAILED", "IGNORED", transactionId, data);
                 } else {
                     if (!TextUtils.isEmpty(transactionId) && !data.optBoolean("cleanNotes", false)) {
                         polishLegacyServerNotes(
@@ -182,34 +190,77 @@ public class NotificationCaptureQueueWorker extends Worker {
                             data.optJSONObject("proposal")
                         );
                     }
-                    updateAndNotify(db, eventId, "SUCCEEDED", null, transactionId);
+                    finalizeAndNotify(db, event, "SUCCEEDED", null, transactionId, data);
                 }
                 return Result.success();
             }
             if (code == 401 || code == 403) {
-                updateAndNotify(db, eventId, "PERMANENT_FAILED", "AUTH_REQUIRED", null);
+                finalizeAndNotify(db, event, "PERMANENT_FAILED", "AUTH_REQUIRED", null, data);
                 return Result.success();
             }
             if (code == 422) {
-                updateAndNotify(db, eventId, "PERMANENT_FAILED", "NO_AMOUNT_DETECTED", null);
+                finalizeAndNotify(db, event, "PERMANENT_FAILED", "NO_AMOUNT_DETECTED", null, data);
                 return Result.success();
             }
             if (code == 429) {
-                updateAndNotify(db, eventId, "RETRYABLE_FAILED", "RATE_LIMITED", null);
-                return db.getAttemptCount(eventId) >= 8 ? Result.success() : Result.retry();
+                return handleRetryableFailure(db, event, "RATE_LIMITED");
             }
             if (code >= 400 && code < 500) {
-                updateAndNotify(db, eventId, "PERMANENT_FAILED", "HTTP_" + code, null);
+                finalizeAndNotify(db, event, "PERMANENT_FAILED", "HTTP_" + code, null, data);
                 return Result.success();
             }
-            updateAndNotify(db, eventId, "RETRYABLE_FAILED", "HTTP_" + code, null);
-            return db.getAttemptCount(eventId) >= 8 ? Result.success() : Result.retry();
+            return handleRetryableFailure(db, event, "HTTP_" + code);
         } catch (IOException error) {
-            updateAndNotify(db, eventId, "RETRYABLE_FAILED", "NETWORK_ERROR", null);
-            return db.getAttemptCount(eventId) >= 8 ? Result.success() : Result.retry();
+            return handleRetryableFailure(db, event, "NETWORK_ERROR");
         } catch (Exception error) {
-            updateAndNotify(db, eventId, "RETRYABLE_FAILED", "WORKER_ERROR", null);
-            return db.getAttemptCount(eventId) >= 8 ? Result.success() : Result.retry();
+            return handleRetryableFailure(db, event, "WORKER_ERROR");
+        }
+    }
+
+    private Result handleRetryableFailure(NotificationCaptureDatabase db, JSONObject event, String baseErrorCode) {
+        String eventId = event.optString("eventId");
+        int attempts = db.getAttemptCount(eventId);
+        if (attempts >= MAX_ATTEMPTS) {
+            finalizeAndNotify(db, event, "PERMANENT_FAILED", baseErrorCode + "_MAX_RETRIES", null, null);
+            return Result.success();
+        }
+        updateAndEmit(db, eventId, "RETRYABLE_FAILED", baseErrorCode, null);
+        return Result.retry();
+    }
+
+    private void finalizeAndNotify(
+        NotificationCaptureDatabase db,
+        JSONObject event,
+        String status,
+        String errorCode,
+        String transactionId,
+        JSONObject serverResponse
+    ) {
+        String eventId = event.optString("eventId");
+        updateAndEmit(db, eventId, status, errorCode, transactionId);
+
+        if ("SUCCEEDED".equals(status)) {
+            if (db.markEventNotifiedIfNeeded(eventId)) {
+                BankCaptureNotifier.notifySuccess(
+                    getApplicationContext(),
+                    eventId,
+                    event.optString("appLabel"),
+                    event.optString("title"),
+                    event.optString("text"),
+                    serverResponse
+                );
+            }
+        } else if ("PERMANENT_FAILED".equals(status)) {
+            if (db.markEventNotifiedIfNeeded(eventId)) {
+                BankCaptureNotifier.notifyFailure(
+                    getApplicationContext(),
+                    eventId,
+                    event.optString("appLabel"),
+                    event.optString("title"),
+                    event.optString("text"),
+                    errorCode
+                );
+            }
         }
     }
 
@@ -309,26 +360,13 @@ public class NotificationCaptureQueueWorker extends Worker {
         }
     }
 
-    private void updateAndNotify(NotificationCaptureDatabase db, String eventId, String status,
+    private void updateAndEmit(NotificationCaptureDatabase db, String eventId, String status,
                                  String errorCode, String transactionId) {
         db.updateEventStatus(eventId, status, errorCode, transactionId);
         JSONObject updated = db.getEvent(eventId);
         if (updated != null) {
             NotificationCapturePlugin.emitNotificationCaptured(updated);
         }
-    }
-
-    private SharedPreferences getSecureSession() throws Exception {
-        MasterKey masterKey = new MasterKey.Builder(getApplicationContext())
-            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-            .build();
-        return EncryptedSharedPreferences.create(
-            getApplicationContext(),
-            "truespend_notification_secure",
-            masterKey,
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-        );
     }
 
     private String refreshAccessTokenLocked(OkHttpClient client, String baseUrl, String failedAccessToken,

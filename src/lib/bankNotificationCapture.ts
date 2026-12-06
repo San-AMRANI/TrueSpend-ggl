@@ -1,5 +1,9 @@
 import { Capacitor, registerPlugin } from '@capacitor/core';
-import { setApiAccessToken, setStoredNativeRefreshToken } from '../services/api/apiClient';
+import {
+  setApiAccessToken,
+  setNativeSessionReader,
+  setStoredNativeRefreshToken,
+} from '../services/api/apiClient';
 
 export interface NotificationRule {
   id: string;
@@ -10,6 +14,7 @@ export interface NotificationRule {
   keywordMode: 'ANY' | 'ALL';
   matchFields: ('TITLE' | 'TEXT')[];
   caseSensitive: boolean;
+  captureAll?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -35,10 +40,24 @@ export interface CapturedNotificationEvent {
   serverTransactionId?: string | null;
 }
 
+export interface NativeNotificationPermissionStatus {
+  granted: boolean;
+  listenerConnected: boolean;
+  postNotificationsGranted?: boolean;
+  statusNotificationsEnabled?: boolean;
+}
+
+export interface NativeAuthSessionSnapshot {
+  ownerUserId?: string;
+  accessToken?: string;
+  refreshToken?: string;
+  apiBaseUrl?: string;
+}
+
 interface NotificationCapturePlugin {
   isSupported(): Promise<{ supported: boolean }>;
-  isAccessGranted(): Promise<{ granted: boolean; listenerConnected: boolean }>;
-  getPermissionStatus(): Promise<{ granted: boolean; listenerConnected: boolean }>;
+  isAccessGranted(): Promise<NativeNotificationPermissionStatus>;
+  getPermissionStatus(): Promise<NativeNotificationPermissionStatus>;
   openNotificationAccessSettings(): Promise<void>;
   openAccessSettings(): Promise<void>;
   getInstalledApps(): Promise<{ apps?: InstalledNotificationApp[] } | InstalledNotificationApp[]>;
@@ -48,12 +67,20 @@ interface NotificationCapturePlugin {
   setRuleEnabled(options: { ruleId: string; enabled: boolean }): Promise<void>;
   setAutomationEnabled(options: { enabled: boolean }): Promise<{ enabled: boolean }>;
   getAutomationStatus(): Promise<{ enabled: boolean }>;
+  setStatusNotificationsEnabled(options: {
+    enabled: boolean;
+  }): Promise<{ enabled: boolean; postNotificationsGranted?: boolean }>;
+  getStatusNotificationsEnabled(): Promise<{
+    enabled: boolean;
+    postNotificationsGranted?: boolean;
+  }>;
   setNativeSession(options: {
     ownerUserId?: string;
     accessToken?: string;
     refreshToken?: string;
     apiBaseUrl?: string;
   }): Promise<void>;
+  getNativeSession(): Promise<NativeAuthSessionSnapshot>;
   getQueueSummary(): Promise<{
     pending: number;
     processing: number;
@@ -81,6 +108,17 @@ interface NotificationCapturePlugin {
 const NotificationCapture = registerPlugin<NotificationCapturePlugin>('NotificationCapture');
 
 let listenersInitialized = false;
+
+export async function getNativeAuthSession(): Promise<NativeAuthSessionSnapshot | null> {
+  if (!Capacitor.isNativePlatform()) return null;
+  try {
+    return await NotificationCapture.getNativeSession();
+  } catch {
+    return null;
+  }
+}
+
+setNativeSessionReader(getNativeAuthSession);
 
 export async function initBankNotificationCapture(): Promise<void> {
   if (!Capacitor.isNativePlatform() || listenersInitialized) return;
@@ -153,6 +191,10 @@ export const bankNotificationCapture = {
   setAutomationEnabled: (enabled: boolean) =>
     NotificationCapture.setAutomationEnabled({ enabled }),
   getAutomationStatus: () => NotificationCapture.getAutomationStatus(),
+  setStatusNotificationsEnabled: (enabled: boolean) =>
+    NotificationCapture.setStatusNotificationsEnabled({ enabled }),
+  getStatusNotificationsEnabled: () => NotificationCapture.getStatusNotificationsEnabled(),
+  getNativeSession: getNativeAuthSession,
   getQueueSummary: () => NotificationCapture.getQueueSummary(),
   getEventHistory: (limit = 50, offset = 0) =>
     NotificationCapture.getEventHistory({ limit, offset }).then((result) => result.events || []),

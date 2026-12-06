@@ -48,4 +48,22 @@ public class NotificationRuleMatcherTest {
         assertTrue(textOnly.matches("Bank alert", "150 MAD"));
         assertFalse(textOnly.matches("150 MAD", "Bank alert"));
     }
+
+    @Test
+    public void ignoresAccentsAndNonBreakingSpacesInCaseInsensitiveMode() {
+        NotificationCaptureDatabase.Rule rule = new NotificationCaptureDatabase.Rule(
+            "rule-7", true, "com.example.bank", "Bank",
+            new String[]{"Débit", "Reçu"}, "ANY", false);
+        assertTrue(rule.matches("Notification", "Operation debit par carte 120 MAD"));
+        assertTrue(rule.matches("Alerte", "Virement\u00A0recu de 5 000 MAD"));
+    }
+
+    @Test
+    public void wildcardMatchesAnyNonEmptyNotification() {
+        NotificationCaptureDatabase.Rule wildcard = new NotificationCaptureDatabase.Rule(
+            "rule-8", true, "com.example.bank", "Bank",
+            new String[]{"*"}, "ANY", false);
+        assertTrue(wildcard.matches("CIH Mobile", "Paiement 50 DH chez Marjane"));
+        assertFalse(wildcard.matches("", "   "));
+    }
 }

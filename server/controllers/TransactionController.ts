@@ -70,7 +70,15 @@ export class TransactionController {
 
       if (idempotencyKey) {
         const existing = await db
-          .select({ id: transactions.id })
+          .select({
+            id: transactions.id,
+            amount: transactions.amount,
+            nativeAmount: transactions.nativeAmount,
+            currency: transactions.currency,
+            type: transactions.type,
+            category: transactions.category,
+            notes: transactions.notes,
+          })
           .from(transactions)
           .where(and(
             eq(transactions.userId, req.dbUser.id),
@@ -78,10 +86,21 @@ export class TransactionController {
           ))
           .limit(1);
         if (existing.length > 0) {
+          const tx = existing[0];
+          const numericAmount = Number(tx.nativeAmount ?? tx.amount);
           res.json({
             eventId: idempotencyKey,
             status: 'duplicate',
-            transactionId: existing[0].id,
+            transactionId: tx.id,
+            notes: tx.notes || '',
+            cleanNotes: true,
+            proposal: {
+              amount: Number.isFinite(numericAmount) ? numericAmount : null,
+              currency: tx.currency || 'MAD',
+              type: tx.type === 'Income' ? 'Income' : 'Expense',
+              category: tx.category || '⚠️ Unexpected',
+              notes: tx.notes || '',
+            },
           });
           return;
         }
@@ -124,7 +143,14 @@ export class TransactionController {
       });
     } catch (e: any) {
       console.error(e);
-      res.status(400).json({ error: e.message || 'Unable to ingest bank notification' });
+      const msg = String(e?.message || '');
+      const code = String(e?.code || '');
+      const isTransientDbOrNetwork =
+        /ECONN|ETIMEDOUT|EAI_AGAIN|timeout|deadlock|connection|terminat|pool/i.test(msg) ||
+        ['53300', '57P01', '40P01', '40001', '08006', '08003'].includes(code);
+      res.status(isTransientDbOrNetwork ? 500 : 400).json({
+        error: msg || 'Unable to ingest bank notification',
+      });
     }
   }
 }

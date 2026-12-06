@@ -2,7 +2,6 @@ package com.truespend.app.notification;
 
 import android.content.ContentValues;
 import android.content.Context;
-import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteOpenHelper;
@@ -11,16 +10,15 @@ import android.text.TextUtils;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.text.Normalizer;
 import java.text.SimpleDateFormat;
-import java.util.Date;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 
 public class NotificationCaptureDatabase extends SQLiteOpenHelper {
+    private static final int DB_VERSION = 2;
     private static NotificationCaptureDatabase instance;
     private final Context appContext;
 
@@ -30,7 +28,7 @@ public class NotificationCaptureDatabase extends SQLiteOpenHelper {
     }
 
     private NotificationCaptureDatabase(Context context) {
-        super(context, "truespend_notification_capture.db", null, 1);
+        super(context, "truespend_notification_capture.db", null, DB_VERSION);
         appContext = context;
     }
 
@@ -45,13 +43,21 @@ public class NotificationCaptureDatabase extends SQLiteOpenHelper {
             "event_id TEXT PRIMARY KEY, owner_user_id TEXT NOT NULL, rule_ids_json TEXT NOT NULL, " +
             "package_name TEXT NOT NULL, app_label TEXT NOT NULL, title TEXT NOT NULL, text TEXT NOT NULL, " +
             "received_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'PENDING', attempt_count INTEGER NOT NULL DEFAULT 0, " +
-            "last_error_code TEXT, server_transaction_id TEXT, updated_at TEXT NOT NULL)");
+            "last_error_code TEXT, server_transaction_id TEXT, notified INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL)");
         db.execSQL("CREATE INDEX idx_rules_package ON rules(enabled, package_name)");
         db.execSQL("CREATE INDEX idx_events_status ON events(status)");
     }
 
     @Override
-    public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {}
+    public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
+        if (oldVersion < 2) {
+            try {
+                db.execSQL("ALTER TABLE events ADD COLUMN notified INTEGER NOT NULL DEFAULT 0");
+            } catch (Exception ignored) {
+                // Column may already exist on upgraded builds.
+            }
+        }
+    }
 
     public static class Rule {
         public final String id;
@@ -104,36 +110,71 @@ public class NotificationCaptureDatabase extends SQLiteOpenHelper {
                 builder.append(text);
             }
             String combined = builder.toString();
-            String normalized = Normalizer.normalize(combined, Normalizer.Form.NFKC);
-            if (!caseSensitive) normalized = normalized.toLowerCase(Locale.ROOT);
+            String normalized = normalizeForMatch(combined, caseSensitive);
+            if (normalized.isEmpty()) return false;
             if (keywords == null || keywords.length == 0) return false;
+
             if ("ALL".equalsIgnoreCase(keywordMode)) {
                 for (String keyword : keywords) {
                     if (keyword == null) return false;
-                    String needle = Normalizer.normalize(keyword.trim(), Normalizer.Form.NFKC);
-                    if (!caseSensitive) needle = needle.toLowerCase(Locale.ROOT);
+                    String trimmed = keyword.trim();
+                    if ("*".equals(trimmed)) continue;
+                    String needle = normalizeForMatch(trimmed, caseSensitive);
                     if (needle.isEmpty() || !normalized.contains(needle)) return false;
                 }
                 return true;
             }
+
             for (String keyword : keywords) {
                 if (keyword == null) continue;
-                String needle = Normalizer.normalize(keyword.trim(), Normalizer.Form.NFKC);
-                if (!caseSensitive) needle = needle.toLowerCase(Locale.ROOT);
+                String trimmed = keyword.trim();
+                if ("*".equals(trimmed)) return true;
+                String needle = normalizeForMatch(trimmed, caseSensitive);
                 if (!needle.isEmpty() && normalized.contains(needle)) return true;
             }
             return false;
+        }
+
+        private static String normalizeForMatch(String input, boolean caseSensitive) {
+            if (input == null) return "";
+            String cleaned = input
+                .replace('\u00A0', ' ')
+                .replace('\u2007', ' ')
+                .replace('\u202F', ' ')
+                .replace("\u200B", "")
+                .replace("\uFEFF", "");
+            if (caseSensitive) {
+                return Normalizer.normalize(cleaned, Normalizer.Form.NFKC)
+                    .replaceAll("\\s+", " ")
+                    .trim();
+            }
+            String decomposed = Normalizer.normalize(cleaned, Normalizer.Form.NFD);
+            String strippedAccents = decomposed.replaceAll("\\p{M}+", "");
+            return Normalizer.normalize(strippedAccents, Normalizer.Form.NFKC)
+                .toLowerCase(Locale.ROOT)
+                .replaceAll("\\s+", " ")
+                .trim();
         }
     }
 
     public void setActiveOwnerUserId(String ownerUserId) {
         appContext.getSharedPreferences("truespend_notification_auth", Context.MODE_PRIVATE)
-            .edit().putString("owner_user_id", ownerUserId == null ? "" : ownerUserId).apply();
+            .edit().putString("owner_user_id", ownerUserId == null ? "" : ownerUserId.trim()).commit();
     }
 
     public String getActiveOwnerUserId() {
-        return appContext.getSharedPreferences("truespend_notification_auth", Context.MODE_PRIVATE)
+        String owner = appContext.getSharedPreferences("truespend_notification_auth", Context.MODE_PRIVATE)
             .getString("owner_user_id", "");
+        if (owner == null) owner = "";
+        owner = owner.trim();
+        if (owner.isEmpty()) {
+            String recovered = SecureSessionStore.readOwnerUserIdSafely(appContext);
+            if (!recovered.isEmpty()) {
+                setActiveOwnerUserId(recovered);
+                return recovered;
+            }
+        }
+        return owner;
     }
 
     public List<Rule> getEnabledRulesForPackage(String packageName) {
@@ -142,8 +183,8 @@ public class NotificationCaptureDatabase extends SQLiteOpenHelper {
         if (TextUtils.isEmpty(owner) || TextUtils.isEmpty(packageName)) return output;
         try (Cursor cursor = getReadableDatabase().rawQuery(
             "SELECT id, package_name, app_label, keywords_json, keyword_mode, match_fields_json, case_sensitive " +
-            "FROM rules WHERE enabled=1 AND owner_user_id=? AND package_name=?",
-            new String[]{owner, packageName})) {
+            "FROM rules WHERE enabled=1 AND owner_user_id=? AND LOWER(package_name)=LOWER(?)",
+            new String[]{owner, packageName.trim()})) {
             while (cursor.moveToNext()) {
                 String[] keywords = jsonStringArray(cursor.getString(3));
                 String[] matchFields = jsonStringArray(cursor.getString(5));
@@ -161,11 +202,16 @@ public class NotificationCaptureDatabase extends SQLiteOpenHelper {
             String appLabel = rule.optString("appLabel").trim();
             String mode = "ALL".equalsIgnoreCase(rule.optString("keywordMode")) ? "ALL" : "ANY";
             JSONArray keywordArray = rule.optJSONArray("keywords");
-            if (TextUtils.isEmpty(id) || TextUtils.isEmpty(packageName) || keywordArray == null) return false;
+            if (TextUtils.isEmpty(id) || TextUtils.isEmpty(packageName)) return false;
             JSONArray cleanKeywords = new JSONArray();
-            for (int i = 0; i < keywordArray.length(); i++) {
-                String keyword = Normalizer.normalize(keywordArray.optString(i).trim(), Normalizer.Form.NFKC);
-                if (!keyword.isEmpty()) cleanKeywords.put(keyword);
+            if (keywordArray != null) {
+                for (int i = 0; i < keywordArray.length(); i++) {
+                    String keyword = Normalizer.normalize(keywordArray.optString(i).trim(), Normalizer.Form.NFKC);
+                    if (!keyword.isEmpty()) cleanKeywords.put(keyword);
+                }
+            }
+            if (cleanKeywords.length() == 0 && rule.optBoolean("captureAll", false)) {
+                cleanKeywords.put("*");
             }
             if (cleanKeywords.length() == 0) return false;
             JSONArray requestedFields = rule.optJSONArray("matchFields");
@@ -261,6 +307,7 @@ public class NotificationCaptureDatabase extends SQLiteOpenHelper {
         values.put("received_at", receivedAt);
         values.put("status", "PENDING");
         values.put("attempt_count", 0);
+        values.put("notified", 0);
         values.put("updated_at", now);
         return getWritableDatabase().insert("events", null, values) != -1;
     }
@@ -303,6 +350,14 @@ public class NotificationCaptureDatabase extends SQLiteOpenHelper {
         values.put("updated_at", isoNow());
         return getWritableDatabase().update("events", values, "event_id=? AND status=?",
             new String[]{eventId, status}) == 1;
+    }
+
+    public synchronized boolean markEventNotifiedIfNeeded(String eventId) {
+        ContentValues values = new ContentValues();
+        values.put("notified", 1);
+        values.put("updated_at", isoNow());
+        return getWritableDatabase().update("events", values, "event_id=? AND notified=0",
+            new String[]{eventId}) == 1;
     }
 
     public int getAttemptCount(String eventId) {
@@ -377,6 +432,7 @@ public class NotificationCaptureDatabase extends SQLiteOpenHelper {
         ContentValues values = new ContentValues();
         values.put("status", "PENDING");
         values.put("attempt_count", 0);
+        values.put("notified", 0);
         values.putNull("last_error_code");
         values.put("updated_at", isoNow());
         getWritableDatabase().update("events", values,

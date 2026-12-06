@@ -5,6 +5,21 @@ const TAB_SESSION_STORAGE_KEY = 'truespend_tab_session';
 
 let inMemoryAccessToken: string | null = null;
 let refreshInFlight: Promise<RefreshSessionOutcome> | null = null;
+let nativeSessionReader: (() => Promise<{
+  ownerUserId?: string;
+  accessToken?: string;
+  refreshToken?: string;
+} | null>) | null = null;
+
+export function setNativeSessionReader(
+  reader: () => Promise<{
+    ownerUserId?: string;
+    accessToken?: string;
+    refreshToken?: string;
+  } | null>
+) {
+  nativeSessionReader = reader;
+}
 
 export interface RefreshSessionOutcome {
   status: 'ok' | 'rejected' | 'transient_error';
@@ -102,7 +117,21 @@ export async function refreshAccessSession(): Promise<RefreshSessionOutcome> {
 
   refreshInFlight = (async (): Promise<RefreshSessionOutcome> => {
     try {
-      const nativeRefresh = getStoredNativeRefreshToken();
+      let nativeRefresh = getStoredNativeRefreshToken();
+      if (isNativePlatform() && nativeSessionReader) {
+        const nativeSnap = await nativeSessionReader().catch(() => null);
+        if (nativeSnap?.refreshToken && nativeSnap.refreshToken !== nativeRefresh) {
+          nativeRefresh = nativeSnap.refreshToken;
+          setStoredNativeRefreshToken(nativeRefresh);
+        }
+        if (nativeSnap?.accessToken && nativeSnap.accessToken !== inMemoryAccessToken) {
+          const expMs = getJwtExpirationMs(nativeSnap.accessToken);
+          if (expMs && expMs > Date.now() + 60_000) {
+            setApiAccessToken(nativeSnap.accessToken);
+            return { status: 'ok', token: nativeSnap.accessToken };
+          }
+        }
+      }
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
       };

@@ -12,6 +12,7 @@ import {
   Smartphone,
   Trash2,
 } from 'lucide-react';
+import { LocalNotifications } from '@capacitor/local-notifications';
 import { Button } from '../../ui/Button';
 import {
   getCapacitorApiBaseUrl,
@@ -49,6 +50,9 @@ export const NotificationListenerCard: React.FC<NotificationListenerCardProps> =
   const [bankNotificationAccess, setBankNotificationAccess] = useState(false);
   const [listenerConnected, setListenerConnected] = useState(false);
   const [notificationAutomationEnabled, setNotificationAutomationEnabled] = useState(true);
+  const [postNotificationsGranted, setPostNotificationsGranted] = useState(true);
+  const [statusNotificationsEnabled, setStatusNotificationsEnabled] = useState(true);
+  const [captureAllAlerts, setCaptureAllAlerts] = useState(false);
   const [bankNotificationSelectedApp, setBankNotificationSelectedApp] = useState('');
   const [bankNotificationManualPackage, setBankNotificationManualPackage] = useState('');
   const [appFilterQuery, setAppFilterQuery] = useState('');
@@ -88,6 +92,8 @@ export const NotificationListenerCard: React.FC<NotificationListenerCardProps> =
         .then((result) => {
           setBankNotificationAccess(Boolean(result.granted));
           setListenerConnected(Boolean(result.listenerConnected));
+          setPostNotificationsGranted(result.postNotificationsGranted !== false);
+          setStatusNotificationsEnabled(result.statusNotificationsEnabled !== false);
         })
         .catch(() => {
           setBankNotificationAccess(false);
@@ -184,6 +190,33 @@ export const NotificationListenerCard: React.FC<NotificationListenerCardProps> =
     }
   };
 
+  const handleToggleStatusNotifications = async () => {
+    const next = !statusNotificationsEnabled;
+    try {
+      if (next && !postNotificationsGranted) {
+        const perm = await LocalNotifications.requestPermissions();
+        const grantedNow = perm?.display === 'granted';
+        setPostNotificationsGranted(grantedNow);
+        if (!grantedNow) {
+          setStatusNotice('Allow notifications in Android App Settings to receive phone confirmation alerts.');
+          return;
+        }
+      }
+      const res = await bankNotificationCapture.setStatusNotificationsEnabled(next);
+      setStatusNotificationsEnabled(Boolean(res.enabled));
+      if (typeof res.postNotificationsGranted === 'boolean') {
+        setPostNotificationsGranted(res.postNotificationsGranted);
+      }
+      const msg = res.enabled
+        ? 'Phone confirmation alerts enabled for bank notifications.'
+        : 'Phone confirmation alerts paused.';
+      setStatusNotice(msg);
+      showToast(msg);
+    } catch (error) {
+      setStatusNotice(error instanceof Error ? error.message : 'Could not update phone alert setting.');
+    }
+  };
+
   const handleToggleMasterCapture = async () => {
     const next = !notificationAutomationEnabled;
     try {
@@ -242,8 +275,9 @@ export const NotificationListenerCard: React.FC<NotificationListenerCardProps> =
       setStatusNotice('Enter a valid Android package name, such as com.attijariwafabank.lbankalik.');
       return;
     }
-    if (keywords.length === 0) {
-      setStatusNotice('Enter at least one trigger keyword (e.g. Paiement, Virement, MAD).');
+    const effectiveKeywords = captureAllAlerts ? ['*'] : keywords;
+    if (effectiveKeywords.length === 0) {
+      setStatusNotice('Enter at least one trigger keyword (e.g. Paiement, Virement, MAD) or enable Capture All Alerts.');
       return;
     }
 
@@ -255,10 +289,11 @@ export const NotificationListenerCard: React.FC<NotificationListenerCardProps> =
         enabled: true,
         packageName,
         appLabel,
-        keywords,
-        keywordMode: bankNotificationMode,
+        keywords: effectiveKeywords,
+        keywordMode: captureAllAlerts ? 'ANY' : bankNotificationMode,
         matchFields: ['TITLE', 'TEXT'],
         caseSensitive: false,
+        captureAll: captureAllAlerts,
         createdAt: now,
         updatedAt: now,
       });
@@ -266,6 +301,7 @@ export const NotificationListenerCard: React.FC<NotificationListenerCardProps> =
       setBankNotificationSelectedApp('');
       setBankNotificationManualPackage('');
       setBankNotificationKeywords('');
+      setCaptureAllAlerts(false);
       setStatusNotice(`Listener rule saved for ${appLabel}.`);
       showToast(`Saved listener rule for ${appLabel}.`);
     } catch (error) {
@@ -330,6 +366,20 @@ export const NotificationListenerCard: React.FC<NotificationListenerCardProps> =
                 }
               >
                 Capture {notificationAutomationEnabled ? 'Active' : 'Paused'}
+              </span>
+              <span aria-hidden="true" className="text-gray-300 dark:text-gray-700">·</span>
+              <span
+                className={
+                  statusNotificationsEnabled && postNotificationsGranted
+                    ? 'text-emerald-600 dark:text-emerald-400 font-medium'
+                    : 'text-amber-600 dark:text-amber-400 font-medium'
+                }
+              >
+                {!postNotificationsGranted
+                  ? 'Phone Alerts Blocked'
+                  : statusNotificationsEnabled
+                  ? 'Phone Alerts On'
+                  : 'Phone Alerts Off'}
               </span>
               <span aria-hidden="true" className="text-gray-300 dark:text-gray-700">·</span>
               <span className="text-gray-500 dark:text-gray-400">
@@ -491,6 +541,20 @@ export const NotificationListenerCard: React.FC<NotificationListenerCardProps> =
                 type="button"
                 size="sm"
                 variant="outline"
+                onClick={handleToggleStatusNotifications}
+                className="h-11 sm:h-9 text-xs whitespace-nowrap gap-1.5 justify-center"
+              >
+                <BellRing className="h-3.5 w-3.5 shrink-0" />
+                {!postNotificationsGranted
+                  ? 'Allow Phone Alerts'
+                  : statusNotificationsEnabled
+                  ? 'Phone Alerts: On'
+                  : 'Phone Alerts: Off'}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
                 onClick={async () => {
                   await bankNotificationCapture.retryPendingEvents();
                   setNotificationQueue(await bankNotificationCapture.getQueueSummary());
@@ -608,37 +672,51 @@ export const NotificationListenerCard: React.FC<NotificationListenerCardProps> =
                 )}
               </div>
 
-              {/* Keywords Input + Quick Presets */}
-              <div className="space-y-1.5 sm:col-span-2">
-                <label
-                  htmlFor="notif-listener-keywords"
-                  className="block text-xs font-medium text-gray-700 dark:text-gray-300"
-                >
-                  Trigger Keywords (comma-separated)
-                </label>
+              {/* Keywords Input + Capture All Switch + Quick Presets */}
+              <div className="space-y-2 sm:col-span-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label
+                    htmlFor="notif-listener-keywords"
+                    className="block text-xs font-medium text-gray-700 dark:text-gray-300"
+                  >
+                    Trigger Keywords (comma-separated, accent-insensitive)
+                  </label>
+                  <label className="inline-flex items-center gap-2 text-xs text-gray-700 dark:text-gray-300 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={captureAllAlerts}
+                      onChange={(e) => setCaptureAllAlerts(e.target.checked)}
+                      className="h-4 w-4 rounded border-gray-300 text-indigo-600 focus:ring-indigo-500"
+                    />
+                    <span>Capture every notification from this app (*)</span>
+                  </label>
+                </div>
                 <input
                   id="notif-listener-keywords"
                   type="text"
-                  value={bankNotificationKeywords}
+                  disabled={captureAllAlerts}
+                  value={captureAllAlerts ? '* (All notifications from selected app)' : bankNotificationKeywords}
                   onChange={(e) => setBankNotificationKeywords(e.target.value)}
                   placeholder="Paiement, Virement, MAD, Débit"
-                  className="w-full h-11 sm:h-9 px-3 text-xs rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-900 dark:text-white placeholder:text-gray-400"
+                  className="w-full h-11 sm:h-9 px-3 text-xs rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-900 dark:text-white placeholder:text-gray-400 disabled:opacity-60"
                 />
-                <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                  <span className="text-[11px] text-gray-500 dark:text-gray-400 mr-1">
-                    Quick add:
-                  </span>
-                  {PRESET_KEYWORDS.map((kw) => (
-                    <button
-                      key={kw}
-                      type="button"
-                      onClick={() => handleAppendKeyword(kw)}
-                      className="min-h-[32px] sm:min-h-[28px] px-2.5 py-1 text-[11px] font-medium rounded-md border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors cursor-pointer whitespace-nowrap"
-                    >
-                      + {kw}
-                    </button>
-                  ))}
-                </div>
+                {!captureAllAlerts && (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                    <span className="text-[11px] text-gray-500 dark:text-gray-400 mr-1">
+                      Quick add:
+                    </span>
+                    {PRESET_KEYWORDS.map((kw) => (
+                      <button
+                        key={kw}
+                        type="button"
+                        onClick={() => handleAppendKeyword(kw)}
+                        className="min-h-[32px] sm:min-h-[28px] px-2.5 py-1 text-[11px] font-medium rounded-md border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        + {kw}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
 
               {/* Match Mode Segmented Control & Save CTA */}
@@ -732,7 +810,7 @@ export const NotificationListenerCard: React.FC<NotificationListenerCardProps> =
                         {rule.packageName}
                       </p>
                       <p className="text-xs text-gray-600 dark:text-gray-300">
-                        Keywords: {(Array.isArray(rule.keywords) ? rule.keywords : []).join(', ')}
+                        Keywords: {Array.isArray(rule.keywords) && rule.keywords.includes('*') ? 'All notifications (*)' : (Array.isArray(rule.keywords) ? rule.keywords : []).join(', ')}
                       </p>
                     </div>
                     <div className="flex items-center gap-2 shrink-0">

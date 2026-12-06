@@ -9,7 +9,7 @@ import {
   loadTabSessionCache,
 } from '../services/api/apiClient';
 import { getApiUrl, isNativePlatform } from '../lib/capacitorBridge';
-import { syncNativeAuthSession } from '../lib/bankNotificationCapture';
+import { getNativeAuthSession, syncNativeAuthSession } from '../lib/bankNotificationCapture';
 import type { ExperienceTier, OnboardingState, User } from '../types';
 
 const SESSION_HINT_KEY = 'truespend_has_session';
@@ -118,6 +118,12 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
           return;
         }
 
+        if (isNativePlatform()) {
+          const nativeSnap = await getNativeAuthSession().catch(() => null);
+          if (nativeSnap?.refreshToken && nativeSnap.refreshToken !== getStoredNativeRefreshToken()) {
+            setStoredNativeRefreshToken(nativeSnap.refreshToken);
+          }
+        }
         const hasHint =
           (typeof localStorage !== 'undefined' && localStorage.getItem(SESSION_HINT_KEY) === '1') ||
           Boolean(getStoredNativeRefreshToken());
@@ -158,7 +164,8 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
           setUser(detail.user);
           saveTabSessionCache(detail.token, detail.user);
         }
-        const ownerUserId = detail.user?.id || detail.user?.uid;
+        const cachedUser = detail.user || loadTabSessionCache()?.user;
+        const ownerUserId = cachedUser?.id || cachedUser?.uid;
         if (ownerUserId && !detail.fromNative) {
           syncNativeAuthSession({
             ownerUserId,

@@ -101,3 +101,34 @@ test('formatCleanBankNotificationNotes produces concise notes without package or
     'Starbucks'
   );
 });
+
+test('fallbackParse ignores account balance (Solde) when transaction amount is also present', () => {
+  const after = fallbackParse('Paiement par carte de 85,00 MAD chez Marjane. Nouveau solde: 12 450,00 MAD');
+  assert.equal(after.amount, 85);
+  assert.equal(after.currency, 'MAD');
+  assert.equal(after.type, 'Expense');
+  assert.equal(after.merchant, 'Marjane');
+
+  const before = fallbackParse('Solde: 12 450,00 MAD\nAchat par carte de -140,50 DH chez Carrefour');
+  assert.equal(before.amount, 140.5);
+  assert.equal(before.currency, 'MAD');
+  assert.equal(before.type, 'Expense');
+  assert.equal(before.merchant, 'Carrefour');
+});
+
+test('fallbackParse rejects uncompleted OTP verification code alerts', () => {
+  const otp = fallbackParse('CIH Bank: Votre code OTP de validation est 482910. Ne partagez pas ce code.');
+  assert.equal(otp.amount, null);
+});
+
+test('fallbackParse parses card refunds as Income and supports currency-less transaction phrases', () => {
+  const refund = fallbackParse('Carte bancaire ****4512: Remboursement de 150,00 MAD chez Amazon');
+  assert.equal(refund.amount, 150);
+  assert.equal(refund.type, 'Income');
+  assert.equal(refund.category, '📥 Income');
+
+  const noCurr = fallbackParse('Paiement par carte de 220,50 chez Acima');
+  assert.equal(noCurr.amount, 220.5);
+  assert.equal(noCurr.currency, 'MAD');
+  assert.equal(noCurr.type, 'Expense');
+});

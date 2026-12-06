@@ -5,16 +5,14 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
-import android.os.Build;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.drawable.Drawable;
+import android.net.Uri;
+import android.os.Build;
 import android.provider.Settings;
 import android.text.TextUtils;
 import android.util.Base64;
-
-import androidx.security.crypto.EncryptedSharedPreferences;
-import androidx.security.crypto.MasterKey;
 
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
@@ -43,7 +41,9 @@ public class NotificationCapturePlugin extends Plugin {
     @Override
     public void load() {
         instance = this;
-        NotificationCaptureDatabase.getInstance(getContext()).claimStaleProcessingEvents(120_000L);
+        BankCaptureNotifier.ensureChannel(getContext());
+        ensureListenerConnectedIfGranted();
+        NotificationCaptureDatabase.getInstance(getContext()).claimStaleProcessingEvents(60_000L);
         NotificationCaptureQueueWorker.enqueueDrain(getContext());
     }
 
@@ -86,18 +86,31 @@ public class NotificationCapturePlugin extends Plugin {
         call.resolve(permissionStatus());
     }
 
-    private JSObject permissionStatus() {
+    private boolean isListenerAccessEnabled() {
         String enabled = Settings.Secure.getString(
             getContext().getContentResolver(), "enabled_notification_listeners");
         ComponentName listener = new ComponentName(getContext(), BankNotificationListenerService.class);
         String flattened = listener.flattenToString();
         String packageAndClass = listener.getPackageName() + "/" + listener.getClassName();
-        boolean granted = enabled != null && (
-            enabled.contains(flattened)
-                || enabled.contains(packageAndClass));
+        return enabled != null && (enabled.contains(flattened) || enabled.contains(packageAndClass));
+    }
+
+    private void ensureListenerConnectedIfGranted() {
+        if (isListenerAccessEnabled() && !BankNotificationListenerService.isConnected()) {
+            BankNotificationListenerService.requestRebindCompat(getContext());
+        }
+    }
+
+    private JSObject permissionStatus() {
+        boolean granted = isListenerAccessEnabled();
+        if (granted && !BankNotificationListenerService.isConnected()) {
+            BankNotificationListenerService.requestRebindCompat(getContext());
+        }
         JSObject result = new JSObject();
         result.put("granted", granted);
         result.put("listenerConnected", granted && BankNotificationListenerService.isConnected());
+        result.put("postNotificationsGranted", BankCaptureNotifier.canPostNotifications(getContext()));
+        result.put("statusNotificationsEnabled", BankCaptureNotifier.isEnabled(getContext()));
         return result;
     }
 
@@ -129,31 +142,16 @@ public class NotificationCapturePlugin extends Plugin {
         APP_LIST_EXECUTOR.execute(() -> {
             try {
                 PackageManager pm = getContext().getPackageManager();
-                List<JSObject> apps = new ArrayList<>();
                 java.util.LinkedHashMap<String, JSObject> appByPackage = new java.util.LinkedHashMap<>();
+
                 Intent launcher = new Intent(Intent.ACTION_MAIN);
                 launcher.addCategory(Intent.CATEGORY_LAUNCHER);
-                List<ResolveInfo> resolved;
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    resolved = pm.queryIntentActivities(launcher,
-                        PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_ALL));
-                } else {
-                    resolved = pm.queryIntentActivities(launcher,
-                        PackageManager.MATCH_ALL);
-                }
-                for (ResolveInfo info : resolved) {
-                    if (info.activityInfo == null) continue;
-                    String packageName = info.activityInfo.packageName;
-                    if (packageName.equals(getContext().getPackageName())) continue;
-                    if (appByPackage.containsKey(packageName)) continue;
-                    CharSequence label = info.loadLabel(pm);
-                    JSObject app = new JSObject();
-                    app.put("packageName", packageName);
-                    app.put("appName", label == null ? packageName : label.toString());
-                    app.put("icon", drawableToBase64(info.loadIcon(pm)));
-                    appByPackage.put(packageName, app);
-                }
-                apps.addAll(appByPackage.values());
+                collectResolvedApps(pm, launcher, appByPackage);
+
+                Intent smsIntent = new Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:"));
+                collectResolvedApps(pm, smsIntent, appByPackage);
+
+                List<JSObject> apps = new ArrayList<>(appByPackage.values());
                 Collections.sort(apps, Comparator.comparing(
                     app -> app.getString("appName").toLowerCase(java.util.Locale.ROOT)));
                 JSArray output = new JSArray();
@@ -161,12 +159,35 @@ public class NotificationCapturePlugin extends Plugin {
                 JSObject result = new JSObject();
                 result.put("apps", output);
                 result.put("count", output.length());
-                result.put("queryType", "launcher");
+                result.put("queryType", "launcher+messaging");
                 call.resolve(result);
             } catch (Exception error) {
-                call.reject("Unable to read installed launcher apps.", error);
+                call.reject("Unable to read installed apps.", error);
             }
         });
+    }
+
+    private void collectResolvedApps(PackageManager pm, Intent intent,
+                                     java.util.LinkedHashMap<String, JSObject> appByPackage) {
+        List<ResolveInfo> resolved;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            resolved = pm.queryIntentActivities(intent,
+                PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_ALL));
+        } else {
+            resolved = pm.queryIntentActivities(intent, PackageManager.MATCH_ALL);
+        }
+        for (ResolveInfo info : resolved) {
+            if (info.activityInfo == null) continue;
+            String packageName = info.activityInfo.packageName;
+            if (TextUtils.isEmpty(packageName) || packageName.equals(getContext().getPackageName())) continue;
+            if (appByPackage.containsKey(packageName)) continue;
+            CharSequence label = info.loadLabel(pm);
+            JSObject app = new JSObject();
+            app.put("packageName", packageName);
+            app.put("appName", label == null ? packageName : label.toString());
+            app.put("icon", drawableToBase64(info.loadIcon(pm)));
+            appByPackage.put(packageName, app);
+        }
     }
 
     private String drawableToBase64(Drawable drawable) {
@@ -204,9 +225,10 @@ public class NotificationCapturePlugin extends Plugin {
             rule.put("packageName", packageName);
             boolean saved = NotificationCaptureDatabase.getInstance(getContext()).saveRule(rule);
             if (!saved) {
-                call.reject("Could not save the rule. Enter a package and at least one keyword, and make sure you are signed in.");
+                call.reject("Could not save the rule. Enter a package and at least one keyword (or * for all alerts), and make sure you are signed in.");
                 return;
             }
+            ensureListenerConnectedIfGranted();
             JSObject result = new JSObject();
             result.put("rule", rule);
             call.resolve(result);
@@ -247,7 +269,10 @@ public class NotificationCapturePlugin extends Plugin {
         JSObject result = new JSObject();
         result.put("enabled", enabled);
         call.resolve(result);
-        if (enabled) NotificationCaptureQueueWorker.enqueueDrain(getContext());
+        if (enabled) {
+            ensureListenerConnectedIfGranted();
+            NotificationCaptureQueueWorker.enqueueDrain(getContext());
+        }
     }
 
     @PluginMethod
@@ -260,25 +285,36 @@ public class NotificationCapturePlugin extends Plugin {
     }
 
     @PluginMethod
+    public void setStatusNotificationsEnabled(PluginCall call) {
+        boolean enabled = call.getBoolean("enabled", true);
+        BankCaptureNotifier.ensureChannel(getContext());
+        BankCaptureNotifier.setEnabled(getContext(), enabled);
+        JSObject result = new JSObject();
+        result.put("enabled", enabled);
+        result.put("postNotificationsGranted", BankCaptureNotifier.canPostNotifications(getContext()));
+        call.resolve(result);
+    }
+
+    @PluginMethod
+    public void getStatusNotificationsEnabled(PluginCall call) {
+        JSObject result = new JSObject();
+        result.put("enabled", BankCaptureNotifier.isEnabled(getContext()));
+        result.put("postNotificationsGranted", BankCaptureNotifier.canPostNotifications(getContext()));
+        call.resolve(result);
+    }
+
+    @PluginMethod
     public void setNativeSession(PluginCall call) {
         try {
             String ownerUserId = call.getString("ownerUserId");
             String accessToken = call.getString("accessToken");
             String refreshToken = call.getString("refreshToken");
             String apiBaseUrl = call.getString("apiBaseUrl");
-            MasterKey masterKey = new MasterKey.Builder(getContext())
-                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build();
-            SharedPreferences secure = EncryptedSharedPreferences.create(
-                getContext(), "truespend_notification_secure", masterKey,
-                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM);
+            SharedPreferences secure = SecureSessionStore.open(getContext());
             SharedPreferences.Editor editor = secure.edit();
             if (TextUtils.isEmpty(ownerUserId)) {
                 editor.clear();
                 NotificationCaptureDatabase.getInstance(getContext()).setActiveOwnerUserId("");
-                getContext().getSharedPreferences(BankNotificationListenerService.PREFS_NAME,
-                    android.content.Context.MODE_PRIVATE).edit()
-                    .putBoolean("automation_enabled", false).apply();
             } else {
                 editor.putString("ownerUserId", ownerUserId);
                 if (!TextUtils.isEmpty(accessToken)) editor.putString("accessToken", accessToken);
@@ -291,12 +327,28 @@ public class NotificationCapturePlugin extends Plugin {
                 SharedPreferences prefs = getContext().getSharedPreferences(
                     BankNotificationListenerService.PREFS_NAME, android.content.Context.MODE_PRIVATE);
                 if (prefs.getBoolean("automation_enabled", true)) {
+                    ensureListenerConnectedIfGranted();
                     NotificationCaptureQueueWorker.enqueueDrain(getContext());
                 }
             }
             call.resolve();
         } catch (Exception error) {
             call.reject("Unable to store native notification session.", error);
+        }
+    }
+
+    @PluginMethod
+    public void getNativeSession(PluginCall call) {
+        try {
+            SharedPreferences secure = SecureSessionStore.open(getContext());
+            JSObject result = new JSObject();
+            result.put("ownerUserId", secure.getString("ownerUserId", ""));
+            result.put("accessToken", secure.getString("accessToken", ""));
+            result.put("refreshToken", secure.getString("refreshToken", ""));
+            result.put("apiBaseUrl", secure.getString("apiBaseUrl", ""));
+            call.resolve(result);
+        } catch (Exception error) {
+            call.reject("Unable to read native notification session.", error);
         }
     }
 
@@ -326,7 +378,7 @@ public class NotificationCapturePlugin extends Plugin {
     public void retryPendingEvents(PluginCall call) {
         NotificationCaptureDatabase db = NotificationCaptureDatabase.getInstance(getContext());
         db.retryEligibleEvents();
-        NotificationCaptureQueueWorker.enqueueDrain(getContext());
+        NotificationCaptureQueueWorker.enqueueDrain(getContext(), true);
         call.resolve();
     }
 
