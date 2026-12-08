@@ -67,6 +67,10 @@ import {
   AI_MODEL_CHANGED_EVENT,
 } from '../lib/aiModels';
 import { prepareImageForAiUpload, formatImageBytes } from '../lib/imageUpload';
+import {
+  parseStructuredAiContent,
+  looksLikeStructuredAiJson,
+} from '../lib/chatJsonParser';
 import type { AiActionImpactSimulation } from '../types';
 import { getApiUrl } from '../lib/capacitorBridge';
 import { LiveVoiceSessionModal } from './chat/LiveVoiceSessionModal';
@@ -108,8 +112,8 @@ function normalizeMarkdownTables(raw: string): string {
 
 const MARKDOWN_COMPONENTS = {
   table: ({ children, ...props }: any) => (
-    <div className="my-3 w-full overflow-x-auto rounded-xl border border-gray-200 dark:border-gray-700 bg-white/95 dark:bg-gray-900/90 shadow-2xs">
-      <table className="w-full border-collapse text-left text-xs sm:text-sm" {...props}>
+    <div className="my-3 w-full max-w-full overflow-x-auto ts-scrollbar touch-pan-x rounded-xl border border-gray-200 dark:border-gray-700 bg-white/95 dark:bg-gray-900/90 shadow-2xs">
+      <table className="w-full min-w-max border-collapse text-left text-xs sm:text-sm" {...props}>
         {children}
       </table>
     </div>
@@ -141,9 +145,37 @@ const MARKDOWN_COMPONENTS = {
     </th>
   ),
   td: ({ children, ...props }: any) => (
-    <td className="px-3.5 py-2.5 text-gray-800 dark:text-gray-200 align-top" {...props}>
+    <td className="px-3.5 py-2.5 text-gray-800 dark:text-gray-200 align-top whitespace-nowrap sm:whitespace-normal" {...props}>
       {children}
     </td>
+  ),
+  pre: ({ children, ...props }: any) => (
+    <pre
+      className="my-2.5 w-full max-w-full overflow-x-auto ts-scrollbar touch-pan-x rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-100/80 dark:bg-gray-900 p-3 text-xs leading-relaxed font-mono text-gray-800 dark:text-gray-200"
+      {...props}
+    >
+      {children}
+    </pre>
+  ),
+  code: ({ className, children, ...props }: any) => {
+    const isBlock = Boolean(className && className.includes('language-'));
+    return (
+      <code
+        className={
+          isBlock
+            ? `${className} whitespace-pre font-mono`
+            : 'break-words [overflow-wrap:anywhere] rounded bg-gray-100 dark:bg-gray-800 px-1 py-0.5 text-[0.85em] font-mono'
+        }
+        {...props}
+      >
+        {children}
+      </code>
+    );
+  },
+  a: ({ children, ...props }: any) => (
+    <a className="break-words [overflow-wrap:anywhere]" {...props}>
+      {children}
+    </a>
   ),
 };
 
@@ -495,15 +527,6 @@ function TypingDots() {
   );
 }
 
-function unescapeJsonSlice(rawSlice: string): string {
-  return rawSlice
-    .replace(/\\n/g, '\n')
-    .replace(/\\r/g, '\r')
-    .replace(/\\t/g, '\t')
-    .replace(/\\"/g, '"')
-    .replace(/\\\\/g, '\\');
-}
-
 function unwrapStructuredAiContent(
   rawContent: string,
   existingActions?: AiAction[],
@@ -513,128 +536,26 @@ function unwrapStructuredAiContent(
   actions: AiAction[];
   suggestions: string[];
 } {
-  const safeActions = Array.isArray(existingActions) ? existingActions : [];
   const safeSuggestions = Array.isArray(existingSuggestions) ? existingSuggestions : [];
-  const trimmed = String(rawContent || '')
-    .trim()
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```$/i, '')
-    .trim();
-
-  if (!trimmed.startsWith('{') || !/"reply"\s*:/.test(trimmed)) {
-    return {
-      reply: rawContent,
-      actions: safeActions,
-      suggestions: safeSuggestions,
-    };
-  }
-
-  // 1. Try direct JSON.parse
-  try {
-    const parsed = JSON.parse(trimmed);
-    if (parsed && typeof parsed === 'object' && typeof parsed.reply === 'string') {
-      const mergedActions =
-        safeActions.length > 0
-          ? safeActions
-          : Array.isArray(parsed.actions)
-          ? parsed.actions
-          : [];
-      const mergedSuggestions =
-        safeSuggestions.length > 0 && safeSuggestions !== FALLBACK_SUGGESTIONS
-          ? safeSuggestions
-          : Array.isArray(parsed.suggestions) && parsed.suggestions.length > 0
-          ? parsed.suggestions.map(String)
-          : safeSuggestions;
-
-      if (parsed.reply.trim().startsWith('{') && /"reply"\s*:/.test(parsed.reply)) {
-        return unwrapStructuredAiContent(parsed.reply, mergedActions, mergedSuggestions);
-      }
-      return {
-        reply: parsed.reply,
-        actions: mergedActions,
-        suggestions: mergedSuggestions,
-      };
-    }
-  } catch {}
-
-  // 2. Structural boundary extraction for responses with unescaped inner quotes (e.g. 3.1-flash-lite-preview)
-  const replyStartMatch = trimmed.match(/"reply"\s*:\s*"/);
-  if (replyStartMatch && replyStartMatch.index !== undefined) {
-    const replyContentStart = replyStartMatch.index + replyStartMatch[0].length;
-    const afterReplyStart = trimmed.slice(replyContentStart);
-
-    const actionsBoundaryMatch = afterReplyStart.match(/"\s*,\s*"actions"\s*:\s*\[/);
-    const suggestionsBoundaryMatch = afterReplyStart.match(/"\s*,\s*"suggestions"\s*:\s*\[/);
-    const endBraceMatch = afterReplyStart.match(/"\s*\}\s*$/);
-
-    let replyEndOffset = -1;
-    let tailStartOffset = -1;
-
-    if (actionsBoundaryMatch && actionsBoundaryMatch.index !== undefined) {
-      replyEndOffset = actionsBoundaryMatch.index;
-      tailStartOffset = actionsBoundaryMatch.index + 1;
-    } else if (suggestionsBoundaryMatch && suggestionsBoundaryMatch.index !== undefined) {
-      replyEndOffset = suggestionsBoundaryMatch.index;
-      tailStartOffset = suggestionsBoundaryMatch.index + 1;
-    } else if (endBraceMatch && endBraceMatch.index !== undefined) {
-      replyEndOffset = endBraceMatch.index;
-    }
-
-    if (replyEndOffset !== -1) {
-      const extractedReply = unescapeJsonSlice(afterReplyStart.slice(0, replyEndOffset)).trim();
-      let extractedActions: AiAction[] = safeActions;
-      let extractedSuggestions: string[] = safeSuggestions;
-
-      if (tailStartOffset !== -1) {
-        const tailRaw = afterReplyStart.slice(tailStartOffset).replace(/^\s*,\s*/, '');
-        const tailJsonCandidate = `{ ${tailRaw}`;
-        try {
-          const parsedTail = JSON.parse(tailJsonCandidate);
-          if (!extractedActions.length && Array.isArray(parsedTail.actions)) {
-            extractedActions = parsedTail.actions;
-          }
-          if (Array.isArray(parsedTail.suggestions) && parsedTail.suggestions.length > 0) {
-            extractedSuggestions = parsedTail.suggestions.map(String);
-          }
-        } catch {
-          const actMatch = tailRaw.match(/"actions"\s*:\s*(\[[\s\S]*?\])(?=\s*,\s*"suggestions"|\s*\})/);
-          if (!extractedActions.length && actMatch?.[1]) {
-            try {
-              const actParsed = JSON.parse(actMatch[1]);
-              if (Array.isArray(actParsed)) extractedActions = actParsed;
-            } catch {}
-          }
-          const sugMatch = tailRaw.match(/"suggestions"\s*:\s*(\[[\s\S]*?\])\s*\}?$/);
-          if (sugMatch?.[1]) {
-            try {
-              const sugParsed = JSON.parse(sugMatch[1]);
-              if (Array.isArray(sugParsed) && sugParsed.length > 0) {
-                extractedSuggestions = sugParsed.map(String);
-              }
-            } catch {}
-          }
-        }
-      }
-
-      return {
-        reply: extractedReply,
-        actions: extractedActions,
-        suggestions: extractedSuggestions,
-      };
-    }
-  }
-
+  const parsed = parseStructuredAiContent(
+    rawContent,
+    Array.isArray(existingActions) ? existingActions : [],
+    safeSuggestions === FALLBACK_SUGGESTIONS ? [] : safeSuggestions,
+    safeSuggestions,
+  );
   return {
-    reply: rawContent,
-    actions: safeActions,
-    suggestions: safeSuggestions,
+    reply: parsed.reply,
+    actions: parsed.actions as AiAction[],
+    suggestions: parsed.suggestions,
   };
 }
 
 function sanitizeStoredMessage(m: Message): Message {
   if (!m || m.role !== 'assistant' || typeof m.content !== 'string') return m;
   const trimmed = m.content.trim();
-  if (!trimmed.startsWith('{') && !trimmed.startsWith('```')) return m;
+  if (!trimmed.startsWith('{') && !trimmed.startsWith('```') && !looksLikeStructuredAiJson(trimmed)) {
+    return m;
+  }
   const unwrapped = unwrapStructuredAiContent(m.content, m.actions, m.suggestions);
   if (unwrapped.reply === m.content) return m;
   return {
@@ -726,18 +647,18 @@ function MessageBubble({
 
       <div
         className={cn(
-          'flex gap-2',
+          'flex gap-2 min-w-0',
           isUser
-            ? 'flex-row-reverse max-w-[85%] sm:max-w-[75%]'
+            ? 'flex-row-reverse max-w-[88%] sm:max-w-[75%]'
             : 'flex-row w-full max-w-full',
         )}
       >
         <div
           className={cn(
-            'relative rounded-2xl px-4 py-3 text-sm leading-relaxed',
+            'relative min-w-0 max-w-full rounded-2xl px-4 py-3 text-sm leading-relaxed',
             isUser
               ? 'bg-indigo-600 dark:bg-indigo-700 text-white rounded-br-sm shadow-2xs'
-              : 'w-full bg-gray-50/80 dark:bg-gray-900/80 text-gray-800 dark:text-gray-100 border border-gray-200/80 dark:border-gray-800 rounded-tl-sm',
+              : 'w-full pt-4 sm:pt-3.5 bg-gray-50/80 dark:bg-gray-900/80 text-gray-800 dark:text-gray-100 border border-gray-200/80 dark:border-gray-800 rounded-tl-sm',
           )}
         >
           {msg.imageUrl && (
@@ -745,15 +666,15 @@ function MessageBubble({
               <img
                 src={msg.imageUrl}
                 alt="Uploaded receipt or document"
-                className="max-h-56 w-auto object-contain rounded-lg"
+                className="max-h-56 w-auto max-w-full object-contain rounded-lg"
               />
             </div>
           )}
 
           {isUser ? (
-            <span className="whitespace-pre-wrap break-words">{msg.content}</span>
+            <span className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{msg.content}</span>
           ) : (
-            <div className="prose prose-sm max-w-none w-full text-gray-800 dark:text-gray-200 prose-p:leading-relaxed prose-p:my-1.5 prose-pre:text-gray-800 dark:prose-pre:text-gray-200 prose-pre:bg-gray-50 dark:prose-pre:bg-gray-900 prose-strong:text-indigo-800 dark:prose-strong:text-indigo-300 prose-headings:text-indigo-900 dark:prose-headings:text-indigo-300 prose-headings:font-semibold prose-a:text-indigo-600 dark:prose-a:text-indigo-400 prose-ul:my-1.5 prose-li:my-0.5 break-words">
+            <div className="prose prose-sm max-w-none w-full min-w-0 text-gray-800 dark:text-gray-200 prose-p:leading-relaxed prose-p:my-1.5 prose-pre:max-w-full prose-pre:overflow-x-auto prose-pre:text-gray-800 dark:prose-pre:text-gray-200 prose-pre:bg-gray-50 dark:prose-pre:bg-gray-900 prose-strong:text-indigo-800 dark:prose-strong:text-indigo-300 prose-headings:text-indigo-900 dark:prose-headings:text-indigo-300 prose-headings:font-semibold prose-a:text-indigo-600 dark:prose-a:text-indigo-400 prose-ul:my-1.5 prose-li:my-0.5 break-words [overflow-wrap:anywhere]">
               <Markdown remarkPlugins={[remarkGfm]} components={MARKDOWN_COMPONENTS}>
                 {normalizeMarkdownTables(msg.content)}
               </Markdown>
@@ -802,10 +723,10 @@ function MessageBubble({
 
       {/* Action proposal panel */}
       {!isUser && msg.actions && msg.actions.length > 0 && (
-        <div className="mt-1.5 rounded-xl border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50/90 dark:bg-indigo-950/40 p-3 w-full max-w-full animate-fadeIn shadow-xs">
+        <div className="mt-1.5 rounded-xl border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50/90 dark:bg-indigo-950/40 p-3 w-full min-w-0 max-w-full animate-fadeIn shadow-xs">
           <div className="flex items-center justify-between gap-2 mb-2 pb-1.5 border-b border-indigo-200/60 dark:border-indigo-800/60">
             <span className="text-[11px] font-bold text-indigo-900 dark:text-indigo-200 flex items-center gap-1">
-              <Sparkles className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+              <Sparkles className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
               {msg.actions.length === 1
                 ? 'Proposed Financial Action'
                 : `${msg.actions.length} Proposed Actions`}
@@ -814,7 +735,7 @@ function MessageBubble({
               <button
                 type="button"
                 onClick={() => onAction(idx, true)}
-                className="rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-indigo-700 transition-colors shadow-xs flex items-center gap-1"
+                className="rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-indigo-700 transition-colors shadow-xs flex items-center gap-1 whitespace-nowrap shrink-0"
               >
                 <CheckCheck className="w-3 h-3" />
                 Approve All
@@ -822,15 +743,15 @@ function MessageBubble({
             )}
           </div>
 
-          <div className="space-y-1.5">
+          <div className="space-y-1.5 min-w-0">
             {msg.actions.map((action, actionIndex) => (
               <div
                 key={actionIndex}
-                className="flex items-start gap-2 bg-white/70 dark:bg-gray-800/60 border border-indigo-100 dark:border-indigo-900/40 rounded-lg p-2 text-[11px] text-gray-800 dark:text-gray-200"
+                className="flex items-start gap-2 min-w-0 bg-white/70 dark:bg-gray-800/60 border border-indigo-100 dark:border-indigo-900/40 rounded-lg p-2 text-[11px] text-gray-800 dark:text-gray-200"
               >
                 <span className="h-1.5 w-1.5 rounded-full bg-indigo-500 mt-1.5 flex-shrink-0" />
-                <div className="flex-1">
-                  <p className="font-medium text-gray-900 dark:text-gray-100">{action.summary}</p>
+                <div className="flex-1 min-w-0">
+                  <p className="font-medium text-gray-900 dark:text-gray-100 break-words [overflow-wrap:anywhere]">{action.summary}</p>
                 </div>
               </div>
             ))}
@@ -1631,7 +1552,7 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
     const onScroll = () => {
       const distFromBottom =
         container.scrollHeight - container.scrollTop - container.clientHeight;
-      setShowScrollBtn(distFromBottom > 100);
+      setShowScrollBtn(distFromBottom > 220);
     };
     container.addEventListener('scroll', onScroll, { passive: true });
     return () => container.removeEventListener('scroll', onScroll);
@@ -2243,24 +2164,24 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
 
       <div
         className={cn(
-          'fixed inset-0 z-[60] flex flex-col bg-white dark:bg-gray-950',
-          'sm:static sm:z-auto sm:flex-1 sm:min-h-0 sm:h-full sm:w-full sm:rounded-2xl sm:border sm:border-gray-200 sm:dark:border-gray-800 sm:overflow-hidden sm:shadow-xs',
+          'fixed inset-0 z-[60] flex flex-col min-w-0 bg-white dark:bg-gray-950',
+          'sm:static sm:z-auto sm:flex-1 sm:min-h-0 sm:min-w-0 sm:h-full sm:w-full sm:rounded-2xl sm:border sm:border-gray-200 sm:dark:border-gray-800 sm:overflow-hidden sm:shadow-xs',
         )}
       >
         {/* ─── Mobile Ordered Top Header ─────────────────────────── */}
-        <div className="sm:hidden flex items-center justify-between gap-2 px-3 py-2.5 bg-white/95 dark:bg-gray-900/95 backdrop-blur-md border-b border-gray-200/80 dark:border-gray-800 flex-shrink-0 z-30">
-          <div className="flex items-center gap-2 min-w-0 flex-1">
+        <div className="sm:hidden flex items-center justify-between gap-1.5 px-3 pt-[max(0.625rem,env(safe-area-inset-top))] pb-2 bg-white/95 dark:bg-gray-900/95 backdrop-blur-md border-b border-gray-200/80 dark:border-gray-800 flex-shrink-0 z-30">
+          <div className="flex items-center gap-1.5 min-w-0 flex-1">
             <button
               type="button"
               onClick={() => window.dispatchEvent(new CustomEvent('truespend:openSidebar'))}
               title="Open navigation menu"
-              className="p-2 -ml-1 rounded-xl text-gray-600 hover:text-gray-900 hover:bg-gray-100 dark:text-gray-300 dark:hover:text-white dark:hover:bg-gray-800 transition-colors shrink-0"
+              className="p-1.5 -ml-1 rounded-xl text-gray-600 hover:text-gray-900 hover:bg-gray-100 dark:text-gray-300 dark:hover:text-white dark:hover:bg-gray-800 transition-colors shrink-0"
             >
               <Menu className="w-5 h-5" />
             </button>
 
             <SpexAvatar
-              className="h-9 w-9 shrink-0"
+              className="h-8 w-8 shrink-0"
               animated
               clickable
               lookAtCursor
@@ -2273,7 +2194,7 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
                 setShowMobileControlsSheet(false);
                 setShowConversationsPanel((prev) => !prev);
               }}
-              className="flex items-center gap-2 min-w-0 flex-1 text-left rounded-xl py-0.5 pr-1.5 hover:bg-gray-50 dark:hover:bg-gray-800/60 transition-colors"
+              className="flex items-center gap-1 min-w-0 flex-1 text-left rounded-xl py-0.5 pr-1 hover:bg-gray-50 dark:hover:bg-gray-800/60 transition-colors"
               title="Tap to switch or manage conversations"
             >
               <div className="min-w-0 flex-1">
@@ -2307,7 +2228,7 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
               type="button"
               onClick={() => setShowLiveVoiceModal(true)}
               title="Start real-time Gemini Live voice conversation"
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-indigo-600 text-white text-[11px] font-semibold hover:bg-indigo-700 transition-colors"
+              className="inline-flex items-center gap-1 px-2 py-1.5 rounded-xl bg-indigo-600 text-white text-[11px] font-semibold hover:bg-indigo-700 transition-colors whitespace-nowrap shrink-0"
             >
               <AudioLines className="w-3.5 h-3.5 shrink-0" />
               <span>Live</span>
@@ -2317,7 +2238,7 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
               type="button"
               onClick={() => handleCreateNewConversation()}
               title="New conversation"
-              className="p-2 rounded-xl bg-indigo-50 dark:bg-indigo-950/70 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 transition-colors"
+              className="p-1.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/70 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 transition-colors shrink-0"
             >
               <Plus className="w-4 h-4" />
             </button>
@@ -2330,7 +2251,7 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
               }}
               title="Conversations history"
               className={cn(
-                'relative p-2 rounded-xl transition-colors',
+                'relative p-1.5 rounded-xl transition-colors shrink-0',
                 showConversationsPanel
                   ? 'bg-indigo-600 text-white shadow-2xs'
                   : 'text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800',
@@ -2357,7 +2278,7 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
               }}
               title="AI Context, Depth, Topics & Settings"
               className={cn(
-                'relative p-2 rounded-xl transition-colors',
+                'relative p-1.5 rounded-xl transition-colors shrink-0',
                 showMobileControlsSheet
                   ? 'bg-indigo-600 text-white shadow-2xs'
                   : 'text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800',
@@ -2365,54 +2286,55 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
             >
               <SlidersHorizontal className="w-4 h-4" />
               {(!focusScopes.includes('all') || isVoiceMode) && !showMobileControlsSheet && (
-                <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-emerald-500 ring-2 ring-white dark:ring-gray-900" />
+                <span className="absolute top-1 right-1 w-2 h-2 rounded-full bg-emerald-500 ring-2 ring-white dark:ring-gray-900" />
               )}
             </button>
           </div>
         </div>
 
-        {/* ─── Mobile Slim Status & Quick-Access Bar ─────────────── */}
-        <div className="sm:hidden flex items-center justify-between gap-1.5 px-3 py-1.5 bg-gray-50/95 dark:bg-gray-900/95 border-b border-gray-200/70 dark:border-gray-800/80 flex-shrink-0 z-20">
-          <div className="flex items-center gap-1.5 min-w-0 overflow-x-auto no-scrollbar">
-            <button
-              type="button"
-              onClick={() => {
-                setShowConversationsPanel(false);
-                setShowMobileControlsSheet((prev) => !prev);
-              }}
-              className={cn(
-                'inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold whitespace-nowrap border transition-colors',
-                focusScopes.includes('all')
-                  ? 'bg-white dark:bg-gray-800 text-gray-800 dark:text-gray-200 border-gray-200 dark:border-gray-700'
-                  : 'bg-emerald-600 text-white border-emerald-600',
-              )}
-            >
-              <SlidersHorizontal className="w-3 h-3 text-indigo-500 dark:text-indigo-400 shrink-0" />
-              <span>
-                {focusScopes.includes('all')
-                  ? '360° All Data'
-                  : focusScopes
-                      .map((s) => DATA_FOCUS_SCOPES.find((d) => d.id === s)?.shortLabel || s)
-                      .join(' + ')}
-              </span>
-            </button>
+        {/* ─── Mobile Slim Status & Quick-Access Bar (Scrollable Left/Right Without Clipping) ─── */}
+        <div
+          data-testid="mobile-chat-controls-bar"
+          className="sm:hidden flex items-center gap-1.5 px-3 py-1.5 bg-gray-50/95 dark:bg-gray-900/95 border-b border-gray-200/70 dark:border-gray-800/80 flex-shrink-0 z-20 overflow-x-auto no-scrollbar touch-pan-x"
+        >
+          <button
+            type="button"
+            onClick={() => {
+              setShowConversationsPanel(false);
+              setShowMobileControlsSheet((prev) => !prev);
+            }}
+            className={cn(
+              'inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap shrink-0 border transition-colors',
+              focusScopes.includes('all')
+                ? 'bg-white dark:bg-gray-800 text-gray-800 dark:text-gray-200 border-gray-200 dark:border-gray-700'
+                : 'bg-emerald-600 text-white border-emerald-600',
+            )}
+          >
+            <SlidersHorizontal className="w-3 h-3 text-indigo-500 dark:text-indigo-400 shrink-0" />
+            <span>
+              {focusScopes.includes('all')
+                ? '360° All Data'
+                : focusScopes
+                    .map((s) => DATA_FOCUS_SCOPES.find((d) => d.id === s)?.shortLabel || s)
+                    .join(' + ')}
+            </span>
+          </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                const order: AiResponseDepth[] = ['deep_creative', 'balanced', 'concise'];
-                const nextIdx = (order.indexOf(responseDepth) + 1) % order.length;
-                handleChangeResponseDepth(order[nextIdx]);
-              }}
-              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium bg-indigo-50/90 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200/70 dark:border-indigo-800/60 whitespace-nowrap"
-              title="Tap to cycle response depth"
-            >
-              <Sparkles className="w-3 h-3 shrink-0" />
-              <span>
-                {RESPONSE_DEPTH_OPTIONS.find((r) => r.id === responseDepth)?.shortLabel || 'Deep'}
-              </span>
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={() => {
+              const order: AiResponseDepth[] = ['deep_creative', 'balanced', 'concise'];
+              const nextIdx = (order.indexOf(responseDepth) + 1) % order.length;
+              handleChangeResponseDepth(order[nextIdx]);
+            }}
+            className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium bg-indigo-50/90 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200/70 dark:border-indigo-800/60 whitespace-nowrap shrink-0"
+            title="Tap to cycle response depth"
+          >
+            <Sparkles className="w-3 h-3 shrink-0" />
+            <span>
+              {RESPONSE_DEPTH_OPTIONS.find((r) => r.id === responseDepth)?.shortLabel || 'Deep'}
+            </span>
+          </button>
 
           <button
             type="button"
@@ -2420,12 +2342,12 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
               setShowConversationsPanel(false);
               setShowMobileControlsSheet((prev) => !prev);
             }}
-            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium bg-white dark:bg-gray-800 text-gray-600 dark:text-gray-300 border border-gray-200 dark:border-gray-700 whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium bg-white dark:bg-gray-800 text-gray-600 dark:text-gray-300 border border-gray-200 dark:border-gray-700 whitespace-nowrap shrink-0 ml-auto"
           >
             <span>{currentTopicData.label}</span>
             <ChevronDown
               className={cn(
-                'w-3 h-3 text-gray-400 transition-transform',
+                'w-3 h-3 text-gray-400 transition-transform shrink-0',
                 showMobileControlsSheet && 'rotate-180',
               )}
             />
@@ -3030,7 +2952,7 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
         </div>
 
         {/* Main body: optional threads sidebar + centered messages stream */}
-        <div className="relative flex-1 min-h-0 overflow-hidden flex">
+        <div className="relative flex-1 min-h-0 min-w-0 overflow-hidden flex">
           {showConversationsPanel && (
             <div
               className="sm:hidden fixed inset-0 bg-black/40 backdrop-blur-xs z-30 animate-fadeIn"
@@ -3040,7 +2962,7 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
 
           {showConversationsPanel && (
             <div className="fixed sm:static inset-y-0 left-0 w-[85vw] max-w-[300px] sm:w-72 flex-shrink-0 border-r border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 flex flex-col z-40 sm:z-20 shadow-2xl sm:shadow-none animate-fadeIn">
-              <div className="p-3 border-b border-gray-100 dark:border-gray-800 space-y-2.5">
+              <div className="p-3 pt-[max(0.75rem,env(safe-area-inset-top))] sm:pt-3 border-b border-gray-100 dark:border-gray-800 space-y-2.5">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-1.5">
                     <MessageSquare className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
@@ -3213,13 +3135,14 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
             </div>
           )}
 
-          <div className="relative flex-1 min-h-0 overflow-hidden flex flex-col bg-white dark:bg-gray-950">
+          <div className="relative flex-1 min-h-0 min-w-0 overflow-hidden flex flex-col bg-white dark:bg-gray-950">
             <div
               ref={messagesContainerRef}
-              className="relative z-10 flex-1 overflow-y-auto px-4 py-5 sm:px-6 sm:py-6 scroll-smooth"
-              style={{ overscrollBehavior: 'contain' }}
+              data-testid="chat-messages-scroll"
+              className="relative z-10 flex-1 min-w-0 overflow-x-auto overflow-y-auto touch-pan-x touch-pan-y ts-scrollbar px-3.5 py-4 sm:px-6 sm:py-6 scroll-smooth"
+              style={{ overscrollBehavior: 'contain', WebkitOverflowScrolling: 'touch' }}
             >
-              <div className="max-w-3xl mx-auto w-full space-y-5">
+              <div className="max-w-3xl mx-auto w-full min-w-0 space-y-5">
                 {messages
                   .filter((m) => m.role !== 'system')
                   .map((msg, idx) => (
@@ -3312,7 +3235,7 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
               <button
                 type="button"
                 onClick={() => scrollToBottom()}
-                className="absolute bottom-4 right-4 sm:right-6 z-20 rounded-full bg-gray-900 dark:bg-white text-white dark:text-gray-900 p-2 shadow-lg hover:opacity-90 transition-all animate-fadeIn"
+                className="absolute bottom-3 right-3 sm:right-6 z-20 rounded-full bg-gray-900 dark:bg-white text-white dark:text-gray-900 p-2 shadow-lg hover:opacity-90 transition-all animate-fadeIn"
                 title="Scroll to latest"
               >
                 <ChevronDown className="w-4 h-4" />
@@ -3322,12 +3245,12 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
         </div>
 
         {/* Bottom composer dock */}
-        <div className="flex-shrink-0 bg-white dark:bg-gray-950 border-t border-gray-200 dark:border-gray-800 px-3 sm:px-6 py-3 z-20">
-          <div className="max-w-3xl mx-auto w-full">
+        <div className="flex-shrink-0 bg-white dark:bg-gray-950 border-t border-gray-200 dark:border-gray-800 px-3 sm:px-6 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] z-20">
+          <div className="max-w-3xl mx-auto w-full min-w-0">
             {messages.filter((m) => m.role !== 'system').length > 1 &&
               activeSuggestions.length > 0 &&
               !isLoading && (
-                <div className="flex gap-2 pb-2.5 overflow-x-auto no-scrollbar">
+                <div className="flex gap-2 pb-2.5 overflow-x-auto no-scrollbar touch-pan-x">
                   {activeSuggestions.slice(0, 3).map((prompt) => {
                     const cleanLabel = prompt.replace(/^[\p{Emoji}\uFE0F\u200D]+\s*/u, '');
                     return (

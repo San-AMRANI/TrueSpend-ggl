@@ -123,6 +123,8 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
   const [rules, setRules] = useState<FinancialRuleItem[]>([]);
   const [ruleLogs, setRuleLogs] = useState<FinancialRuleLogItem[]>([]);
+  const [rulesLoading, setRulesLoading] = useState(false);
+  const [rulesError, setRulesError] = useState<string | null>(null);
   const [outboxItems, setOutboxItems] = useState<OfflineOutboxItem[]>(() => getOfflineOutbox());
 
   const { user, token, signOut, refreshUserProfile, switchExperienceTier } = useAuth();
@@ -216,15 +218,24 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     }
   }, []);
 
+  const loadFinancialRules = React.useCallback(async () => {
+    if (!token || !isAdvanced) return;
+    setRulesLoading(true);
+    setRulesError(null);
+    try {
+      const res = await dashboardService.getFinancialRules(token);
+      setRules(Array.isArray(res?.rules) ? res.rules : []);
+      setRuleLogs(Array.isArray(res?.logs) ? res.logs : []);
+    } catch (err: any) {
+      setRulesError(err?.message || 'Could not load your saved financial rules.');
+    } finally {
+      setRulesLoading(false);
+    }
+  }, [token, isAdvanced]);
+
   useEffect(() => {
     if (token && isAdvanced) {
-      dashboardService
-        .getFinancialRules(token)
-        .then((res) => {
-          setRules(res.rules || []);
-          setRuleLogs(res.logs || []);
-        })
-        .catch(() => {});
+      void loadFinancialRules();
     }
     if (token) {
       loadSecurityData();
@@ -233,7 +244,13 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     const onOutboxUpdate = () => refreshOutboxState();
     window.addEventListener('truespend:outbox-updated', onOutboxUpdate);
     return () => window.removeEventListener('truespend:outbox-updated', onOutboxUpdate);
-  }, [token, isAdvanced, loadSecurityData, refreshOutboxState]);
+  }, [token, isAdvanced, loadFinancialRules, loadSecurityData, refreshOutboxState]);
+
+  useEffect(() => {
+    if (activeSection === 'automation' && token && isAdvanced && rulesError) {
+      void loadFinancialRules();
+    }
+  }, [activeSection, token, isAdvanced, rulesError, loadFinancialRules]);
 
   useEffect(() => {
     let active = true;
@@ -882,6 +899,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   rules={rules}
                   setRules={setRules}
                   ruleLogs={ruleLogs}
+                  rulesLoading={rulesLoading}
+                  rulesError={rulesError}
+                  onRetryLoadRules={loadFinancialRules}
                   showToast={showToast}
                 />
               )}

@@ -272,3 +272,87 @@ export function normalizeJournalAuditSummary(raw: any): JournalAuditSummary {
     recentEntries,
   };
 }
+
+export type FinancialRuleConditionField =
+  | 'minAmount'
+  | 'counterparty'
+  | 'category'
+  | 'thresholdMad'
+  | 'pacePercent'
+  | 'withinDays';
+
+const NUMERIC_RULE_FIELDS: ReadonlySet<FinancialRuleConditionField> = new Set([
+  'minAmount',
+  'thresholdMad',
+  'pacePercent',
+  'withinDays',
+]);
+
+export function buildFinancialRulePayload(input: {
+  name: string;
+  triggerType: string;
+  condField: FinancialRuleConditionField;
+  condVal: string;
+  actionType: string;
+  cooldownHours?: number;
+}):
+  | {
+      ok: true;
+      payload: {
+        name: string;
+        triggerType: string;
+        conditions: Record<string, unknown>;
+        actionType: string;
+        actionPayload: Record<string, unknown>;
+        approvalPolicy: 'notify_only' | 'draft_for_approval';
+      };
+    }
+  | { ok: false; error: string } {
+  const cleanName = String(input.name || '').trim();
+  if (!cleanName) {
+    return { ok: false, error: 'Please enter a Rule Name before saving.' };
+  }
+
+  const cleanVal = String(input.condVal || '').trim();
+  if (!cleanVal) {
+    return { ok: false, error: 'Please enter a condition value (for example, 1000 or Uber).' };
+  }
+
+  const isNumericField = NUMERIC_RULE_FIELDS.has(input.condField);
+  let parsedConditionValue: number | string = cleanVal;
+  if (isNumericField) {
+    const normalizedNum = Number(cleanVal.replace(/,/g, ''));
+    if (!Number.isFinite(normalizedNum) || normalizedNum < 0) {
+      return {
+        ok: false,
+        error: 'Please enter a valid non-negative number for this numeric condition.',
+      };
+    }
+    parsedConditionValue = normalizedNum;
+  }
+
+  const cooldown =
+    typeof input.cooldownHours === 'number' && Number.isFinite(input.cooldownHours)
+      ? Math.max(0, input.cooldownHours)
+      : 24;
+
+  return {
+    ok: true,
+    payload: {
+      name: cleanName,
+      triggerType: input.triggerType,
+      conditions: {
+        cooldownHours: cooldown,
+        [input.condField]: parsedConditionValue,
+      },
+      actionType: input.actionType,
+      actionPayload:
+        input.actionType === 'prepare_allocation'
+          ? { percent: 20, target: 'Savings' }
+          : { amount: 500 },
+      approvalPolicy:
+        input.actionType === 'send_notification' ? 'notify_only' : 'draft_for_approval',
+    },
+  };
+}
+

@@ -1,12 +1,16 @@
 import React, { useState } from 'react';
-import { ChevronDown, ChevronUp, ShieldCheck, Sparkles } from 'lucide-react';
+import { AlertTriangle, ChevronDown, ChevronUp, Loader2, RefreshCw, ShieldCheck, Sparkles } from 'lucide-react';
 import { Button } from '../../ui/Button';
 import { CycleAutomationSettingsCard } from '../CycleAutomationSettingsCard';
 import { NotificationListenerCard } from './NotificationListenerCard';
 import { AndroidWidgetsCard } from './AndroidWidgetsCard';
 import type { AndroidRelease } from '../../../lib/androidRelease';
 import { dashboardService } from '../../../services/api/dashboardService';
-import { parseFinancialRuleDetails } from '../../../lib/auditContracts';
+import {
+  buildFinancialRulePayload,
+  parseFinancialRuleDetails,
+  type FinancialRuleConditionField,
+} from '../../../lib/auditContracts';
 import type {
   DashboardTab,
   ExperienceTier,
@@ -30,6 +34,9 @@ export interface SettingsAutomationSectionProps {
   rules: FinancialRuleItem[];
   setRules: React.Dispatch<React.SetStateAction<FinancialRuleItem[]>>;
   ruleLogs: FinancialRuleLogItem[];
+  rulesLoading?: boolean;
+  rulesError?: string | null;
+  onRetryLoadRules?: () => void | Promise<void>;
   showToast: (msg: string) => void;
 }
 
@@ -47,15 +54,20 @@ export const SettingsAutomationSection: React.FC<SettingsAutomationSectionProps>
   rules,
   setRules,
   ruleLogs,
+  rulesLoading = false,
+  rulesError = null,
+  onRetryLoadRules,
   showToast,
 }) => {
   const [ruleName, setRuleName] = useState('');
   const [ruleTrigger, setRuleTrigger] = useState('transaction_posted');
-  const [ruleCondField, setRuleCondField] = useState<
-    'minAmount' | 'counterparty' | 'category' | 'thresholdMad' | 'pacePercent' | 'withinDays'
-  >('minAmount');
+  const [ruleCondField, setRuleCondField] = useState<FinancialRuleConditionField>('minAmount');
   const [ruleCondVal, setRuleCondVal] = useState('');
   const [ruleActionType, setRuleActionType] = useState('send_notification');
+  const [creatingRule, setCreatingRule] = useState(false);
+  const [dryRunning, setDryRunning] = useState(false);
+  const [busyRuleId, setBusyRuleId] = useState<string | null>(null);
+  const [ruleError, setRuleError] = useState<string | null>(null);
   const [ruleDryRunResult, setRuleDryRunResult] = useState<{
     matched: boolean;
     matchedConditions: string[];
@@ -66,64 +78,104 @@ export const SettingsAutomationSection: React.FC<SettingsAutomationSectionProps>
   const [logsExpanded, setLogsExpanded] = useState(false);
 
   const handleDryRun = async () => {
-    if (!ruleCondVal.trim()) return;
-    const conds: Record<string, unknown> = { cooldownHours: 24 };
-    conds[ruleCondField] = ['minAmount', 'thresholdMad', 'pacePercent', 'withinDays'].includes(
-      ruleCondField
-    )
-      ? Number(ruleCondVal)
-      : ruleCondVal.trim();
-    const res = await dashboardService.dryRunFinancialRule(
-      {
-        name: ruleName.trim() || 'Preview Rule',
-        triggerType: ruleTrigger,
-        conditions: conds,
-        actionType: ruleActionType,
-        actionPayload: ruleActionType === 'prepare_allocation' ? { percent: 20 } : {},
-        sampleEvent: {
-          amount: ['minAmount'].includes(ruleCondField) ? Number(ruleCondVal) : 1200,
-          walletBalanceMad: ['thresholdMad'].includes(ruleCondField) ? Number(ruleCondVal) : 5000,
-          pacePercent: ['pacePercent'].includes(ruleCondField) ? Number(ruleCondVal) : 95,
-          withinDays: ['withinDays'].includes(ruleCondField) ? Number(ruleCondVal) : 2,
-          counterparty:
-            ruleCondField === 'counterparty' ? ruleCondVal.trim() : 'Sample Merchant',
-          category: ruleCondField === 'category' ? ruleCondVal.trim() : 'Dining',
-          description: `Dry run test event (${ruleCondVal.trim()})`,
+    setRuleError(null);
+    const built = buildFinancialRulePayload({
+      name: ruleName.trim() || 'Preview Rule',
+      triggerType: ruleTrigger,
+      condField: ruleCondField,
+      condVal: ruleCondVal,
+      actionType: ruleActionType,
+    });
+    if (!built.ok) {
+      const msg = 'error' in built ? built.error : 'Invalid rule condition.';
+      setRuleError(msg);
+      showToast(msg);
+      return;
+    }
+    if (!token) {
+      const msg = 'Your session is missing or expired. Please sign in again.';
+      setRuleError(msg);
+      showToast(msg);
+      return;
+    }
+
+    const condValNum = Number(ruleCondVal.replace(/,/g, ''));
+    setDryRunning(true);
+    try {
+      const res = await dashboardService.dryRunFinancialRule(
+        {
+          name: built.payload.name,
+          triggerType: built.payload.triggerType,
+          conditions: built.payload.conditions,
+          actionType: built.payload.actionType,
+          actionPayload: ruleActionType === 'prepare_allocation' ? { percent: 20 } : {},
+          sampleEvent: {
+            amount: ruleCondField === 'minAmount' && Number.isFinite(condValNum) ? condValNum : 1200,
+            walletBalanceMad:
+              ruleCondField === 'thresholdMad' && Number.isFinite(condValNum) ? condValNum : 5000,
+            pacePercent:
+              ruleCondField === 'pacePercent' && Number.isFinite(condValNum) ? condValNum : 95,
+            withinDays:
+              ruleCondField === 'withinDays' && Number.isFinite(condValNum) ? condValNum : 2,
+            counterparty:
+              ruleCondField === 'counterparty' ? ruleCondVal.trim() : 'Sample Merchant',
+            category: ruleCondField === 'category' ? ruleCondVal.trim() : 'Dining',
+            description: `Dry run test event (${ruleCondVal.trim()})`,
+          },
         },
-      },
-      token
-    );
-    setRuleDryRunResult(res);
+        token
+      );
+      setRuleDryRunResult(res);
+    } catch (err: any) {
+      const msg = err?.message || 'Failed to run rule preview.';
+      setRuleError(msg);
+      showToast(msg);
+    } finally {
+      setDryRunning(false);
+    }
   };
 
   const handleCreateRule = async () => {
-    if (!ruleName.trim() || !ruleCondVal.trim()) return;
-    const conds: Record<string, unknown> = { cooldownHours: 24 };
-    conds[ruleCondField] = ['minAmount', 'thresholdMad', 'pacePercent', 'withinDays'].includes(
-      ruleCondField
-    )
-      ? Number(ruleCondVal)
-      : ruleCondVal.trim();
-    const created = await dashboardService.upsertFinancialRule(
-      {
-        name: ruleName.trim(),
-        triggerType: ruleTrigger,
-        conditions: conds,
-        actionType: ruleActionType,
-        actionPayload:
-          ruleActionType === 'prepare_allocation'
-            ? { percent: 20, target: 'Savings' }
-            : { amount: 500 },
-        approvalPolicy:
-          ruleActionType === 'send_notification' ? 'notify_only' : 'draft_for_approval',
-      },
-      token
-    );
-    setRules((prev) => [created, ...prev]);
-    setRuleName('');
-    setRuleCondVal('');
-    setRuleDryRunResult(null);
-    showToast('Financial rule saved.');
+    setRuleError(null);
+    const built = buildFinancialRulePayload({
+      name: ruleName,
+      triggerType: ruleTrigger,
+      condField: ruleCondField,
+      condVal: ruleCondVal,
+      actionType: ruleActionType,
+    });
+    if (!built.ok) {
+      const msg = 'error' in built ? built.error : 'Invalid rule configuration.';
+      setRuleError(msg);
+      showToast(msg);
+      return;
+    }
+    if (!token) {
+      const msg = 'Your session is missing or expired. Please sign in again.';
+      setRuleError(msg);
+      showToast(msg);
+      return;
+    }
+
+    setCreatingRule(true);
+    try {
+      const created = await dashboardService.upsertFinancialRule(built.payload, token);
+      if (!created || !created.id) {
+        throw new Error('Server did not return a saved rule record.');
+      }
+      setRules((prev) => [created, ...prev.filter((item) => item.id !== created.id)]);
+      setRuleName('');
+      setRuleCondVal('');
+      setRuleDryRunResult(null);
+      setRuleError(null);
+      showToast('Financial rule saved.');
+    } catch (err: any) {
+      const msg = err?.message || 'Could not save financial rule.';
+      setRuleError(msg);
+      showToast(msg);
+    } finally {
+      setCreatingRule(false);
+    }
   };
 
   return (
@@ -205,7 +257,10 @@ export const SettingsAutomationSection: React.FC<SettingsAutomationSectionProps>
                   type="text"
                   placeholder="e.g. Flag Large Spend"
                   value={ruleName}
-                  onChange={(e) => setRuleName(e.target.value)}
+                  onChange={(e) => {
+                    setRuleName(e.target.value);
+                    if (ruleError) setRuleError(null);
+                  }}
                   className="w-full h-9 px-3 text-xs rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-900 dark:text-white"
                 />
               </div>
@@ -220,7 +275,10 @@ export const SettingsAutomationSection: React.FC<SettingsAutomationSectionProps>
                 <select
                   id="rule-trigger"
                   value={ruleTrigger}
-                  onChange={(e) => setRuleTrigger(e.target.value)}
+                  onChange={(e) => {
+                    setRuleTrigger(e.target.value);
+                    if (ruleError) setRuleError(null);
+                  }}
                   className="w-full h-9 px-3 text-xs rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-900 dark:text-white"
                 >
                   <option value="transaction_posted">On Transaction Posted</option>
@@ -241,7 +299,10 @@ export const SettingsAutomationSection: React.FC<SettingsAutomationSectionProps>
                 <select
                   id="rule-cond-field"
                   value={ruleCondField}
-                  onChange={(e) => setRuleCondField(e.target.value as any)}
+                  onChange={(e) => {
+                    setRuleCondField(e.target.value as FinancialRuleConditionField);
+                    if (ruleError) setRuleError(null);
+                  }}
                   className="w-full h-9 px-3 text-xs rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-900 dark:text-white"
                 >
                   <option value="minAmount">Min Amount (MAD)</option>
@@ -265,7 +326,10 @@ export const SettingsAutomationSection: React.FC<SettingsAutomationSectionProps>
                   type="text"
                   placeholder="e.g. 1000 or Uber"
                   value={ruleCondVal}
-                  onChange={(e) => setRuleCondVal(e.target.value)}
+                  onChange={(e) => {
+                    setRuleCondVal(e.target.value);
+                    if (ruleError) setRuleError(null);
+                  }}
                   className="w-full h-9 px-3 text-xs rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-900 dark:text-white"
                 />
               </div>
@@ -280,7 +344,10 @@ export const SettingsAutomationSection: React.FC<SettingsAutomationSectionProps>
                 <select
                   id="rule-action"
                   value={ruleActionType}
-                  onChange={(e) => setRuleActionType(e.target.value)}
+                  onChange={(e) => {
+                    setRuleActionType(e.target.value);
+                    if (ruleError) setRuleError(null);
+                  }}
                   className="w-full h-9 px-3 text-xs rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-900 dark:text-white"
                 >
                   <option value="send_notification">Send Notification</option>
@@ -295,21 +362,35 @@ export const SettingsAutomationSection: React.FC<SettingsAutomationSectionProps>
                   type="button"
                   size="sm"
                   variant="outline"
-                  onClick={handleDryRun}
+                  disabled={dryRunning || creatingRule}
+                  onClick={() => void handleDryRun()}
                   className="flex-1 h-9 text-xs whitespace-nowrap"
                 >
+                  {dryRunning && <Loader2 className="w-3.5 h-3.5 mr-1 animate-spin" />}
                   Dry-Run
                 </Button>
                 <Button
                   type="button"
                   size="sm"
-                  onClick={handleCreateRule}
+                  disabled={creatingRule || dryRunning}
+                  onClick={() => void handleCreateRule()}
                   className="flex-1 h-9 text-xs whitespace-nowrap"
                 >
-                  Add Rule
+                  {creatingRule && <Loader2 className="w-3.5 h-3.5 mr-1 animate-spin" />}
+                  {creatingRule ? 'Saving...' : 'Add Rule'}
                 </Button>
               </div>
             </div>
+
+            {ruleError && (
+              <div
+                role="alert"
+                className="rounded-lg border border-rose-200 dark:border-rose-900/60 bg-rose-50/70 dark:bg-rose-950/30 px-3 py-2 text-xs text-rose-700 dark:text-rose-300 flex items-center gap-2"
+              >
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                <span>{ruleError}</span>
+              </div>
+            )}
 
             {ruleDryRunResult && (
               <div
@@ -350,7 +431,34 @@ export const SettingsAutomationSection: React.FC<SettingsAutomationSectionProps>
             )}
 
             {/* Existing Rules List */}
-            {rules.length === 0 ? (
+            {rulesLoading ? (
+              <div className="pt-3 border-t border-gray-100 dark:border-gray-800 flex items-center gap-2 text-xs text-gray-500 dark:text-gray-400">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                Loading saved rules...
+              </div>
+            ) : rulesError ? (
+              <div
+                role="alert"
+                className="pt-3 border-t border-gray-100 dark:border-gray-800 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-700 dark:text-rose-300"
+              >
+                <span className="flex items-center gap-1.5">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  {rulesError}
+                </span>
+                {onRetryLoadRules && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => void onRetryLoadRules()}
+                    className="h-7 px-2.5 text-xs gap-1"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    Retry
+                  </Button>
+                )}
+              </div>
+            ) : rules.length === 0 ? (
               <p className="text-xs text-gray-500 dark:text-gray-400 pt-2 border-t border-gray-100 dark:border-gray-800">
                 No custom rules yet. Fill in a rule above and test it with Dry-Run before saving.
               </p>
@@ -358,6 +466,7 @@ export const SettingsAutomationSection: React.FC<SettingsAutomationSectionProps>
               <div className="divide-y divide-gray-100 dark:divide-gray-800 border-t border-gray-100 dark:border-gray-800">
                 {rules.map((r) => {
                   const parsed = parseFinancialRuleDetails(r);
+                  const isBusy = busyRuleId === r.id;
                   return (
                     <div
                       key={r.id}
@@ -390,35 +499,59 @@ export const SettingsAutomationSection: React.FC<SettingsAutomationSectionProps>
                       <div className="flex items-center gap-3 shrink-0">
                         <button
                           type="button"
+                          disabled={isBusy}
                           onClick={async () => {
-                            const updated = await dashboardService.upsertFinancialRule(
-                              {
-                                id: r.id,
-                                name: r.name,
-                                enabled: !r.enabled,
-                                triggerType: r.triggerType,
-                                conditions: parsed.conditions,
-                                actionType: r.actionType,
-                                actionPayload: parsed.actionPayload,
-                                approvalPolicy: r.approvalPolicy,
-                              },
-                              token
-                            );
-                            setRules((prev) =>
-                              prev.map((item) => (item.id === r.id ? updated : item))
-                            );
+                            setBusyRuleId(r.id);
+                            setRuleError(null);
+                            try {
+                              const updated = await dashboardService.upsertFinancialRule(
+                                {
+                                  id: r.id,
+                                  name: r.name,
+                                  enabled: !r.enabled,
+                                  triggerType: r.triggerType,
+                                  conditions: parsed.conditions,
+                                  actionType: r.actionType,
+                                  actionPayload: parsed.actionPayload,
+                                  approvalPolicy: r.approvalPolicy,
+                                },
+                                token
+                              );
+                              setRules((prev) =>
+                                prev.map((item) => (item.id === r.id ? updated : item))
+                              );
+                              showToast(updated.enabled ? 'Rule enabled.' : 'Rule paused.');
+                            } catch (err: any) {
+                              const msg = err?.message || 'Could not update rule status.';
+                              setRuleError(msg);
+                              showToast(msg);
+                            } finally {
+                              setBusyRuleId(null);
+                            }
                           }}
-                          className="text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline"
+                          className="text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline disabled:opacity-50"
                         >
                           {r.enabled ? 'Pause' : 'Enable'}
                         </button>
                         <button
                           type="button"
+                          disabled={isBusy}
                           onClick={async () => {
-                            await dashboardService.deleteFinancialRule(r.id, token);
-                            setRules((prev) => prev.filter((item) => item.id !== r.id));
+                            setBusyRuleId(r.id);
+                            setRuleError(null);
+                            try {
+                              await dashboardService.deleteFinancialRule(r.id, token);
+                              setRules((prev) => prev.filter((item) => item.id !== r.id));
+                              showToast('Rule removed.');
+                            } catch (err: any) {
+                              const msg = err?.message || 'Could not delete rule.';
+                              setRuleError(msg);
+                              showToast(msg);
+                            } finally {
+                              setBusyRuleId(null);
+                            }
                           }}
-                          className="text-xs font-medium text-rose-600 dark:text-rose-400 hover:underline"
+                          className="text-xs font-medium text-rose-600 dark:text-rose-400 hover:underline disabled:opacity-50"
                         >
                           Remove
                         </button>
