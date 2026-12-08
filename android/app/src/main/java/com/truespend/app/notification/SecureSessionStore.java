@@ -7,6 +7,8 @@ import android.text.TextUtils;
 import androidx.security.crypto.EncryptedSharedPreferences;
 import androidx.security.crypto.MasterKey;
 
+import java.security.GeneralSecurityException;
+
 import org.json.JSONObject;
 
 import okhttp3.MediaType;
@@ -22,11 +24,27 @@ public final class SecureSessionStore {
 
     private SecureSessionStore() {}
 
+    private static boolean isKeystoreCorruption(Throwable error) {
+        Throwable cursor = error;
+        int depth = 0;
+        while (cursor != null && depth < 8) {
+            if (cursor instanceof GeneralSecurityException) return true;
+            String name = cursor.getClass().getName();
+            if (name.contains("KeyStore") || name.contains("AEADBadTag")) return true;
+            cursor = cursor.getCause();
+            depth++;
+        }
+        return false;
+    }
+
     public static synchronized SharedPreferences open(Context context) throws Exception {
         Context appContext = context.getApplicationContext();
         try {
             return createEncryptedPrefs(appContext);
         } catch (Exception firstError) {
+            if (!isKeystoreCorruption(firstError)) {
+                throw firstError;
+            }
             try {
                 appContext.deleteSharedPreferences(SECURE_PREFS_NAME);
             } catch (Exception ignored) {

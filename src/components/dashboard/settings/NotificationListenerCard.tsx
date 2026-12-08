@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   BellRing,
   CheckCircle2,
   Download,
@@ -21,11 +22,13 @@ import {
 } from '../../../lib/capacitorBridge';
 import {
   bankNotificationCapture,
+  getNativeAuthSession,
   syncNativeAuthSession,
   type CapturedNotificationEvent,
   type InstalledNotificationApp,
   type NotificationRule,
 } from '../../../lib/bankNotificationCapture';
+import { resolveListenerRuleDraft } from '../../../lib/bankNotificationRules';
 import { getLatestAndroidApkUrl, type AndroidRelease } from '../../../lib/androidRelease';
 import { getStoredNativeRefreshToken } from '../../../services/api/apiClient';
 
@@ -63,6 +66,11 @@ export const NotificationListenerCard: React.FC<NotificationListenerCardProps> =
   const [notificationAppsLoading, setNotificationAppsLoading] = useState(false);
   const [notificationAppsError, setNotificationAppsError] = useState<string | null>(null);
   const [notificationRules, setNotificationRules] = useState<NotificationRule[]>([]);
+  const [rulesLoading, setRulesLoading] = useState(false);
+  const [rulesLoadError, setRulesLoadError] = useState<string | null>(null);
+  const [ruleFormError, setRuleFormError] = useState<string | null>(null);
+  const [busyRuleId, setBusyRuleId] = useState<string | null>(null);
+  const [nativeOwnerUserId, setNativeOwnerUserId] = useState<string>('');
   const [syncingSession, setSyncingSession] = useState(false);
   const [savingRule, setSavingRule] = useState(false);
   const [notificationQueue, setNotificationQueue] = useState({
@@ -74,54 +82,103 @@ export const NotificationListenerCard: React.FC<NotificationListenerCardProps> =
   });
   const [notificationEvents, setNotificationEvents] = useState<CapturedNotificationEvent[]>([]);
 
+  const activeUserId = (user?.id || user?.uid || '').trim();
+
+  const reloadRules = React.useCallback(async () => {
+    if (!isNative) return;
+    setRulesLoading(true);
+    setRulesLoadError(null);
+    try {
+      const rules = await bankNotificationCapture.getRules();
+      setNotificationRules(Array.isArray(rules) ? rules : []);
+    } catch (error) {
+      setRulesLoadError(
+        error instanceof Error ? error.message : 'Unable to load saved bank listener rules.'
+      );
+    } finally {
+      setRulesLoading(false);
+    }
+  }, [isNative]);
+
   useEffect(() => {
     if (!isNative) return;
+    let cancelled = false;
     const refreshQueueAndHistory = () => {
       bankNotificationCapture
         .getQueueSummary()
-        .then(setNotificationQueue)
+        .then((summary) => {
+          if (!cancelled) setNotificationQueue(summary);
+        })
         .catch(() => {});
       bankNotificationCapture
         .getEventHistory(8, 0)
-        .then(setNotificationEvents)
-        .catch(() => setNotificationEvents([]));
+        .then((events) => {
+          if (!cancelled) setNotificationEvents(events);
+        })
+        .catch(() => {});
+    };
+    const ensureSessionThenLoad = async () => {
+      try {
+        const snap = await getNativeAuthSession();
+        const currentNativeOwner = snap?.ownerUserId?.trim() || '';
+        if (!cancelled) setNativeOwnerUserId(currentNativeOwner);
+        if (activeUserId && currentNativeOwner !== activeUserId) {
+          await syncNativeAuthSession({
+            ownerUserId: activeUserId,
+            accessToken: token || undefined,
+            refreshToken: getStoredNativeRefreshToken(),
+            apiBaseUrl: getCapacitorApiBaseUrl(),
+          }).catch(() => {});
+          const refreshedSnap = await getNativeAuthSession().catch(() => null);
+          if (!cancelled) {
+            setNativeOwnerUserId(refreshedSnap?.ownerUserId?.trim() || activeUserId);
+          }
+        }
+      } catch {}
+      if (cancelled) return;
+      reloadRules();
+      refreshQueueAndHistory();
     };
     const loadNativeStatus = () => {
       bankNotificationCapture
         .getPermissionStatus()
         .then((result) => {
+          if (cancelled) return;
           setBankNotificationAccess(Boolean(result.granted));
           setListenerConnected(Boolean(result.listenerConnected));
           setPostNotificationsGranted(result.postNotificationsGranted !== false);
           setStatusNotificationsEnabled(result.statusNotificationsEnabled !== false);
         })
         .catch(() => {
+          if (cancelled) return;
           setBankNotificationAccess(false);
           setListenerConnected(false);
         });
       bankNotificationCapture
         .getInstalledApps()
         .then((apps) => {
+          if (cancelled) return;
           setNotificationApps(apps);
           setNotificationAppsError(
             apps.length === 0 ? 'No launchable apps were returned by Android.' : null
           );
         })
         .catch((error) => {
+          if (cancelled) return;
           setNotificationApps([]);
           setNotificationAppsError(
             error instanceof Error ? error.message : 'Unable to query Android apps.'
           );
         });
       bankNotificationCapture
-        .getRules()
-        .then(setNotificationRules)
-        .catch(() => setNotificationRules([]));
-      bankNotificationCapture
         .getAutomationStatus()
-        .then((result) => setNotificationAutomationEnabled(Boolean(result.enabled)))
-        .catch(() => setNotificationAutomationEnabled(true));
-      refreshQueueAndHistory();
+        .then((result) => {
+          if (!cancelled) setNotificationAutomationEnabled(Boolean(result.enabled));
+        })
+        .catch(() => {
+          if (!cancelled) setNotificationAutomationEnabled(true);
+        });
+      void ensureSessionThenLoad();
     };
     const handleNotificationCaptured = (event: Event) => {
       refreshQueueAndHistory();
@@ -135,11 +192,12 @@ export const NotificationListenerCard: React.FC<NotificationListenerCardProps> =
     document.addEventListener('resume', loadNativeStatus);
     window.addEventListener('truespend:notification-captured', handleNotificationCaptured);
     return () => {
+      cancelled = true;
       window.removeEventListener('focus', loadNativeStatus);
       document.removeEventListener('resume', loadNativeStatus);
       window.removeEventListener('truespend:notification-captured', handleNotificationCaptured);
     };
-  }, [isNative, onDataChange]);
+  }, [isNative, activeUserId, token, onDataChange, reloadRules]);
 
   const filteredApps = useMemo(() => {
     const q = appFilterQuery.trim().toLowerCase();
@@ -172,13 +230,17 @@ export const NotificationListenerCard: React.FC<NotificationListenerCardProps> =
     }
     setSyncingSession(true);
     try {
+      const resolvedOwner = (user.id || user.uid || '').trim();
       await syncNativeAuthSession({
-        ownerUserId: user.id || user.uid,
+        ownerUserId: resolvedOwner,
         accessToken: token || undefined,
         refreshToken: getStoredNativeRefreshToken(),
         apiBaseUrl: getCapacitorApiBaseUrl(),
         enableAutomation: notificationAutomationEnabled,
       });
+      setNativeOwnerUserId(resolvedOwner);
+      setRuleFormError(null);
+      await reloadRules();
       setStatusNotice('Background listener session synced with your account.');
       showToast('Background listener session synced.');
     } catch (error) {
@@ -258,56 +320,76 @@ export const NotificationListenerCard: React.FC<NotificationListenerCardProps> =
   };
 
   const handleSaveRule = async () => {
-    const app = notificationApps.find((item) => item.packageName === bankNotificationSelectedApp);
-    const manualPackageName = bankNotificationManualPackage.trim();
-    const keywords = bankNotificationKeywords
-      .split(',')
-      .map((value) => value.trim())
-      .filter(Boolean);
-    const packageName = app?.packageName || manualPackageName;
-    const appLabel = app?.appName || manualPackageName;
-    const packageSegments = packageName.split('.');
-    const validPackageName =
-      packageSegments.length >= 2 &&
-      packageSegments.every((segment) => /^[A-Za-z][A-Za-z0-9_]*$/.test(segment));
-
-    if (!validPackageName) {
-      setStatusNotice('Enter a valid Android package name, such as com.attijariwafabank.lbankalik.');
+    setRuleFormError(null);
+    const resolved = resolveListenerRuleDraft({
+      selectedAppPackage: bankNotificationSelectedApp,
+      manualPackage: bankNotificationManualPackage,
+      installedApps: notificationApps,
+      keywordsInput: bankNotificationKeywords,
+      captureAll: captureAllAlerts,
+      keywordMode: bankNotificationMode,
+    });
+    if (!resolved.ok) {
+      setRuleFormError(resolved.error);
+      setStatusNotice(resolved.error);
+      showToast(resolved.error);
       return;
     }
-    const effectiveKeywords = captureAllAlerts ? ['*'] : keywords;
-    if (effectiveKeywords.length === 0) {
-      setStatusNotice('Enter at least one trigger keyword (e.g. Paiement, Virement, MAD) or enable Capture All Alerts.');
+    if (!activeUserId) {
+      const msg = 'Sign in to your TrueSpend account first before adding bank listener rules.';
+      setRuleFormError(msg);
+      setStatusNotice(msg);
+      showToast(msg);
       return;
     }
 
+    const { packageName, appLabel, keywords, keywordMode, captureAll } = resolved.draft;
     setSavingRule(true);
     const now = new Date().toISOString();
     try {
+      // Ensure native ownerUserId is bound before saving so SQLite never rejects or hides rules.
+      const nativeSnap = await getNativeAuthSession();
+      if (!nativeSnap?.ownerUserId || nativeSnap.ownerUserId.trim() !== activeUserId) {
+        await syncNativeAuthSession({
+          ownerUserId: activeUserId,
+          accessToken: token || undefined,
+          refreshToken: getStoredNativeRefreshToken(),
+          apiBaseUrl: getCapacitorApiBaseUrl(),
+          enableAutomation: notificationAutomationEnabled,
+        });
+        setNativeOwnerUserId(activeUserId);
+      }
       await bankNotificationCapture.saveRule({
-        id: typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : `rule-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+        id:
+          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `rule-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
         enabled: true,
         packageName,
         appLabel,
-        keywords: effectiveKeywords,
-        keywordMode: captureAllAlerts ? 'ANY' : bankNotificationMode,
+        keywords,
+        keywordMode,
         matchFields: ['TITLE', 'TEXT'],
         caseSensitive: false,
-        captureAll: captureAllAlerts,
+        captureAll,
         createdAt: now,
         updatedAt: now,
       });
-      setNotificationRules(await bankNotificationCapture.getRules());
+      const updatedRules = await bankNotificationCapture.getRules();
+      setNotificationRules(Array.isArray(updatedRules) ? updatedRules : []);
+      setRulesLoadError(null);
       setBankNotificationSelectedApp('');
       setBankNotificationManualPackage('');
       setBankNotificationKeywords('');
       setCaptureAllAlerts(false);
+      setRuleFormError(null);
       setStatusNotice(`Listener rule saved for ${appLabel}.`);
       showToast(`Saved listener rule for ${appLabel}.`);
     } catch (error) {
-      setStatusNotice(
-        error instanceof Error ? error.message : 'The notification rule could not be saved.'
-      );
+      const msg = error instanceof Error ? error.message : 'The notification rule could not be saved.';
+      setRuleFormError(msg);
+      setStatusNotice(msg);
+      showToast(msg);
     } finally {
       setSavingRule(false);
     }
@@ -661,7 +743,17 @@ export const NotificationListenerCard: React.FC<NotificationListenerCardProps> =
                   id="notif-listener-package-input"
                   type="text"
                   value={bankNotificationManualPackage}
-                  onChange={(e) => setBankNotificationManualPackage(e.target.value)}
+                  onChange={(e) => {
+                    const nextPkg = e.target.value;
+                    setBankNotificationManualPackage(nextPkg);
+                    setRuleFormError(null);
+                    if (
+                      bankNotificationSelectedApp &&
+                      nextPkg.trim() !== bankNotificationSelectedApp
+                    ) {
+                      setBankNotificationSelectedApp('');
+                    }
+                  }}
                   placeholder="e.g. com.attijariwafabank.lbankalik"
                   className="w-full h-11 sm:h-9 px-3 text-xs font-mono rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-900 dark:text-white placeholder:text-gray-400"
                 />
@@ -762,6 +854,29 @@ export const NotificationListenerCard: React.FC<NotificationListenerCardProps> =
                 </Button>
               </div>
             </div>
+
+            {ruleFormError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50/70 px-3 py-2 text-xs text-rose-800 dark:border-rose-900/60 dark:bg-rose-950/30 dark:text-rose-300"
+              >
+                <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                <span>{ruleFormError}</span>
+              </div>
+            )}
+
+            {activeUserId && !nativeOwnerUserId && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50/60 px-3 py-2 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-300">
+                <span>Background session is not yet synced with your account.</span>
+                <button
+                  type="button"
+                  onClick={handleSyncNativeSession}
+                  className="font-semibold underline hover:no-underline cursor-pointer"
+                >
+                  Sync now
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Active Listener Rules List */}
@@ -775,7 +890,27 @@ export const NotificationListenerCard: React.FC<NotificationListenerCardProps> =
               </span>
             </div>
 
-            {notificationRules.length === 0 ? (
+            {rulesLoadError && (
+              <div
+                role="alert"
+                className="flex items-center justify-between gap-3 rounded-lg border border-rose-200 bg-rose-50/70 px-3 py-2 text-xs text-rose-800 dark:border-rose-900/60 dark:bg-rose-950/30 dark:text-rose-300"
+              >
+                <span>{rulesLoadError}</span>
+                <button
+                  type="button"
+                  onClick={() => void reloadRules()}
+                  className="font-semibold underline hover:no-underline shrink-0 cursor-pointer"
+                >
+                  Retry
+                </button>
+              </div>
+            )}
+
+            {rulesLoading && notificationRules.length === 0 ? (
+              <p className="text-xs text-gray-500 dark:text-gray-400 py-2">
+                Loading configured bank listener rules...
+              </p>
+            ) : notificationRules.length === 0 ? (
               <p className="text-xs text-gray-500 dark:text-gray-400 py-2">
                 No bank app listener rules configured yet. Select your bank app and keywords above to start auto-logging.
               </p>
@@ -818,9 +953,19 @@ export const NotificationListenerCard: React.FC<NotificationListenerCardProps> =
                         type="button"
                         size="sm"
                         variant="outline"
+                        disabled={busyRuleId === rule.id}
                         onClick={async () => {
-                          await bankNotificationCapture.setRuleEnabled(rule.id, !rule.enabled);
-                          setNotificationRules(await bankNotificationCapture.getRules());
+                          setBusyRuleId(rule.id);
+                          try {
+                            await bankNotificationCapture.setRuleEnabled(rule.id, !rule.enabled);
+                            setNotificationRules(await bankNotificationCapture.getRules());
+                          } catch (err) {
+                            const msg = err instanceof Error ? err.message : 'Could not update listener rule.';
+                            setRulesLoadError(msg);
+                            showToast(msg);
+                          } finally {
+                            setBusyRuleId(null);
+                          }
                         }}
                         className="flex-1 sm:flex-none h-10 sm:h-8 px-3 text-xs whitespace-nowrap"
                       >
@@ -830,10 +975,20 @@ export const NotificationListenerCard: React.FC<NotificationListenerCardProps> =
                         type="button"
                         size="sm"
                         variant="outline"
+                        disabled={busyRuleId === rule.id}
                         onClick={async () => {
-                          await bankNotificationCapture.deleteRule(rule.id);
-                          setNotificationRules(await bankNotificationCapture.getRules());
-                          showToast(`Removed rule for ${rule.appLabel}.`);
+                          setBusyRuleId(rule.id);
+                          try {
+                            await bankNotificationCapture.deleteRule(rule.id);
+                            setNotificationRules(await bankNotificationCapture.getRules());
+                            showToast(`Removed rule for ${rule.appLabel}.`);
+                          } catch (err) {
+                            const msg = err instanceof Error ? err.message : 'Could not remove listener rule.';
+                            setRulesLoadError(msg);
+                            showToast(msg);
+                          } finally {
+                            setBusyRuleId(null);
+                          }
                         }}
                         className="flex-1 sm:flex-none h-10 sm:h-8 px-3 text-xs whitespace-nowrap text-rose-600 border-rose-200 hover:bg-rose-50 dark:border-rose-900/50 dark:text-rose-400 dark:hover:bg-rose-950/30"
                       >

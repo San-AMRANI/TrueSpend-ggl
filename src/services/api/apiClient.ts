@@ -26,6 +26,7 @@ export interface RefreshSessionOutcome {
   status: 'ok' | 'rejected' | 'transient_error';
   token?: string;
   user?: any;
+  ownerUserId?: string;
 }
 
 export function setApiAccessToken(token: string | null) {
@@ -134,7 +135,12 @@ export async function refreshAccessSession(): Promise<RefreshSessionOutcome> {
           const expMs = getJwtExpirationMs(nativeSnap.accessToken);
           if (expMs && expMs > Date.now() + 60_000) {
             setApiAccessToken(nativeSnap.accessToken);
-            return { status: 'ok', token: nativeSnap.accessToken };
+            return {
+              status: 'ok',
+              token: nativeSnap.accessToken,
+              user: loadTabSessionCache()?.user,
+              ownerUserId: nativeSnap.ownerUserId,
+            };
           }
         }
       }

@@ -9,7 +9,11 @@ import {
   loadTabSessionCache,
 } from '../services/api/apiClient';
 import { getApiUrl, isNativePlatform } from '../lib/capacitorBridge';
-import { getNativeAuthSession, syncNativeAuthSession } from '../lib/bankNotificationCapture';
+import {
+  clearNativeAuthSession,
+  getNativeAuthSession,
+  syncNativeAuthSession,
+} from '../lib/bankNotificationCapture';
 import type { ExperienceTier, OnboardingState, User } from '../types';
 
 const SESSION_HINT_KEY = 'truespend_has_session';
@@ -52,6 +56,15 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
         if (res?.user) {
           setUser(res.user);
           saveTabSessionCache(activeToken, res.user);
+          const ownerId = res.user.id || res.user.uid;
+          if (ownerId) {
+            syncNativeAuthSession({
+              ownerUserId: ownerId,
+              accessToken: activeToken,
+              refreshToken: getStoredNativeRefreshToken(),
+              apiBaseUrl: getApiUrl('/api').replace(/\/api\/?$/, ''),
+            }).catch(() => {});
+          }
           if (res.user.emailVerified && res.user.status === 'active') {
             await loadOnboardingForToken(activeToken);
           }
@@ -75,7 +88,7 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
     setToken(null);
     setUser(null);
     setOnboarding(null);
-    syncNativeAuthSession({}).catch(() => {});
+    clearNativeAuthSession().catch(() => {});
     void import('../lib/androidWidgets')
       .then(({ clearAndroidWidgetsSnapshot }) => clearAndroidWidgetsSnapshot())
       .catch(() => {});
@@ -121,8 +134,10 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
           return;
         }
 
+        let nativeOwnerId = '';
         if (isNativePlatform()) {
           const nativeSnap = await getNativeAuthSession().catch(() => null);
+          nativeOwnerId = nativeSnap?.ownerUserId?.trim() || '';
           if (nativeSnap?.refreshToken && nativeSnap.refreshToken !== getStoredNativeRefreshToken()) {
             setStoredNativeRefreshToken(nativeSnap.refreshToken);
           }
@@ -135,12 +150,16 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
           if (cancelled) return;
           if (refreshed.status === 'ok' && refreshed.token) {
             setToken(refreshed.token);
-            syncNativeAuthSession({
-              ownerUserId: refreshed.user?.id || refreshed.user?.uid,
-              accessToken: refreshed.token,
-              refreshToken: getStoredNativeRefreshToken(),
-              apiBaseUrl: getApiUrl('/api').replace(/\/api\/?$/, ''),
-            }).catch(() => {});
+            const resolvedOwnerId =
+              refreshed.user?.id || refreshed.user?.uid || refreshed.ownerUserId || nativeOwnerId;
+            if (resolvedOwnerId) {
+              syncNativeAuthSession({
+                ownerUserId: resolvedOwnerId,
+                accessToken: refreshed.token,
+                refreshToken: getStoredNativeRefreshToken(),
+                apiBaseUrl: getApiUrl('/api').replace(/\/api\/?$/, ''),
+              }).catch(() => {});
+            }
             if (refreshed.user) {
               setUser(refreshed.user);
               if (refreshed.user.emailVerified && refreshed.user.status === 'active') {

@@ -143,6 +143,7 @@ public class NotificationCapturePlugin extends Plugin {
 
     @PluginMethod
     public void getInstalledApps(PluginCall call) {
+        final boolean includeIcons = Boolean.TRUE.equals(call.getBoolean("includeIcons", false));
         APP_LIST_EXECUTOR.execute(() -> {
             try {
                 PackageManager pm = getContext().getPackageManager();
@@ -150,14 +151,16 @@ public class NotificationCapturePlugin extends Plugin {
 
                 Intent launcher = new Intent(Intent.ACTION_MAIN);
                 launcher.addCategory(Intent.CATEGORY_LAUNCHER);
-                collectResolvedApps(pm, launcher, appByPackage);
+                collectResolvedApps(pm, launcher, appByPackage, includeIcons);
 
                 Intent smsIntent = new Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:"));
-                collectResolvedApps(pm, smsIntent, appByPackage);
+                collectResolvedApps(pm, smsIntent, appByPackage, includeIcons);
 
                 List<JSObject> apps = new ArrayList<>(appByPackage.values());
-                Collections.sort(apps, Comparator.comparing(
-                    app -> app.getString("appName").toLowerCase(java.util.Locale.ROOT)));
+                Collections.sort(apps, Comparator.comparing(app -> {
+                    String name = app.getString("appName");
+                    return name == null ? "" : name.toLowerCase(java.util.Locale.ROOT);
+                }));
                 JSArray output = new JSArray();
                 for (JSObject app : apps) output.put(app);
                 JSObject result = new JSObject();
@@ -172,7 +175,8 @@ public class NotificationCapturePlugin extends Plugin {
     }
 
     private void collectResolvedApps(PackageManager pm, Intent intent,
-                                     java.util.LinkedHashMap<String, JSObject> appByPackage) {
+                                     java.util.LinkedHashMap<String, JSObject> appByPackage,
+                                     boolean includeIcons) {
         List<ResolveInfo> resolved;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             resolved = pm.queryIntentActivities(intent,
@@ -189,7 +193,9 @@ public class NotificationCapturePlugin extends Plugin {
             JSObject app = new JSObject();
             app.put("packageName", packageName);
             app.put("appName", label == null ? packageName : label.toString());
-            app.put("icon", drawableToBase64(info.loadIcon(pm)));
+            if (includeIcons) {
+                app.put("icon", drawableToBase64(info.loadIcon(pm)));
+            }
             appByPackage.put(packageName, app);
         }
     }
@@ -227,9 +233,14 @@ public class NotificationCapturePlugin extends Plugin {
                 return;
             }
             rule.put("packageName", packageName);
-            boolean saved = NotificationCaptureDatabase.getInstance(getContext()).saveRule(rule);
+            NotificationCaptureDatabase db = NotificationCaptureDatabase.getInstance(getContext());
+            if (TextUtils.isEmpty(db.getActiveOwnerUserId())) {
+                call.reject("Sign in or tap Sync Session to link your account before saving listener rules.");
+                return;
+            }
+            boolean saved = db.saveRule(rule);
             if (!saved) {
-                call.reject("Could not save the rule. Enter a package and at least one keyword (or * for all alerts), and make sure you are signed in.");
+                call.reject("Could not save the rule. Enter at least one keyword (or enable Capture All Alerts).");
                 return;
             }
             ensureListenerConnectedIfGranted();
@@ -310,23 +321,37 @@ public class NotificationCapturePlugin extends Plugin {
     @PluginMethod
     public void setNativeSession(PluginCall call) {
         try {
+            boolean explicitClear = Boolean.TRUE.equals(call.getBoolean("clear", false));
             String ownerUserId = call.getString("ownerUserId");
             String accessToken = call.getString("accessToken");
             String refreshToken = call.getString("refreshToken");
             String apiBaseUrl = call.getString("apiBaseUrl");
+            NotificationCaptureDatabase db = NotificationCaptureDatabase.getInstance(getContext());
             SharedPreferences secure = SecureSessionStore.open(getContext());
             SharedPreferences.Editor editor = secure.edit();
-            if (TextUtils.isEmpty(ownerUserId)) {
+            if (explicitClear) {
                 editor.clear();
-                NotificationCaptureDatabase.getInstance(getContext()).setActiveOwnerUserId("");
-            } else {
-                editor.putString("ownerUserId", ownerUserId);
-                if (!TextUtils.isEmpty(accessToken)) editor.putString("accessToken", accessToken);
-                if (!TextUtils.isEmpty(refreshToken)) editor.putString("refreshToken", refreshToken);
-                if (!TextUtils.isEmpty(apiBaseUrl)) editor.putString("apiBaseUrl", apiBaseUrl);
-                NotificationCaptureDatabase.getInstance(getContext()).setActiveOwnerUserId(ownerUserId);
+                editor.commit();
+                db.setActiveOwnerUserId("");
+                call.resolve();
+                return;
             }
+            String cleanOwner = ownerUserId == null ? "" : ownerUserId.trim();
+            if (TextUtils.isEmpty(cleanOwner)) {
+                String existingOwner = db.getActiveOwnerUserId();
+                if (TextUtils.isEmpty(existingOwner)) {
+                    call.reject("ownerUserId is required to sync native notification session.");
+                    return;
+                }
+                cleanOwner = existingOwner;
+            }
+            editor.putString("ownerUserId", cleanOwner);
+            if (!TextUtils.isEmpty(accessToken)) editor.putString("accessToken", accessToken);
+            if (!TextUtils.isEmpty(refreshToken)) editor.putString("refreshToken", refreshToken);
+            if (!TextUtils.isEmpty(apiBaseUrl)) editor.putString("apiBaseUrl", apiBaseUrl);
+            db.setActiveOwnerUserId(cleanOwner);
             editor.commit();
+            ownerUserId = cleanOwner;
             if (!TextUtils.isEmpty(ownerUserId)) {
                 SharedPreferences prefs = getContext().getSharedPreferences(
                     BankNotificationListenerService.PREFS_NAME, android.content.Context.MODE_PRIVATE);
@@ -345,8 +370,12 @@ public class NotificationCapturePlugin extends Plugin {
     public void getNativeSession(PluginCall call) {
         try {
             SharedPreferences secure = SecureSessionStore.open(getContext());
+            String ownerUserId = secure.getString("ownerUserId", "");
+            if (TextUtils.isEmpty(ownerUserId)) {
+                ownerUserId = NotificationCaptureDatabase.getInstance(getContext()).getActiveOwnerUserId();
+            }
             JSObject result = new JSObject();
-            result.put("ownerUserId", secure.getString("ownerUserId", ""));
+            result.put("ownerUserId", ownerUserId);
             result.put("accessToken", secure.getString("accessToken", ""));
             result.put("refreshToken", secure.getString("refreshToken", ""));
             result.put("apiBaseUrl", secure.getString("apiBaseUrl", ""));

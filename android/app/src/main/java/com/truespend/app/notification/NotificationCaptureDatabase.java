@@ -241,8 +241,8 @@ public class NotificationCaptureDatabase extends SQLiteOpenHelper {
             values.put("case_sensitive", rule.optBoolean("caseSensitive", false) ? 1 : 0);
             values.put("created_at", rule.optString("createdAt", now));
             values.put("updated_at", now);
-            getWritableDatabase().insertWithOnConflict("rules", null, values, SQLiteDatabase.CONFLICT_REPLACE);
-            return true;
+            long rowId = getWritableDatabase().insertWithOnConflict("rules", null, values, SQLiteDatabase.CONFLICT_REPLACE);
+            return rowId != -1L;
         } catch (Exception error) {
             return false;
         }

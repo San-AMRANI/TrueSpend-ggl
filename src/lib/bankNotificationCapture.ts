@@ -1,4 +1,5 @@
 import { Capacitor, registerPlugin } from '@capacitor/core';
+import { shouldClearNativeSessionOnSync } from './bankNotificationRules';
 import {
   setApiAccessToken,
   setNativeSessionReader,
@@ -79,6 +80,7 @@ interface NotificationCapturePlugin {
     accessToken?: string;
     refreshToken?: string;
     apiBaseUrl?: string;
+    clear?: boolean;
   }): Promise<void>;
   getNativeSession(): Promise<NativeAuthSessionSnapshot>;
   getQueueSummary(): Promise<{
@@ -150,22 +152,38 @@ export async function initBankNotificationCapture(): Promise<void> {
   }
 }
 
+export async function clearNativeAuthSession(): Promise<void> {
+  if (!Capacitor.isNativePlatform()) return;
+  setNativeSessionReader(getNativeAuthSession);
+  await NotificationCapture.setNativeSession({ clear: true });
+}
+
 export async function syncNativeAuthSession(options: {
   ownerUserId?: string;
   accessToken?: string;
   refreshToken?: string | null;
   apiBaseUrl?: string;
   enableAutomation?: boolean;
+  clear?: boolean;
 }): Promise<void> {
   if (!Capacitor.isNativePlatform()) return;
   setNativeSessionReader(getNativeAuthSession);
+  if (shouldClearNativeSessionOnSync(options)) {
+    await NotificationCapture.setNativeSession({ clear: true });
+    return;
+  }
+  const cleanOwnerUserId = options.ownerUserId?.trim();
+  if (!cleanOwnerUserId) {
+    // Never wipe existing native ownerUserId/tokens on partial cold-boot refreshes.
+    return;
+  }
   await NotificationCapture.setNativeSession({
-    ownerUserId: options.ownerUserId,
+    ownerUserId: cleanOwnerUserId,
     accessToken: options.accessToken,
     refreshToken: options.refreshToken || undefined,
     apiBaseUrl: options.apiBaseUrl,
   });
-  if (options.ownerUserId && options.enableAutomation) {
+  if (options.enableAutomation) {
     await NotificationCapture.setAutomationEnabled({ enabled: true }).catch(() => {});
   }
 }

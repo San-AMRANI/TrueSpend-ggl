@@ -41,6 +41,12 @@ public class BankNotificationListenerService extends NotificationListenerService
     }
 
     @Override
+    public void onCreate() {
+        super.onCreate();
+        BankCaptureNotifier.ensureChannel(this);
+    }
+
+    @Override
     public void onListenerConnected() {
         connected = true;
         BankCaptureNotifier.ensureChannel(this);
@@ -79,7 +85,8 @@ public class BankNotificationListenerService extends NotificationListenerService
         if ((flags & Notification.FLAG_GROUP_SUMMARY) != 0) {
             CharSequence[] summaryLines = extras == null ? null : extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES);
             Parcelable[] summaryMessages = extras == null ? null : extras.getParcelableArray(Notification.EXTRA_MESSAGES);
-            if ((summaryLines != null && summaryLines.length > 1) || (summaryMessages != null && summaryMessages.length > 1)) {
+            if (((summaryLines != null && summaryLines.length > 1) || (summaryMessages != null && summaryMessages.length > 1))
+                && hasActiveChildInSameGroup(sbn)) {
                 return;
             }
         }
@@ -129,6 +136,26 @@ public class BankNotificationListenerService extends NotificationListenerService
             }
         } catch (Exception ignored) {
         }
+    }
+
+    private boolean hasActiveChildInSameGroup(StatusBarNotification summarySbn) {
+        String groupKey = summarySbn.getGroupKey();
+        if (TextUtils.isEmpty(groupKey)) return false;
+        try {
+            StatusBarNotification[] active = getActiveNotifications();
+            if (active == null) return false;
+            for (StatusBarNotification item : active) {
+                if (item == null || item.getKey().equals(summarySbn.getKey())) continue;
+                if (!groupKey.equals(item.getGroupKey())) continue;
+                Notification itemNotif = item.getNotification();
+                if (itemNotif != null && (itemNotif.flags & Notification.FLAG_GROUP_SUMMARY) == 0) {
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {
+            // Fall back to processing if active notification query fails.
+        }
+        return false;
     }
 
     private static String extractTitle(Bundle extras) {
