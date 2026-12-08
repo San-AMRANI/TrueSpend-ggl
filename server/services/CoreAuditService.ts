@@ -2204,6 +2204,9 @@ export class CoreAuditService {
       'suggest_category',
       'prepare_allocation',
     ]);
+    if (!dto.name || !String(dto.name).trim()) {
+      throw new Error('Rule name is required.');
+    }
     if (!allowedTriggers.has(dto.triggerType)) {
       throw new Error(`Unsupported trigger type: ${dto.triggerType}`);
     }
@@ -2213,8 +2216,27 @@ export class CoreAuditService {
       );
     }
 
+    const parseOptionalFiniteNumber = (val: unknown, label: string): number | undefined => {
+      if (val === undefined || val === '') return undefined;
+      if (val === null) {
+        throw new Error(`${label} must be a valid number.`);
+      }
+      const parsed = Number(val);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        throw new Error(`${label} must be a valid non-negative number.`);
+      }
+      return parsed;
+    };
+
     // Validate typed condition schema
     const c = dto.conditions || {};
+    const minAmount = parseOptionalFiniteNumber(c.minAmount, 'Min amount');
+    const maxAmount = parseOptionalFiniteNumber(c.maxAmount, 'Max amount');
+    const thresholdMad = parseOptionalFiniteNumber(c.thresholdMad, 'Threshold balance');
+    const pacePercent = parseOptionalFiniteNumber(c.pacePercent, 'Pace percent');
+    const withinDays = parseOptionalFiniteNumber(c.withinDays, 'Within days');
+    const cooldownHours = parseOptionalFiniteNumber(c.cooldownHours, 'Cooldown hours');
+
     const sanitizedConditions: Record<string, any> = {
       ...(c.transactionType ? { transactionType: String(c.transactionType) } : {}),
       ...(c.walletId ? { walletId: String(c.walletId) } : {}),
@@ -2222,12 +2244,12 @@ export class CoreAuditService {
       ...(c.counterparty ? { counterparty: String(c.counterparty) } : {}),
       ...(c.descriptionContains ? { descriptionContains: String(c.descriptionContains) } : {}),
       ...(c.contextId ? { contextId: String(c.contextId) } : {}),
-      ...(c.minAmount !== undefined && c.minAmount !== '' ? { minAmount: Number(c.minAmount) } : {}),
-      ...(c.maxAmount !== undefined && c.maxAmount !== '' ? { maxAmount: Number(c.maxAmount) } : {}),
-      ...(c.thresholdMad !== undefined && c.thresholdMad !== '' ? { thresholdMad: Number(c.thresholdMad) } : {}),
-      ...(c.pacePercent !== undefined && c.pacePercent !== '' ? { pacePercent: Number(c.pacePercent) } : {}),
-      ...(c.withinDays !== undefined && c.withinDays !== '' ? { withinDays: Number(c.withinDays) } : {}),
-      ...(c.cooldownHours !== undefined ? { cooldownHours: Math.max(0, Number(c.cooldownHours)) } : {}),
+      ...(minAmount !== undefined ? { minAmount } : {}),
+      ...(maxAmount !== undefined ? { maxAmount } : {}),
+      ...(thresholdMad !== undefined ? { thresholdMad } : {}),
+      ...(pacePercent !== undefined ? { pacePercent } : {}),
+      ...(withinDays !== undefined ? { withinDays } : {}),
+      ...(cooldownHours !== undefined ? { cooldownHours: Math.max(0, cooldownHours) } : {}),
     };
 
     if (dto.id) {

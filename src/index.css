@@ -779,6 +779,15 @@ html[data-surface="elevated"] .ts-card {
   background-color: rgba(100, 116, 139, 0.55);
 }
 
+/* Hide scrollbars cleanly on touch-scrollable horizontal pill toolbars */
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
 /* Reduced-Motion Accessibility Guard */
 @media (prefers-reduced-motion: reduce) {
   *,

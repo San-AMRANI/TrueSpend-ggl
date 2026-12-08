@@ -11,6 +11,7 @@ import {
   buildPayrollUpdatePayload,
   buildPayrollConfirmPayload,
   normalizeJournalAuditSummary,
+  buildFinancialRulePayload,
 } from '../src/lib/auditContracts.js';
 import {
   getCycleMeta,
@@ -324,6 +325,66 @@ function runFrontendContractTests() {
     assert.ok(petSrc.includes('pickRandomFact'));
     assert.ok(petSrc.includes('AUTO_SIGNAL_INTERVAL_MS'));
     console.log('✓ Test 10 passed: Financial Facts Signal engine rotates non-repeating random cards into SpexCompanionPet.');
+  }
+
+  // 11. buildFinancialRulePayload rejects blank/invalid numeric inputs with explicit messages instead of silent no-ops
+  {
+    const missingName = buildFinancialRulePayload({
+      name: '   ',
+      triggerType: 'transaction_posted',
+      condField: 'minAmount',
+      condVal: '500',
+      actionType: 'send_notification',
+    });
+    assert.equal(missingName.ok, false);
+    if (!missingName.ok) assert.ok(missingName.error.includes('Rule Name'));
+
+    const missingCond = buildFinancialRulePayload({
+      name: 'Large Spend Alert',
+      triggerType: 'transaction_posted',
+      condField: 'minAmount',
+      condVal: '',
+      actionType: 'send_notification',
+    });
+    assert.equal(missingCond.ok, false);
+    if (!missingCond.ok) assert.ok(missingCond.error.includes('condition value'));
+
+    const badNumber = buildFinancialRulePayload({
+      name: 'Large Spend Alert',
+      triggerType: 'transaction_posted',
+      condField: 'minAmount',
+      condVal: 'abc MAD',
+      actionType: 'send_notification',
+    });
+    assert.equal(badNumber.ok, false);
+    if (!badNumber.ok) assert.ok(badNumber.error.includes('valid non-negative number'));
+
+    const validNumeric = buildFinancialRulePayload({
+      name: 'Large Spend Alert',
+      triggerType: 'transaction_posted',
+      condField: 'minAmount',
+      condVal: '1,250',
+      actionType: 'send_notification',
+    });
+    assert.equal(validNumeric.ok, true);
+    if (validNumeric.ok) {
+      assert.equal(validNumeric.payload.conditions.minAmount, 1250);
+      assert.equal(validNumeric.payload.approvalPolicy, 'notify_only');
+    }
+
+    const validCounterparty = buildFinancialRulePayload({
+      name: 'Uber Tracker',
+      triggerType: 'transaction_posted',
+      condField: 'counterparty',
+      condVal: 'Uber',
+      actionType: 'create_review_draft',
+    });
+    assert.equal(validCounterparty.ok, true);
+    if (validCounterparty.ok) {
+      assert.equal(validCounterparty.payload.conditions.counterparty, 'Uber');
+      assert.equal(validCounterparty.payload.approvalPolicy, 'draft_for_approval');
+    }
+    console.log('✓ Test 11 passed: buildFinancialRulePayload validates rule inputs cleanly without silent no-ops.');
   }
 
   console.log('\nAll Frontend Audit Contract tests passed!');

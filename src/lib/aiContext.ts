@@ -637,27 +637,27 @@ export function buildAiContextSnapshot({
       investmentsData && (hasScope('investments') || hasScope('wallets') || isAll)
         ? {
             exchangeRates: investmentsData.rates,
-            totalPortfolioValueMad: investmentsData.totalPortfolioValueMad,
-            totalPortfolioValueUsd: investmentsData.totalPortfolioValueUsd,
-            totalCostBasisMad: investmentsData.totalCostBasisMad,
-            totalCostBasisUsd: amountOf(investmentsData.totalCostBasisMad / usdToMad),
-            totalUnrealizedPnlMad: investmentsData.totalUnrealizedPnlMad,
-            totalUnrealizedPnlUsd: amountOf(investmentsData.totalUnrealizedPnlMad / usdToMad),
-            totalUnrealizedPnlPercent: investmentsData.totalUnrealizedPnlPercent,
+            totalPortfolioValueMad: investmentsData.totalPortfolioValueMad ?? 0,
+            totalPortfolioValueUsd: investmentsData.totalPortfolioValueUsd ?? 0,
+            totalCostBasisMad: investmentsData.totalCostBasisMad ?? 0,
+            totalCostBasisUsd: amountOf((investmentsData.totalCostBasisMad ?? 0) / usdToMad),
+            totalUnrealizedPnlMad: investmentsData.totalUnrealizedPnlMad ?? 0,
+            totalUnrealizedPnlUsd: amountOf((investmentsData.totalUnrealizedPnlMad ?? 0) / usdToMad),
+            totalUnrealizedPnlPercent: investmentsData.totalUnrealizedPnlPercent ?? 0,
             totalFeesPaidMad: investmentsData.totalFeesPaidMad || 0,
             totalFeesPaidUsd: investmentsData.totalFeesPaidUsd || 0,
             totalNetPnlAfterFeesMad:
-              reconciliation?.netCapitalPnlMad ?? investmentsData.totalUnrealizedPnlMad,
+              reconciliation?.netCapitalPnlMad ?? investmentsData.totalUnrealizedPnlMad ?? 0,
             totalNetPnlAfterFeesUsd:
               reconciliation?.netCapitalPnlUsd ??
-              amountOf(investmentsData.totalUnrealizedPnlMad / usdToMad),
-            annualDividendIncomeMad: investmentsData.annualPassiveIncomeMad,
-            monthlyDividendIncomeMad: investmentsData.monthlyPassiveIncomeMad,
+              amountOf((investmentsData.totalUnrealizedPnlMad ?? 0) / usdToMad),
+            annualDividendIncomeMad: investmentsData.annualPassiveIncomeMad ?? 0,
+            monthlyDividendIncomeMad: investmentsData.monthlyPassiveIncomeMad ?? 0,
             totalAccruedDividendsMad:
-              reconciliation?.accruedDividendsMad ?? investmentsData.totalDividendsCollectedMad,
-            deployableBuyingPowerMad: investmentsData.buyingPower.deployableSurplusMad,
-            deployableBuyingPowerUsd: investmentsData.buyingPower.deployableSurplusUsd,
-            buyingPowerGuidance: investmentsData.buyingPower.guidanceText,
+              reconciliation?.accruedDividendsMad ?? investmentsData.totalDividendsCollectedMad ?? 0,
+            deployableBuyingPowerMad: investmentsData.buyingPower?.deployableSurplusMad ?? 0,
+            deployableBuyingPowerUsd: investmentsData.buyingPower?.deployableSurplusUsd ?? 0,
+            buyingPowerGuidance: investmentsData.buyingPower?.guidanceText ?? '',
 
             // Capital Reserve Reconciliation (Initial Capital vs Live Value)
             capitalReconciliation: reconciliation
@@ -715,7 +715,7 @@ export function buildAiContextSnapshot({
                   change24hMad: binance.change24hMad,
                   change24hPercent: binance.change24hPercent,
                   walletBreakdown: binance.walletBreakdown || [],
-                  balances: binance.balances.map((b) => ({
+                  balances: (binance.balances || []).map((b) => ({
                     asset: b.asset,
                     assetName: b.assetName,
                     walletType: b.walletType,
@@ -783,7 +783,7 @@ export function buildAiContextSnapshot({
               : null,
 
             // Unified Positions (Equities, Stocks, ETFs, Crypto) with Forensics & DRIP
-            positions: investmentsData.positions.map((p) => ({
+            positions: (investmentsData.positions || []).map((p) => ({
               id: p.id,
               ticker: p.ticker,
               company: p.companyName,
