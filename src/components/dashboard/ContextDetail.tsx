@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { FinancialContext, ProjectPlannedItem, Transaction } from '../../types';
+import { FinancialContext, ProjectPlannedItem, Transaction, WishlistItem } from '../../types';
 import { Card, CardContent, CardHeader, CardTitle } from '../ui/Card';
 import { Button } from '../ui/Button';
 import { Input } from '../ui/Input';
@@ -28,6 +28,7 @@ import {
   Square,
   CheckSquare,
   X,
+  ShoppingBag,
 } from 'lucide-react';
 import { netExpenseOf, parseProjectPlannedItems } from '../../lib/finance';
 import { expenseCategories } from '../../lib/categories';
@@ -58,6 +59,8 @@ interface ContextDetailProps {
   context: FinancialContext;
   transactions: Transaction[];
   allTransactions?: Transaction[];
+  wishlistItems?: WishlistItem[];
+  onOpenWishlist?: () => void;
   onBack: () => void;
   onEdit: (e: React.MouseEvent) => void;
   onDelete: () => void;
@@ -69,6 +72,8 @@ export const ContextDetail: React.FC<ContextDetailProps> = ({
   context,
   transactions,
   allTransactions = [],
+  wishlistItems = [],
+  onOpenWishlist,
   onBack,
   onEdit,
   onDelete,
@@ -1109,6 +1114,56 @@ export const ContextDetail: React.FC<ContextDetailProps> = ({
           )}
         </CardContent>
       </Card>
+
+      {/* Linked Wishlist Items */}
+      {(() => {
+        const linkedWishlist = wishlistItems.filter((item) => item.contextId === context.id);
+        if (linkedWishlist.length === 0) return null;
+        return (
+          <Card>
+            <CardHeader className="flex flex-row items-center justify-between gap-3">
+              <CardTitle className="flex items-center gap-2 text-base">
+                <ShoppingBag className="w-4 h-4 text-indigo-500" />
+                Linked Wishlist Items ({linkedWishlist.length})
+              </CardTitle>
+              {onOpenWishlist && (
+                <Button type="button" variant="outline" size="sm" onClick={onOpenWishlist}>
+                  Open Wishlist
+                </Button>
+              )}
+            </CardHeader>
+            <CardContent className="divide-y divide-gray-100 dark:divide-gray-800">
+              {linkedWishlist.map((item) => (
+                <div
+                  key={item.id}
+                  className="py-2.5 flex items-center justify-between gap-3 text-sm"
+                >
+                  <div className="min-w-0">
+                    <p className="font-medium text-gray-900 dark:text-white truncate">
+                      {item.name}
+                    </p>
+                    <p className="text-xs text-gray-500 dark:text-gray-400">
+                      {item.status === 'purchased'
+                        ? 'Purchased'
+                        : item.status === 'archived'
+                          ? 'Archived'
+                          : 'Planned'}{' '}
+                      · {item.category}
+                    </p>
+                  </div>
+                  <span className="font-mono tabular-nums font-semibold text-gray-900 dark:text-white shrink-0">
+                    {(item.status === 'purchased' && item.actualPaidPrice !== null
+                      ? item.actualPaidPrice
+                      : item.estimatedPriceMad || item.estimatedPrice
+                    ).toLocaleString()}{' '}
+                    MAD
+                  </span>
+                </div>
+              ))}
+            </CardContent>
+          </Card>
+        );
+      })()}
     </div>
   );
 };

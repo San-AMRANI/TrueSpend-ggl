@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
-import { FinancialContext, FinancialContextStatus, FinancialContextType, Transaction } from '../../types';
+import { FinancialContext, FinancialContextStatus, FinancialContextType, Transaction, WishlistItem } from '../../types';
 import { Card, CardContent, CardHeader, CardTitle } from '../ui/Card';
 import { Button } from '../ui/Button';
 import { format, differenceInCalendarDays, addDays } from 'date-fns';
@@ -34,6 +34,8 @@ import { ContextDetail } from './ContextDetail';
 interface ContextsTabProps {
   contexts: FinancialContext[];
   transactions: Transaction[];
+  wishlistItems?: WishlistItem[];
+  onOpenWishlist?: () => void;
   handleCreateContext: (data: any) => Promise<void>;
   handleUpdateContext: (id: string, data: any) => Promise<void>;
   handleDeleteContext: (id: string) => Promise<void>;
@@ -285,6 +287,8 @@ const QUICK_TEMPLATES: {
 export const ContextsTab: React.FC<ContextsTabProps> = ({
   contexts,
   transactions,
+  wishlistItems = [],
+  onOpenWishlist,
   handleCreateContext,
   handleUpdateContext,
   handleDeleteContext,
@@ -916,6 +920,8 @@ export const ContextsTab: React.FC<ContextsTabProps> = ({
           context={selectedContext}
           transactions={transactions.filter((t) => t.contextId === selectedContext.id)}
           allTransactions={transactions}
+          wishlistItems={wishlistItems}
+          onOpenWishlist={onOpenWishlist}
           onBack={() => setSelectedContextId(null)}
           onEdit={(e) => handleOpenEdit(e, selectedContext)}
           onDelete={async () => {

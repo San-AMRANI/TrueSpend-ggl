@@ -24,6 +24,7 @@ import {
   PanelLeft,
   LayoutGrid,
   PanelLeftClose,
+  ShoppingBag,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
@@ -35,6 +36,7 @@ import {
   Subscription,
   InvestmentsData,
   WalletsWorkbenchSection,
+  WishlistItem,
 } from '../types';
 import { NAV_ITEMS } from '../config/navigation';
 import { useTheme, THEME_PRESETS } from '../context/ThemeContext';
@@ -55,6 +57,7 @@ interface CommandPaletteProps {
   debts: Debt[];
   goals: Goal[];
   subscriptions: Subscription[];
+  wishlistItems?: WishlistItem[];
   investmentsData: InvestmentsData | null;
 }
 
@@ -147,6 +150,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   debts,
   goals,
   subscriptions,
+  wishlistItems = [],
   investmentsData,
 }) => {
   const [query, setQuery] = useState('');
@@ -446,6 +450,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           subtitle = `${subscriptions.filter((s) => s.status === 'active').length} active recurring bills`;
         } else if (navItem.id === 'goals') {
           subtitle = `${goals.length} active savings targets`;
+        } else if (navItem.id === 'wishlist') {
+          const wantedCount = wishlistItems.filter((w) => w.status === 'wanted').length;
+          subtitle = `${wantedCount} active planned items`;
         } else if (navItem.id === 'debts') {
           subtitle = `${debts.filter((d) => d.status === 'Pending').length} pending debt records`;
         }
@@ -542,6 +549,25 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       });
     });
 
+    wishlistItems
+      .filter((w) => w.status === 'wanted')
+      .slice(0, 15)
+      .forEach((w) => {
+        items.push({
+          id: `wish-${w.id}`,
+          group: 'Goals & Subscriptions',
+          title: `Wishlist: ${w.name}`,
+          subtitle: `${Number(w.estimatedPriceMad || w.estimatedPrice).toLocaleString()} MAD · ${w.priority}`,
+          badge: `${Number(w.estimatedPriceMad || w.estimatedPrice).toFixed(0)} MAD`,
+          icon: ShoppingBag,
+          keywords: `wishlist ${w.name} ${w.category} ${w.merchant || ''}`,
+          onSelect: () => {
+            setActiveTab('wishlist');
+            onClose();
+          },
+        });
+      });
+
     // 6. Equities (Advanced mode only)
     if (hasFeatureAccess(tier, 'investments')) {
       (investmentsData?.positions || []).forEach((pos) => {
@@ -572,6 +598,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     debts,
     goals,
     subscriptions,
+    wishlistItems,
     investmentsData,
     theme,
     desktopNavLayout,

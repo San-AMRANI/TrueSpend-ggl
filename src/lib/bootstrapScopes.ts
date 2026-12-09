@@ -11,6 +11,8 @@ import type {
   Payroll,
   Subscription,
   Transaction,
+  WishlistBundle,
+  WishlistItem,
 } from '../types/index.js';
 
 export type BootstrapScope = 'core' | 'history' | 'radar' | 'ledger' | 'all';
@@ -48,6 +50,8 @@ export interface DashboardBootstrapPayload {
   goals?: Goal[];
   subscriptions?: Subscription[];
   contexts?: any[];
+  wishlistItems?: WishlistItem[];
+  wishlistBundles?: WishlistBundle[];
   investmentsData?: InvestmentsData | null;
   operationalRadar?: OperationalRadarData | null;
 }
@@ -169,6 +173,7 @@ export function getRequiredSlicesForTab(
     'subscriptions',
     'debts',
     'goals',
+    'wishlist',
     'accounts',
   ]);
   const needHistory =

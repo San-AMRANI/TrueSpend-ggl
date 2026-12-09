@@ -127,6 +127,16 @@ describe('Split-Boot Scopes & Transaction Windowing', () => {
       }),
       { needHistory: false, needInvestments: false },
     );
+
+    assert.deepEqual(
+      getRequiredSlicesForTab('wishlist', {
+        hasFullHistory: false,
+        hasContexts: false,
+        hasInvestments: false,
+        isAdvanced: true,
+      }),
+      { needHistory: true, needInvestments: false },
+    );
   });
 });
 

@@ -1,6 +1,6 @@
 import { eq } from 'drizzle-orm';
 import { db } from '../../src/db/index.js';
-import { users, financialContexts, investmentSettings, stockPositions } from '../../src/db/schema.js';
+import { users, financialContexts, investmentSettings, stockPositions, wishlistItems } from '../../src/db/schema.js';
 import { transactionService } from './TransactionService.js';
 import { debtService } from './DebtService.js';
 import { settingsService } from './SettingsService.js';
@@ -11,6 +11,7 @@ import { walletService } from './WalletService.js';
 import { payrollService } from './PayrollService.js';
 import { subscriptionService } from './SubscriptionService.js';
 import { coreAuditService } from './CoreAuditService.js';
+import { wishlistService } from './WishlistService.js';
 import { resolveContextStatusFromDates } from '../controllers/ContextController.js';
 import { KpiService } from './KpiService.js';
 import { resolveUserPermissions } from './UserManagementService.js';
@@ -42,7 +43,9 @@ export type AiAction = {
     | 'create_wallet'
     | 'create_context'
     | 'declare_external_asset'
-    | 'create_financial_rule';
+    | 'create_financial_rule'
+    | 'create_wishlist_item'
+    | 'purchase_wishlist_item';
   parameters: Record<string, unknown>;
   summary: string;
 };
@@ -86,6 +89,8 @@ const permitted = new Set<AiAction['type']>([
   'create_context',
   'declare_external_asset',
   'create_financial_rule',
+  'create_wishlist_item',
+  'purchase_wishlist_item',
 ]);
 
 export const sanitizeAiActions = (value: unknown): AiAction[] => {
@@ -143,11 +148,12 @@ export async function simulateAiActionsImpact(
     throw new Error('User not found for action simulation');
   }
 
-  const [kpis, fxRatesBundle, invSettingsRows, userPositions] = await Promise.all([
+  const [kpis, fxRatesBundle, invSettingsRows, userPositions, userWishlistRows] = await Promise.all([
     kpiService.getKpisForUser(userRow),
     coreAuditService.getExchangeRates(userId),
     db.select().from(investmentSettings).where(eq(investmentSettings.userId, userId)).limit(1),
     db.select().from(stockPositions).where(eq(stockPositions.userId, userId)),
+    db.select().from(wishlistItems).where(eq(wishlistItems.userId, userId)),
   ]);
   const invSettings = invSettingsRows[0];
   const configuredUsdMadRate = Number(invSettings?.manualUsdMadRate || 0);
@@ -155,6 +161,7 @@ export async function simulateAiActionsImpact(
   const positionByTicker = new Map(
     userPositions.map((pos) => [String(pos.ticker || '').toUpperCase(), pos])
   );
+  const wishlistById = new Map(userWishlistRows.map((item) => [item.id, item]));
 
   const resolveOrderFxToMad = (tickerRaw: unknown, explicitCurrency?: unknown): number => {
     const ticker = String(tickerRaw || '').toUpperCase().trim();
@@ -188,7 +195,17 @@ export async function simulateAiActionsImpact(
   for (const action of safe) {
     const p: any = action.parameters || {};
     const amt = Math.abs(
-      Number(p.amount ?? p.amountMad ?? p.confirmedAmount ?? p.totalNativeAmount ?? p.estimatedValue ?? p.targetAmount ?? 0)
+      Number(
+        p.amount ??
+          p.amountMad ??
+          p.confirmedAmount ??
+          p.totalNativeAmount ??
+          p.actualPrice ??
+          p.estimatedPrice ??
+          p.estimatedValue ??
+          p.targetAmount ??
+          0
+      )
     );
     const beforeSts = runningSafeToSpend;
     let deltaSts = 0;
@@ -215,6 +232,20 @@ export async function simulateAiActionsImpact(
         if (afterWalletBal !== undefined) afterWalletBal += amt;
       } else if (p.type === 'Transfer') {
         if (afterWalletBal !== undefined) afterWalletBal -= amt;
+      }
+    } else if (action.type === 'purchase_wishlist_item') {
+      const targetItem = wishlistById.get(String(p.wishlistItemId || p.itemId || '').trim());
+      const outlay =
+        amt > 0
+          ? amt
+          : Math.max(0, Number(targetItem?.estimatedPriceMad ?? targetItem?.estimatedPrice ?? 0));
+      deltaSts = -outlay;
+      deltaLiq = -outlay;
+      if (afterWalletBal !== undefined) afterWalletBal -= outlay;
+      if (targetItem?.coolingOffUntil && new Date(targetItem.coolingOffUntil).getTime() > Date.now()) {
+        warnings.push(
+          `Cooling-off timer for "${targetItem.name}" is still active until ${new Date(targetItem.coolingOffUntil).toLocaleString()}.`,
+        );
       }
     } else if (action.type === 'contribute_goal' || action.type === 'buy_stock') {
       const fxRate = action.type === 'buy_stock' ? resolveOrderFxToMad(p.ticker, p.currency) : 1;
@@ -861,6 +892,53 @@ export async function executeApprovedAiActions(userId: string, actions: AiAction
           actionType,
           actionPayload:
             typeof p.actionPayload === 'object' && p.actionPayload ? p.actionPayload : {},
+        })
+      );
+    }
+
+    if (action.type === 'create_wishlist_item') {
+      const name = String(p.name || '').trim();
+      const estimatedPrice = Number(p.estimatedPrice ?? p.price ?? p.amount ?? 0);
+      if (!name || !Number.isFinite(estimatedPrice) || estimatedPrice <= 0) {
+        throw new Error('Wishlist proposal requires item name and positive estimatedPrice.');
+      }
+      results.push(
+        await wishlistService.createItem(userId, {
+          name,
+          estimatedPrice,
+          currency: p.currency ? String(p.currency) : 'MAD',
+          targetPrice:
+            p.targetPrice !== undefined && p.targetPrice !== null ? Number(p.targetPrice) : null,
+          category: p.category ? String(p.category) : '🛠️ Home, Tech & Equipment',
+          priority: p.priority || 'medium',
+          walletId: p.walletId ? String(p.walletId) : null,
+          goalId: p.goalId ? String(p.goalId) : null,
+          contextId: p.contextId ? String(p.contextId) : null,
+          bundleId: p.bundleId ? String(p.bundleId) : null,
+          merchant: p.merchant ? String(p.merchant) : null,
+          productUrl: p.productUrl ? String(p.productUrl) : null,
+          notes: p.notes ? String(p.notes) : null,
+          coolingOffHours: p.coolingOffHours !== undefined ? Number(p.coolingOffHours) : 0,
+        })
+      );
+    }
+
+    if (action.type === 'purchase_wishlist_item') {
+      const itemId = String(p.wishlistItemId || p.itemId || '').trim();
+      if (!itemId) {
+        throw new Error('Purchase wishlist proposal requires wishlistItemId.');
+      }
+      results.push(
+        await wishlistService.purchaseItem(userId, itemId, {
+          actualPrice:
+            p.actualPrice !== undefined && p.actualPrice !== null
+              ? Number(p.actualPrice)
+              : undefined,
+          walletId: p.walletId ? String(p.walletId) : undefined,
+          transactionDate: p.transactionDate ? String(p.transactionDate) : undefined,
+          category: p.category ? String(p.category) : undefined,
+          contextId: p.contextId !== undefined ? (p.contextId ? String(p.contextId) : null) : undefined,
+          notes: p.notes ? String(p.notes) : undefined,
         })
       );
     }

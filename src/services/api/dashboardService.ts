@@ -54,6 +54,9 @@ import {
   AccountSecurityEventInfo,
   OnboardingState,
   StarterTemplate,
+  WishlistBundle,
+  WishlistItem,
+  WishlistPriority,
 } from '../../types';
 
 export const dashboardService = {
@@ -100,6 +103,111 @@ export const dashboardService = {
     apiClient.delete<{ success: boolean }>(`/api/contexts/${id}`, token),
   linkTransactionsToContext: (transactionIds: string[], contextId: string | null, token: string | null) =>
     apiClient.post<{ success: boolean; count: number }>('/api/contexts/link-transactions', { transactionIds, contextId }, token),
+  getWishlist: (token: string | null) =>
+    apiClient.get<{ items: WishlistItem[]; bundles: WishlistBundle[] }>('/api/wishlist', token),
+  createWishlistItem: (
+    payload: {
+      name: string;
+      estimatedPrice: number;
+      currency?: string;
+      targetPrice?: number | null;
+      category?: string;
+      priority?: WishlistPriority;
+      walletId?: string | null;
+      goalId?: string | null;
+      contextId?: string | null;
+      bundleId?: string | null;
+      merchant?: string | null;
+      productUrl?: string | null;
+      notes?: string | null;
+      coolingOffHours?: number;
+      targetBuyDate?: string | null;
+    },
+    token: string | null
+  ) => apiClient.post<WishlistItem>('/api/wishlist/items', payload, token),
+  updateWishlistItem: (
+    id: string,
+    payload: Partial<{
+      name: string;
+      estimatedPrice: number;
+      currency: string;
+      targetPrice: number | null;
+      category: string;
+      priority: WishlistPriority;
+      walletId: string | null;
+      goalId: string | null;
+      contextId: string | null;
+      bundleId: string | null;
+      merchant: string | null;
+      productUrl: string | null;
+      notes: string | null;
+      coolingOffHours: number;
+      targetBuyDate: string | null;
+    }>,
+    token: string | null
+  ) => apiClient.put<WishlistItem>(`/api/wishlist/items/${id}`, payload, token),
+  recordWishlistPrice: (
+    id: string,
+    payload: { newPrice: number; targetPrice?: number | null; note?: string },
+    token: string | null
+  ) => apiClient.post<WishlistItem>(`/api/wishlist/items/${id}/price`, payload, token),
+  purchaseWishlistItem: (
+    id: string,
+    payload: {
+      actualPrice?: number;
+      walletId?: string;
+      transactionDate?: string;
+      category?: string;
+      contextId?: string | null;
+      notes?: string;
+      idempotencyKey?: string;
+    },
+    token: string | null
+  ) => apiClient.post<{ item: WishlistItem; transaction: Transaction }>(`/api/wishlist/items/${id}/purchase`, payload, token),
+  archiveWishlistItem: (id: string, token: string | null) =>
+    apiClient.post<WishlistItem>(`/api/wishlist/items/${id}/archive`, {}, token),
+  restoreWishlistItem: (id: string, token: string | null) =>
+    apiClient.post<WishlistItem>(`/api/wishlist/items/${id}/restore`, {}, token),
+  deleteWishlistItem: (id: string, token: string | null) =>
+    apiClient.delete<{ deleted: boolean; id: string }>(`/api/wishlist/items/${id}`, token),
+  createWishlistBundle: (
+    payload: {
+      name: string;
+      description?: string | null;
+      contextId?: string | null;
+      targetDate?: string | null;
+      itemIds?: string[];
+    },
+    token: string | null
+  ) => apiClient.post<WishlistBundle>('/api/wishlist/bundles', payload, token),
+  updateWishlistBundle: (
+    id: string,
+    payload: {
+      name?: string;
+      description?: string | null;
+      contextId?: string | null;
+      targetDate?: string | null;
+      status?: 'active' | 'purchased' | 'archived';
+      itemIds?: string[];
+    },
+    token: string | null
+  ) => apiClient.put<WishlistBundle>(`/api/wishlist/bundles/${id}`, payload, token),
+  purchaseWishlistBundle: (
+    id: string,
+    payload: {
+      walletId?: string;
+      transactionDate?: string;
+      itemOverrides?: Record<string, number>;
+    },
+    token: string | null
+  ) =>
+    apiClient.post<{ bundle: WishlistBundle; purchasedItems: WishlistItem[]; transactions: Transaction[] }>(
+      `/api/wishlist/bundles/${id}/purchase`,
+      payload,
+      token
+    ),
+  deleteWishlistBundle: (id: string, token: string | null) =>
+    apiClient.delete<{ deleted: boolean; id: string }>(`/api/wishlist/bundles/${id}`, token),
   getDashboardBootstrap: (
     token: string | null,
     scope: 'core' | 'history' | 'radar' | 'ledger' | 'all' = 'core',
@@ -127,6 +235,8 @@ export const dashboardService = {
       goals?: Goal[];
       subscriptions?: Subscription[];
       contexts?: FinancialContext[];
+      wishlistItems?: WishlistItem[];
+      wishlistBundles?: WishlistBundle[];
       investmentsData?: InvestmentsData | null;
       operationalRadar?: {
         upcomingCommitments: CommitmentOccurrence[];
