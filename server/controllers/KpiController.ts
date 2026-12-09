@@ -16,6 +16,7 @@ import { subscriptionService } from '../services/SubscriptionService.js';
 import { transactionService } from '../services/TransactionService.js';
 import { walletService } from '../services/WalletService.js';
 import { coreAuditService } from '../services/CoreAuditService.js';
+import { wishlistService } from '../services/WishlistService.js';
 import { resolveContextStatusFromDates, serializeContext } from './ContextController.js';
 
 import { sliceTransactionsWindow } from '../../src/lib/bootstrapScopes.js';
@@ -219,7 +220,7 @@ export class KpiController {
         });
       }
 
-      // Core bootstrap load (fast Frame-1 Overview): query core ledger + settings + goals + subs + contexts
+      // Core bootstrap load (fast Frame-1 Overview): query core ledger + settings + goals + subs + contexts + wishlist
       const [
         rawTransactions,
         allSplits,
@@ -230,6 +231,7 @@ export class KpiController {
         goals,
         subscriptions,
         contexts,
+        wishlistData,
       ] = await Promise.all([
         transactionRepository.findAllByUserId(userId),
         transactionRepository.findSplitsByUserId(userId),
@@ -240,6 +242,7 @@ export class KpiController {
         goalService.getGoalsForUser(userId),
         subscriptionService.getSubscriptionsForUser(userId, userWallets),
         this.loadResolvedContexts(userId),
+        wishlistService.getWishlistForUser(userId).catch(() => ({ items: [], bundles: [] })),
       ]);
 
       const fullTransactions = await transactionService.getTransactionsForUser(userId, {
@@ -271,6 +274,8 @@ export class KpiController {
           goals,
           subscriptions,
           contexts,
+          wishlistItems: wishlistData.items,
+          wishlistBundles: wishlistData.bundles,
         });
       }
 
@@ -313,6 +318,8 @@ export class KpiController {
         goals,
         subscriptions,
         contexts,
+        wishlistItems: wishlistData.items,
+        wishlistBundles: wishlistData.bundles,
         investmentsData,
         operationalRadar,
       });

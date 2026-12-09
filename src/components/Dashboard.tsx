@@ -52,6 +52,9 @@ const BudgetsTab = lazy(() =>
 const GoalsTab = lazy(() =>
   import('./dashboard/GoalsTab').then((m) => ({ default: m.GoalsTab }))
 );
+const WishlistTab = lazy(() =>
+  import('./dashboard/wishlist/WishlistTab').then((m) => ({ default: m.WishlistTab }))
+);
 const SubscriptionsTab = lazy(() =>
   import('./dashboard/SubscriptionsTab').then((m) => ({ default: m.SubscriptionsTab }))
 );
@@ -146,6 +149,8 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
     contexts,
     goals,
     subscriptions,
+    wishlistItems,
+    wishlistBundles,
     investmentsData,
     operationalRadar,
     transactionsWindow,
@@ -158,6 +163,17 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
     handleContributeToGoal,
     handleWithdrawFromGoal,
     handleDeleteGoal,
+    handleCreateWishlistItem,
+    handleUpdateWishlistItem,
+    handleRecordWishlistPrice,
+    handlePurchaseWishlistItem,
+    handleArchiveWishlistItem,
+    handleRestoreWishlistItem,
+    handleDeleteWishlistItem,
+    handleCreateWishlistBundle,
+    handleUpdateWishlistBundle,
+    handlePurchaseWishlistBundle,
+    handleDeleteWishlistBundle,
     handleCreateSubscription,
     handleUpdateSubscription,
     handleDeleteSubscription,
@@ -597,6 +613,33 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
             />
           )}
 
+          {activeTab === 'wishlist' && (
+            <WishlistTab
+              wishlistItems={wishlistItems}
+              wishlistBundles={wishlistBundles}
+              kpis={kpis}
+              goals={goals}
+              budgets={budgets}
+              transactions={transactions}
+              contexts={contexts}
+              isSaving={isSaving}
+              setActiveTab={setActiveTab}
+              openTransaction={openTransaction}
+              onCreateItem={handleCreateWishlistItem}
+              onUpdateItem={handleUpdateWishlistItem}
+              onRecordPrice={handleRecordWishlistPrice}
+              onPurchaseItem={handlePurchaseWishlistItem}
+              onArchiveItem={handleArchiveWishlistItem}
+              onRestoreItem={handleRestoreWishlistItem}
+              onDeleteItem={handleDeleteWishlistItem}
+              onCreateBundle={handleCreateWishlistBundle}
+              onUpdateBundle={handleUpdateWishlistBundle}
+              onPurchaseBundle={handlePurchaseWishlistBundle}
+              onDeleteBundle={handleDeleteWishlistBundle}
+              onToast={(message, type = 'success') => setToast({ message, type })}
+            />
+          )}
+
           {activeTab === 'subscriptions' && (
             <SubscriptionsTab
               subscriptions={subscriptions}
@@ -702,6 +745,8 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
             <ContextsTab
               contexts={contexts}
               transactions={transactions}
+              wishlistItems={wishlistItems}
+              onOpenWishlist={() => setActiveTab('wishlist')}
               handleCreateContext={handleCreateContext}
               handleUpdateContext={handleUpdateContext}
               handleDeleteContext={handleDeleteContext}
@@ -735,6 +780,7 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
             debts={debts}
             goals={goals}
             subscriptions={subscriptions}
+            wishlistItems={wishlistItems}
             investmentsData={investmentsData}
           />
         </Suspense>

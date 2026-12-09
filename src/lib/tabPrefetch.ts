@@ -11,6 +11,7 @@ const TAB_LOADERS: Partial<Record<DashboardTab, () => Promise<unknown>>> = {
   budgets: () => import('../components/dashboard/BudgetsTab'),
   debts: () => import('../components/dashboard/DebtsTab'),
   goals: () => import('../components/dashboard/GoalsTab'),
+  wishlist: () => import('../components/dashboard/wishlist/WishlistTab'),
   subscriptions: () => import('../components/dashboard/SubscriptionsTab'),
   calendar: () => import('../components/dashboard/FinancialCalendarTab'),
   reports: () => import('../components/dashboard/ReportsTab'),

@@ -777,5 +777,85 @@ test('imageUpload helpers validate image extensions and normalize base64 byte si
   assert.equal(formatImageBytes(245_760), '240 KB');
 });
 
+test('sanitizeAiActions and buildAiContextSnapshot support Wishlist capabilities and live snapshot', () => {
+  const wishlistSanitized = sanitizeAiActions([
+    {
+      type: 'create_wishlist_item',
+      summary: 'Add Keychron keyboard to Wishlist',
+      parameters: { name: 'Keychron Keyboard', estimatedPrice: 900, priority: 'high' },
+    },
+    {
+      type: 'purchase_wishlist_item',
+      summary: 'Purchase Keychron keyboard',
+      parameters: { itemId: 'wl-1', actualPrice: 780 },
+    },
+  ]);
 
+  assert.equal(wishlistSanitized.length, 2);
+  assert.deepEqual(
+    wishlistSanitized.map((a) => a.type),
+    ['create_wishlist_item', 'purchase_wishlist_item'],
+  );
+
+  const snapshot: any = buildAiContextSnapshot({
+    kpis: sampleKpis,
+    transactions: sampleTransactions,
+    debts: [],
+    budgets: [],
+    payrolls: [],
+    wishlistItems: [
+      {
+        id: 'wl-1',
+        userId: 'u1',
+        name: 'Keychron Keyboard',
+        estimatedPrice: 900,
+        currency: 'MAD',
+        estimatedPriceMad: 900,
+        initialPrice: 950,
+        targetPrice: 800,
+        actualPaidPrice: null,
+        category: '🛠️ Home, Tech & Equipment',
+        priority: 'high',
+        status: 'wanted',
+        walletId: null,
+        goalId: null,
+        contextId: null,
+        bundleId: 'bun-1',
+        merchant: 'Keychron',
+        productUrl: null,
+        notes: null,
+        coolingOffHours: 0,
+        coolingOffUntil: null,
+        priceHistory: [],
+        linkedTransactionId: null,
+        targetBuyDate: null,
+        purchasedAt: null,
+        archivedAt: null,
+        createdAt: '2026-12-01T00:00:00Z',
+        updatedAt: '2026-12-01T00:00:00Z',
+      },
+    ],
+    wishlistBundles: [
+      {
+        id: 'bun-1',
+        userId: 'u1',
+        name: 'Desk Upgrade',
+        description: null,
+        contextId: null,
+        targetDate: null,
+        status: 'active',
+        createdAt: '2026-12-01T00:00:00Z',
+        updatedAt: '2026-12-01T00:00:00Z',
+      },
+    ],
+  });
+
+  assert.ok(snapshot.wishlist);
+  assert.equal(snapshot.wishlist.summary.activeCount, 1);
+  assert.equal(snapshot.wishlist.summary.activeTotalMad, 900);
+  assert.equal(snapshot.wishlist.activeItems.length, 1);
+  assert.equal(snapshot.wishlist.activeItems[0].name, 'Keychron Keyboard');
+  assert.equal(snapshot.wishlist.activeBundles.length, 1);
+  assert.equal(snapshot.wishlist.activeBundles[0].name, 'Desk Upgrade');
+});
 

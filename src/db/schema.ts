@@ -947,6 +947,8 @@ export const usersRelations = relations(users, ({ many, one }) => ({
   financialContexts: many(financialContexts),
   goals: many(goals),
   subscriptions: many(subscriptions),
+  wishlistBundles: many(wishlistBundles),
+  wishlistItems: many(wishlistItems),
   notificationDevices: many(notificationDevices),
   pushSubscriptions: many(pushSubscriptions),
   notificationPreferences: one(notificationPreferences),
@@ -1158,6 +1160,96 @@ export const stockOrdersRelations = relations(stockOrders, ({ one }) => ({
     references: [transactions.id],
   }),
 }));
+
+// ─── Wishlist & Planned Purchases ─────────────────────────────────────────────
+
+export const wishlistBundles = pgTable('wishlist_bundles', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  userId: uuid('user_id').references(() => users.id, { onDelete: 'cascade' }).notNull(),
+  name: text('name').notNull(),
+  description: text('description'),
+  contextId: uuid('context_id').references(() => financialContexts.id, { onDelete: 'set null' }),
+  targetDate: timestamp('target_date'),
+  status: text('status').default('active').notNull(), // 'active' | 'purchased' | 'archived'
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+}, (table) => [
+  index('wishlist_bundles_user_created_idx').on(table.userId, table.createdAt),
+]);
+
+export const wishlistItems = pgTable('wishlist_items', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  userId: uuid('user_id').references(() => users.id, { onDelete: 'cascade' }).notNull(),
+  name: text('name').notNull(),
+  estimatedPrice: decimal('estimated_price').notNull(),
+  currency: text('currency').default('MAD').notNull(),
+  estimatedPriceMad: decimal('estimated_price_mad').notNull(),
+  initialPrice: decimal('initial_price').notNull(),
+  targetPrice: decimal('target_price'),
+  actualPaidPrice: decimal('actual_paid_price'),
+  category: text('category').default('🛍️ Shopping & Personal').notNull(),
+  priority: text('priority').default('medium').notNull(), // 'essential' | 'high' | 'medium' | 'someday'
+  status: text('status').default('wanted').notNull(), // 'wanted' | 'purchased' | 'archived'
+  walletId: uuid('wallet_id').references(() => wallets.id, { onDelete: 'set null' }),
+  goalId: uuid('goal_id').references(() => goals.id, { onDelete: 'set null' }),
+  contextId: uuid('context_id').references(() => financialContexts.id, { onDelete: 'set null' }),
+  bundleId: uuid('bundle_id').references(() => wishlistBundles.id, { onDelete: 'set null' }),
+  merchant: text('merchant'),
+  productUrl: text('product_url'),
+  notes: text('notes'),
+  coolingOffHours: integer('cooling_off_hours').default(0).notNull(),
+  coolingOffUntil: timestamp('cooling_off_until'),
+  priceHistoryJson: text('price_history_json').default('[]').notNull(),
+  linkedTransactionId: uuid('linked_transaction_id').references(() => transactions.id, { onDelete: 'set null' }),
+  targetBuyDate: timestamp('target_buy_date'),
+  purchasedAt: timestamp('purchased_at'),
+  archivedAt: timestamp('archived_at'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+}, (table) => [
+  index('wishlist_items_user_status_created_idx').on(table.userId, table.status, table.createdAt),
+  index('wishlist_items_bundle_id_idx').on(table.bundleId),
+]);
+
+export const wishlistBundlesRelations = relations(wishlistBundles, ({ one, many }) => ({
+  user: one(users, {
+    fields: [wishlistBundles.userId],
+    references: [users.id],
+  }),
+  context: one(financialContexts, {
+    fields: [wishlistBundles.contextId],
+    references: [financialContexts.id],
+  }),
+  items: many(wishlistItems),
+}));
+
+export const wishlistItemsRelations = relations(wishlistItems, ({ one }) => ({
+  user: one(users, {
+    fields: [wishlistItems.userId],
+    references: [users.id],
+  }),
+  wallet: one(wallets, {
+    fields: [wishlistItems.walletId],
+    references: [wallets.id],
+  }),
+  goal: one(goals, {
+    fields: [wishlistItems.goalId],
+    references: [goals.id],
+  }),
+  context: one(financialContexts, {
+    fields: [wishlistItems.contextId],
+    references: [financialContexts.id],
+  }),
+  bundle: one(wishlistBundles, {
+    fields: [wishlistItems.bundleId],
+    references: [wishlistBundles.id],
+  }),
+  linkedTransaction: one(transactions, {
+    fields: [wishlistItems.linkedTransactionId],
+    references: [transactions.id],
+  }),
+}));
+
 
 
 

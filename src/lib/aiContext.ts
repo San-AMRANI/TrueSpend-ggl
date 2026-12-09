@@ -13,7 +13,15 @@ import type {
   FinancialIntegrityReport,
   ExternalWealthItem,
   User,
+  WishlistBundle,
+  WishlistItem,
 } from '../types/index.js';
+import {
+  computeWishlistSummary,
+  evaluateCoolingOffStatus,
+  evaluateWishlistAffordability,
+  evaluateWishlistBundle,
+} from './wishlistEngine.js';
 import {
   financialPeriodLabel,
   getCurrentFinancialMonth,
@@ -103,6 +111,8 @@ export function buildAiContextSnapshot({
   contexts = [],
   investmentsData = null,
   operationalRadar = null,
+  wishlistItems = [],
+  wishlistBundles = [],
   userSettings = null,
   userProfile = null,
   focusScopes = ['all'],
@@ -118,6 +128,8 @@ export function buildAiContextSnapshot({
   contexts?: FinancialContext[];
   investmentsData?: InvestmentsData | null;
   operationalRadar?: AiOperationalRadarSnapshot | null;
+  wishlistItems?: WishlistItem[];
+  wishlistBundles?: WishlistBundle[];
   userSettings?: Record<string, any> | null;
   userProfile?: Partial<User> | null;
   focusScopes?: AiDataFocusScope[];
@@ -444,6 +456,7 @@ export function buildAiContextSnapshot({
         'Analytics (Daily Living Burn, Spend Size Distribution, Weekday Spend Profile, Budget Pacing, Multi-Cycle Trend, 90d Heatmap)',
         'Financial Calendar & Reports (Payday Cycles, 90d Commitment Radar, Automated Monthly Pocket-Sweep Closeout, Cash Recovery & Yearly Audit)',
         'Debts & Goals (Payables/Receivables, APR Payoff, Forgiveness, Linked Goal Vaults)',
+        'Wishlist (Planned Items, Shopping Bundles, Anti-Impulse Cooling-Off Timers, Price Watch, Goal/Context Links & 1-Tap Purchase)',
         'Spending Contexts (Trips, Projects, Life Events separated from Routine Budgets)',
         'Calculators (What-If Purchase, Loan, Savings & Compound Simulators)',
         'Settings (6-Section Workspace: General, Appearance, Payday & Automation, Notifications, Security, Backups & Mobile + Android Companion Auto-Logging Listener & Seamless In-Place Auto-Updater)',
@@ -1032,6 +1045,85 @@ export function buildAiContextSnapshot({
             notes: ctx.notes || null,
           }))
         : [],
+
+    wishlist: (() => {
+      const wishlistSummary = computeWishlistSummary({
+        items: wishlistItems,
+        bundles: wishlistBundles,
+        kpis,
+        budgets,
+        transactions,
+        goals,
+      });
+      const goalById = new Map(goals.map((g) => [g.id, g]));
+      const contextById = new Map(contexts.map((c) => [c.id, c]));
+      const activeItems = wishlistItems
+        .filter((item) => item.status === 'wanted')
+        .slice(0, 30)
+        .map((item) => {
+          const cool = evaluateCoolingOffStatus(item);
+          const linkedGoal = item.goalId ? goalById.get(item.goalId) ?? null : null;
+          const aff = evaluateWishlistAffordability({
+            outlayMad: item.estimatedPriceMad || item.estimatedPrice,
+            category: item.category,
+            goal: linkedGoal,
+            kpis,
+            budgets,
+            transactions,
+            coolingOff: cool,
+          });
+          return {
+            id: item.id,
+            name: item.name,
+            estimatedPriceMad: amountOf(item.estimatedPriceMad || item.estimatedPrice),
+            currency: item.currency,
+            targetPrice: item.targetPrice != null ? amountOf(item.targetPrice) : null,
+            priority: item.priority,
+            category: item.category,
+            verdict: aff.verdict,
+            verdictLabel: aff.verdictLabel,
+            coolingOffRemaining: cool.remainingLabel,
+            goalName: linkedGoal?.name || null,
+            contextName: item.contextId ? contextById.get(item.contextId)?.name || null : null,
+            merchant: item.merchant || null,
+          };
+        });
+      const activeBundles = wishlistBundles
+        .filter((b) => b.status === 'active')
+        .slice(0, 10)
+        .map((b) => {
+          const ev = evaluateWishlistBundle({
+            bundle: b,
+            items: wishlistItems,
+            kpis,
+            budgets,
+            transactions,
+            goals,
+          });
+          return {
+            id: b.id,
+            name: b.name,
+            activeItemsCount: ev.activeItems.length,
+            totalActiveMad: ev.totalActiveMad,
+            verdict: ev.affordability.verdict,
+            verdictLabel: ev.affordability.verdictLabel,
+          };
+        });
+      return {
+        summary: {
+          activeCount: wishlistSummary.activeCount,
+          activeTotalMad: wishlistSummary.activeTotalMad,
+          readySafeCount: wishlistSummary.readySafeCount,
+          coolingOffCount: wishlistSummary.coolingOffCount,
+          priceDropsCount: wishlistSummary.priceDropsCount,
+          purchasedCount: wishlistSummary.purchasedCount,
+          netSavedVsPlanMad: wishlistSummary.netSavedVsPlanMad,
+          avoidedImpulseSpendMad: wishlistSummary.avoidedImpulseSpendMad,
+        },
+        activeItems,
+        activeBundles,
+      };
+    })(),
 
     currentPeriodTransactions: periodTransactions
       .sort((left, right) => new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime())

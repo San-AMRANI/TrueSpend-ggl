@@ -1380,9 +1380,73 @@ const CORE_DDL_STATEMENTS: Array<{ sql: string; optional?: boolean; label: strin
     optional: true,
     sql: `CREATE INDEX IF NOT EXISTS "cycle_closeout_runs_user_executed_idx" ON "cycle_closeout_runs"("user_id", "executed_at" DESC)`,
   },
+
+  // Wishlist & Planned Purchases tables
+  {
+    label: 'table wishlist_bundles',
+    sql: `CREATE TABLE IF NOT EXISTS "wishlist_bundles" (
+      "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      "user_id" uuid NOT NULL REFERENCES "users"("id") ON DELETE CASCADE,
+      "name" text NOT NULL,
+      "description" text,
+      "context_id" uuid REFERENCES "financial_contexts"("id") ON DELETE SET NULL,
+      "target_date" timestamp,
+      "status" text NOT NULL DEFAULT 'active',
+      "created_at" timestamp NOT NULL DEFAULT now(),
+      "updated_at" timestamp NOT NULL DEFAULT now()
+    )`,
+  },
+  {
+    label: 'idx wishlist_bundles_user_created_idx',
+    optional: true,
+    sql: `CREATE INDEX IF NOT EXISTS "wishlist_bundles_user_created_idx" ON "wishlist_bundles"("user_id", "created_at" DESC)`,
+  },
+  {
+    label: 'table wishlist_items',
+    sql: `CREATE TABLE IF NOT EXISTS "wishlist_items" (
+      "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      "user_id" uuid NOT NULL REFERENCES "users"("id") ON DELETE CASCADE,
+      "name" text NOT NULL,
+      "estimated_price" numeric NOT NULL,
+      "currency" text NOT NULL DEFAULT 'MAD',
+      "estimated_price_mad" numeric NOT NULL,
+      "initial_price" numeric NOT NULL,
+      "target_price" numeric,
+      "actual_paid_price" numeric,
+      "category" text NOT NULL DEFAULT '🛍️ Shopping & Personal',
+      "priority" text NOT NULL DEFAULT 'medium',
+      "status" text NOT NULL DEFAULT 'wanted',
+      "wallet_id" uuid REFERENCES "wallets"("id") ON DELETE SET NULL,
+      "goal_id" uuid REFERENCES "goals"("id") ON DELETE SET NULL,
+      "context_id" uuid REFERENCES "financial_contexts"("id") ON DELETE SET NULL,
+      "bundle_id" uuid REFERENCES "wishlist_bundles"("id") ON DELETE SET NULL,
+      "merchant" text,
+      "product_url" text,
+      "notes" text,
+      "cooling_off_hours" integer NOT NULL DEFAULT 0,
+      "cooling_off_until" timestamp,
+      "price_history_json" text NOT NULL DEFAULT '[]',
+      "linked_transaction_id" uuid REFERENCES "transactions"("id") ON DELETE SET NULL,
+      "target_buy_date" timestamp,
+      "purchased_at" timestamp,
+      "archived_at" timestamp,
+      "created_at" timestamp NOT NULL DEFAULT now(),
+      "updated_at" timestamp NOT NULL DEFAULT now()
+    )`,
+  },
+  {
+    label: 'idx wishlist_items_user_status_created_idx',
+    optional: true,
+    sql: `CREATE INDEX IF NOT EXISTS "wishlist_items_user_status_created_idx" ON "wishlist_items"("user_id", "status", "created_at" DESC)`,
+  },
+  {
+    label: 'idx wishlist_items_bundle_id_idx',
+    optional: true,
+    sql: `CREATE INDEX IF NOT EXISTS "wishlist_items_bundle_id_idx" ON "wishlist_items"("bundle_id")`,
+  },
 ];
 
-const CURRENT_SCHEMA_VERSION = 2026112801;
+const CURRENT_SCHEMA_VERSION = 2026120801;
 
 export async function ensureDatabaseSchema(): Promise<void> {
   if (!global._schemaReadyPromise) {

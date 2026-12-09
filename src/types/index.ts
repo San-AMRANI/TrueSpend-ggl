@@ -585,7 +585,8 @@ export type DashboardTab =
   | 'users'
   | 'chat'
   | 'reports'
-  | 'contexts';
+  | 'contexts'
+  | 'wishlist';
 
 export type WalletsWorkbenchSection =
   | 'wallets'
@@ -1865,6 +1866,59 @@ export interface CycleCloseoutRunRecord {
   snapshotId: string | null;
   summary: Record<string, any>;
   executedAt: string;
+}
+
+export type WishlistPriority = 'essential' | 'high' | 'medium' | 'someday';
+export type WishlistItemStatus = 'wanted' | 'cooling_off' | 'ready' | 'purchased' | 'archived';
+export type WishlistBundleStatus = 'active' | 'purchased' | 'archived';
+
+export interface WishlistPricePoint {
+  price: number;
+  recordedAt: string;
+  note?: string | null;
+}
+
+export interface WishlistItem {
+  id: string;
+  userId: string;
+  name: string;
+  estimatedPrice: number;
+  currency: string;
+  estimatedPriceMad: number;
+  initialPrice: number;
+  targetPrice: number | null;
+  actualPaidPrice: number | null;
+  category: string;
+  priority: WishlistPriority;
+  status: WishlistItemStatus;
+  walletId: string | null;
+  goalId: string | null;
+  contextId: string | null;
+  bundleId: string | null;
+  merchant: string | null;
+  productUrl: string | null;
+  notes: string | null;
+  coolingOffHours: number;
+  coolingOffUntil: string | null;
+  priceHistory: WishlistPricePoint[];
+  linkedTransactionId: string | null;
+  targetBuyDate: string | null;
+  purchasedAt: string | null;
+  archivedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WishlistBundle {
+  id: string;
+  userId: string;
+  name: string;
+  description: string | null;
+  contextId: string | null;
+  targetDate: string | null;
+  status: WishlistBundleStatus;
+  createdAt: string;
+  updatedAt: string;
 }
 
 
