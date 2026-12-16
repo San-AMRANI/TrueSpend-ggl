@@ -424,7 +424,7 @@ export function computePortfolioReturnMetrics(params: {
     totalReturnWithDividendsMad,
   } = params;
 
-  const denominator = totalCostBasisMad > 0 ? totalCostBasisMad : netContributionsMad;
+  const denominator = netContributionsMad > 0 ? netContributionsMad : totalCostBasisMad;
   const allTimeSimpleReturnPercent =
     denominator > 0
       ? Number((((currentValueMad - denominator) / denominator) * 100).toFixed(2))
@@ -468,8 +468,8 @@ export function computePortfolioReturnMetrics(params: {
     return Number(((pnlDelta / Math.max(refPoint.costBasisMad, latest.costBasisMad)) * 100).toFixed(2));
   };
 
-  const weeklyReturnPercent = calcHistoryWindowReturn(7) ?? allTimeSimpleReturnPercent;
-  const monthlyReturnPercent = calcHistoryWindowReturn(30) ?? allTimeSimpleReturnPercent;
+  const weeklyReturnPercent = calcHistoryWindowReturn(7);
+  const monthlyReturnPercent = calcHistoryWindowReturn(30);
   const quarterlyReturnPercent = calcHistoryWindowReturn(90);
   const oneYearReturnPercent = calcHistoryWindowReturn(365);
 
@@ -512,9 +512,7 @@ export function computePortfolioReturnMetrics(params: {
       twrPercent = Number(((compound - 1) * 100).toFixed(2));
     }
   }
-  if (twrPercent === null && allTimeSimpleReturnPercent !== null) {
-    twrPercent = allTimeSimpleReturnPercent;
-  }
+
 
   // XIRR from dated orders or capital flows
   const cashFlows: { date: Date; amount: number }[] = [];
@@ -1014,6 +1012,7 @@ export function computePortfolioRiskAnalysis(params: {
   storedDailyBarsBySymbol: Record<string, DailyOhlcvBar[]>;
   riskFreeRatePercent: number;
   uninvestedCashMad?: number;
+  cashByCurrencyMad?: Record<string, number>;
 }): PortfolioRiskAnalysis {
   const {
     positions,
@@ -1021,6 +1020,7 @@ export function computePortfolioRiskAnalysis(params: {
     storedDailyBarsBySymbol,
     riskFreeRatePercent,
     uninvestedCashMad = 0,
+    cashByCurrencyMad,
   } = params;
 
   const sortedPos = [...positions].sort((a, b) => (b.marketValueMad || 0) - (a.marketValueMad || 0));
@@ -1058,8 +1058,17 @@ export function computePortfolioRiskAnalysis(params: {
   }
 
   if (uninvestedCashMad > 0.5) {
-    assetClassMap.set('Investment Cash / Stablecoin Reserve', uninvestedCashMad);
-    currencyMap.set('USD / Stablecoin', (currencyMap.get('USD / Stablecoin') || 0) + uninvestedCashMad);
+    assetClassMap.set('Investable Cash & Reserves', uninvestedCashMad);
+    const entries = cashByCurrencyMad
+      ? Object.entries(cashByCurrencyMad).filter(([, v]) => Number.isFinite(v) && v > 0.5)
+      : [];
+    if (entries.length > 0) {
+      for (const [label, val] of entries) {
+        currencyMap.set(label, (currencyMap.get(label) || 0) + val);
+      }
+    } else {
+      currencyMap.set('MAD', (currencyMap.get('MAD') || 0) + uninvestedCashMad);
+    }
   }
 
   const toAllocationArray = (m: Map<string, number>, denom: number) =>

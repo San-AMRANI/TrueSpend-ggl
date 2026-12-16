@@ -617,6 +617,13 @@ export function useDashboardData(token: string | null, experienceTier?: Experien
     try {
       const created = await dashboardService.createWallet(payload, token);
       await refreshLedger();
+      if (payload.type === 'Investment' && isAdvancedTier) {
+        const invData = await dashboardService.getInvestmentsData(token).catch(() => null);
+        if (invData) {
+          setInvestmentsData(invData);
+          setHasInvestments(true);
+        }
+      }
       return created;
     } finally {
       setIsSaving(false);
@@ -919,6 +926,9 @@ export function useDashboardData(token: string | null, experienceTier?: Experien
     currency?: string;
     annualDividendPerShare?: number;
     targetWeightPercent?: number;
+    targetPrice?: number | null;
+    alertAbove?: number | null;
+    alertBelow?: number | null;
     convictionThesis?: string;
     isWatchlistOnly?: boolean;
     walletId?: string | null;
@@ -951,6 +961,9 @@ export function useDashboardData(token: string | null, experienceTier?: Experien
       currency?: string;
       annualDividendPerShare?: number;
       targetWeightPercent?: number;
+      targetPrice?: number | null;
+      alertAbove?: number | null;
+      alertBelow?: number | null;
       convictionThesis?: string | null;
       walletId?: string | null;
       isWatchlistOnly?: boolean;
@@ -988,6 +1001,9 @@ export function useDashboardData(token: string | null, experienceTier?: Experien
     shares?: number;
     pricePerShare?: number;
     totalNativeAmount?: number;
+    feeNative?: number;
+    taxNative?: number;
+    executedAt?: string;
     walletId?: string | null;
     syncWithWallet?: boolean;
     notes?: string;

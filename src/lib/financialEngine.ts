@@ -171,7 +171,10 @@ export function computeFinancialState(input: FinancialEngineInput) {
     const isSavingsWalletTx = txSourceWallet?.type === 'Savings';
     // Only exclude explicit Investment or Savings category allocations from daily/monthly living spend.
     // Real living expenses (e.g. Dining, Groceries, Transport) paid from any wallet—even one tagged as 'Savings'—must count as true expenses.
-    const isCapitalReserveOutflow = isInvestmentCategory || isInvestmentWalletTx || (isSavingsCategory && tx.type === 'Expense');
+    const isReconciliationTx =
+      (tx.category || '').trim() === '⚖️ Portfolio Reconciliation' ||
+      (tx.category || '').trim().toLowerCase() === 'portfolio reconciliation';
+    const isCapitalReserveOutflow = isReconciliationTx || isInvestmentCategory || isInvestmentWalletTx || (isSavingsCategory && tx.type === 'Expense');
     const reimbursableAmt = tx.type === 'Expense' && !isPayableTx ? reimbursedAmountOf(tx) : 0;
     const netExpense = Math.max(0, txAmount - reimbursableAmt);
     const isReimbInflow = tx.type === 'Income' && isReimbursementIncome(tx);
@@ -203,7 +206,9 @@ export function computeFinancialState(input: FinancialEngineInput) {
           monthlySavingsFunded += txAmount;
         }
       } else if (tx.type === 'Expense') {
-        if (isInvestmentCategory || isInvestmentWalletTx) {
+        if (isReconciliationTx) {
+          // Reconciliation adjusts brokerage cash balance only; never counts as spend or investment deployment.
+        } else if (isInvestmentCategory || isInvestmentWalletTx) {
           monthlyStockPurchasesMad += netExpense;
           // Only count against monthlyInvestmentFunded if paid from a non-Investment wallet (Bank/Cash),
           // because funds inside an Investment wallet were already counted when transferred into the reserve.
@@ -224,7 +229,7 @@ export function computeFinancialState(input: FinancialEngineInput) {
         }
       }
       if (tx.type === 'Income') {
-        if (!isReimbInflow) {
+        if (!isReimbInflow && !isReconciliationTx) {
           monthlyIncome += txAmount;
           if (isInvestmentCategory || isInvestmentWalletTx || (tx.category || '').toLowerCase().includes('dividend')) {
             monthlyDividendIncomeMad += txAmount;
@@ -244,7 +249,7 @@ export function computeFinancialState(input: FinancialEngineInput) {
           dailySpent += txAmount;
         }
       }
-      if (tx.type === 'Income' && !isReimbInflow) todaysIncome += txAmount;
+      if (tx.type === 'Income' && !isReimbInflow && !isReconciliationTx) todaysIncome += txAmount;
     }
   }
 

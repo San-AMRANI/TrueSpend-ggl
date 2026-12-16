@@ -1,6 +1,6 @@
 import { db } from '../../src/db/index.js';
-import { stockPositions, stockOrders, wallets } from '../../src/db/schema.js';
-import { eq, desc, and, sql } from 'drizzle-orm';
+import { stockPositions, stockOrders, wallets, portfolioDailySnapshots } from '../../src/db/schema.js';
+import { eq, desc, asc, and, sql } from 'drizzle-orm';
 import { resolveStockSectorCategory } from '../../src/lib/stockCategories.js';
 
 export interface CreateStockPositionParams {
@@ -10,6 +10,16 @@ export interface CreateStockPositionParams {
   companyName: string;
   market: string;
   sector: string;
+  instrumentType?: string | null;
+  rawHeldTicker?: string | null;
+  underlyingTicker?: string | null;
+  exchange?: string | null;
+  country?: string | null;
+  targetPrice?: string | null;
+  alertAbove?: string | null;
+  alertBelow?: string | null;
+  dataSource?: string | null;
+  priceUpdatedAt?: Date | null;
   shares: string;
   avgCostPerShare: string;
   currentPrice: string;
@@ -31,6 +41,9 @@ export interface CreateStockOrderParams {
   totalNativeAmount: string;
   totalMadAmount: string;
   exchangeRateUsed: string;
+  feeNative?: string;
+  taxNative?: string;
+  accountSource?: string;
   realizedPnlMad?: string;
   notes?: string | null;
   executedAt?: Date;
@@ -96,6 +109,16 @@ export class InvestmentRepository {
         companyName: cleanCompanyName,
         market: cleanMarket,
         sector: resolvedSector,
+        ...(data.instrumentType ? { instrumentType: data.instrumentType } : {}),
+        ...(data.rawHeldTicker ? { rawHeldTicker: data.rawHeldTicker } : {}),
+        ...(data.underlyingTicker ? { underlyingTicker: data.underlyingTicker } : {}),
+        ...(data.exchange ? { exchange: data.exchange } : {}),
+        ...(data.country ? { country: data.country } : {}),
+        targetPrice: data.targetPrice ?? null,
+        alertAbove: data.alertAbove ?? null,
+        alertBelow: data.alertBelow ?? null,
+        dataSource: data.dataSource || 'manual',
+        priceUpdatedAt: data.priceUpdatedAt ?? new Date(),
         shares: data.shares || '0',
         avgCostPerShare: data.avgCostPerShare || '0',
         currentPrice: data.currentPrice || data.avgCostPerShare || '0',
@@ -159,6 +182,14 @@ export class InvestmentRepository {
     return rows[0] || null;
   }
 
+  async findOrdersByPositionId(positionId: string, userId: string) {
+    return await db
+      .select()
+      .from(stockOrders)
+      .where(and(eq(stockOrders.positionId, positionId), eq(stockOrders.userId, userId)))
+      .orderBy(asc(stockOrders.executedAt));
+  }
+
   async createOrder(data: CreateStockOrderParams) {
     const inserted = await db
       .insert(stockOrders)
@@ -173,6 +204,9 @@ export class InvestmentRepository {
         totalNativeAmount: data.totalNativeAmount,
         totalMadAmount: data.totalMadAmount,
         exchangeRateUsed: data.exchangeRateUsed || '1',
+        feeNative: data.feeNative || '0',
+        taxNative: data.taxNative || '0',
+        accountSource: data.accountSource || 'manual',
         realizedPnlMad: data.realizedPnlMad || '0',
         notes: data.notes || null,
         executedAt: data.executedAt || new Date(),
@@ -185,6 +219,20 @@ export class InvestmentRepository {
     await db
       .delete(stockOrders)
       .where(and(eq(stockOrders.id, id), eq(stockOrders.userId, userId)));
+  }
+
+  async findSnapshotsByUserId(userId: string, limit = 180) {
+    try {
+      const rows = await db
+        .select()
+        .from(portfolioDailySnapshots)
+        .where(eq(portfolioDailySnapshots.userId, userId))
+        .orderBy(desc(portfolioDailySnapshots.snapshotDate))
+        .limit(limit);
+      return rows.reverse();
+    } catch {
+      return [];
+    }
   }
 }
 
