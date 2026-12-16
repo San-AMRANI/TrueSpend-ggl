@@ -17,6 +17,7 @@ import {
   DisplayCurrency,
   ReconcileModalDraft,
   TransferModalDraft,
+  costBasisSourceLabel,
   formatDisplay,
   formatQty,
   formatShortDate,
@@ -24,6 +25,7 @@ import {
   formatSignedPct,
   formatUsd,
   maskIfPrivate,
+  priceSourceLabel,
   signedTextClass,
 } from './formatters';
 
@@ -39,6 +41,7 @@ interface CapitalAndAccountsViewProps {
     mode: 'stablecoins_only' | 'full_spot_balance';
   }) => Promise<void>;
   onInspectSymbol: (symbol: string) => void;
+  onOpenHistory?: () => void;
 }
 
 type FlowFilter =
@@ -77,9 +80,11 @@ export const CapitalAndAccountsView: React.FC<CapitalAndAccountsViewProps> = ({
   onOpenNewBrokerage,
   onSyncBinance,
   onInspectSymbol,
+  onOpenHistory,
 }) => {
   const [flowFilter, setFlowFilter] = useState<FlowFilter>('ALL');
-  const [binanceScope, setBinanceScope] = useState<'stocks' | 'all' | 'cash_crypto'>('stocks');
+  const [binanceScope, setBinanceScope] = useState<'stocks' | 'cash' | 'crypto' | 'all' | null>(null);
+  const [showFeedDetails, setShowFeedDetails] = useState(false);
   const [syncingMode, setSyncingMode] = useState<string | null>(null);
 
   const usdToMad = data.rates?.USD_TO_MAD || 9.95;
@@ -99,19 +104,37 @@ export const CapitalAndAccountsView: React.FC<CapitalAndAccountsViewProps> = ({
     return flows.filter((f) => f.direction === flowFilter);
   }, [flows, flowFilter]);
 
+  const binanceCounts = useMemo(() => {
+    const list = (binance?.connected ? binance.balances : []) || [];
+    const visible = list.filter((b) => b.valueMad >= 0.05 || (b.priceSource === 'unpriced' && b.total > 0));
+    let stocks = 0;
+    let cash = 0;
+    let crypto = 0;
+    for (const b of visible) {
+      if (b.isStock || b.category === 'Tokenized Stocks & Equities') stocks += 1;
+      else if (b.isStablecoinOrFiat) cash += 1;
+      else crypto += 1;
+    }
+    return { stocks, cash, crypto, all: visible.length };
+  }, [binance]);
+
+  const effectiveBinanceScope: 'stocks' | 'cash' | 'crypto' | 'all' =
+    binanceScope ?? (binanceCounts.stocks > 0 ? 'stocks' : 'all');
+
   const binanceBalances = useMemo(() => {
     if (!binance?.connected) return [];
     const list = binance.balances || [];
     return list
       .filter((b) => {
-        if (b.valueMad < 0.05) return false;
-        const isTokenizedStock = b.category === 'Tokenized Stocks & Equities';
-        if (binanceScope === 'stocks') return isTokenizedStock;
-        if (binanceScope === 'cash_crypto') return !isTokenizedStock;
+        if (b.valueMad < 0.05 && !(b.priceSource === 'unpriced' && b.total > 0)) return false;
+        const isStock = Boolean(b.isStock || b.category === 'Tokenized Stocks & Equities');
+        if (effectiveBinanceScope === 'stocks') return isStock;
+        if (effectiveBinanceScope === 'cash') return !isStock && b.isStablecoinOrFiat;
+        if (effectiveBinanceScope === 'crypto') return !isStock && !b.isStablecoinOrFiat;
         return true;
       })
       .sort((a, b) => b.valueMad - a.valueMad);
-  }, [binance, binanceScope]);
+  }, [binance, effectiveBinanceScope]);
 
   const handleSync = async (
     mode: 'stablecoins_only' | 'full_spot_balance',
@@ -178,15 +201,15 @@ export const CapitalAndAccountsView: React.FC<CapitalAndAccountsViewProps> = ({
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="bg-slate-50/80 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 text-[11px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                  <th className="py-2.5 pl-4 pr-3">Account</th>
-                  <th className="py-2.5 px-3 text-right">Opening</th>
-                  <th className="py-2.5 px-3 text-right">Deposits</th>
-                  <th className="py-2.5 px-3 text-right">Withdrawals</th>
-                  <th className="py-2.5 px-3 text-right">Live Cash</th>
-                  <th className="py-2.5 px-3 text-right">Equities</th>
-                  <th className="py-2.5 px-3 text-right">Live Total</th>
-                  <th className="py-2.5 px-3 text-right">Net P&amp;L</th>
-                  <th className="py-2.5 pl-3 pr-4 text-right">Actions</th>
+                  <th className="py-2.5 pl-4 pr-2.5 whitespace-nowrap">Account</th>
+                  <th className="py-2.5 px-2.5 text-right whitespace-nowrap">Opening</th>
+                  <th className="py-2.5 px-2.5 text-right whitespace-nowrap">Deposits</th>
+                  <th className="py-2.5 px-2.5 text-right whitespace-nowrap">Withdrawals</th>
+                  <th className="py-2.5 px-2.5 text-right whitespace-nowrap">Live Cash</th>
+                  <th className="py-2.5 px-2.5 text-right whitespace-nowrap">Equities</th>
+                  <th className="py-2.5 px-2.5 text-right whitespace-nowrap">Live Total</th>
+                  <th className="py-2.5 px-2.5 text-right whitespace-nowrap">Net P&amp;L</th>
+                  <th className="py-2.5 pl-2.5 pr-4 text-right whitespace-nowrap">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 text-xs">
@@ -218,28 +241,28 @@ export const CapitalAndAccountsView: React.FC<CapitalAndAccountsViewProps> = ({
                           )}
                         </div>
                       </td>
-                      <td className="py-3 px-3 text-right tabular-nums text-slate-600 dark:text-slate-400">
+                      <td className="py-3 px-2.5 text-right tabular-nums whitespace-nowrap text-slate-600 dark:text-slate-400">
                         {fmt(w.openingCapitalMad ?? 0, 0)}
                       </td>
-                      <td className="py-3 px-3 text-right tabular-nums text-slate-700 dark:text-slate-300">
+                      <td className="py-3 px-2.5 text-right tabular-nums whitespace-nowrap text-slate-700 dark:text-slate-300">
                         {fmt(w.depositsInMad ?? 0, 0)}
                       </td>
-                      <td className="py-3 px-3 text-right tabular-nums text-slate-700 dark:text-slate-300">
+                      <td className="py-3 px-2.5 text-right tabular-nums whitespace-nowrap text-slate-700 dark:text-slate-300">
                         {fmt(w.withdrawalsOutMad ?? 0, 0)}
                       </td>
-                      <td className="py-3 px-3 text-right tabular-nums text-slate-900 dark:text-slate-100">
+                      <td className="py-3 px-2.5 text-right tabular-nums whitespace-nowrap text-slate-900 dark:text-slate-100">
                         {fmt(w.uninvestedCashMad, 0)}
                       </td>
-                      <td className="py-3 px-3 text-right tabular-nums text-slate-900 dark:text-slate-100">
+                      <td className="py-3 px-2.5 text-right tabular-nums whitespace-nowrap text-slate-900 dark:text-slate-100">
                         <div>{fmt(equities, 0)}</div>
                         {crypto > 0.5 && (
                           <div className="text-[11px] text-slate-400">+{fmt(crypto, 0)} other</div>
                         )}
                       </td>
-                      <td className="py-3 px-3 text-right tabular-nums font-semibold text-slate-900 dark:text-slate-100">
+                      <td className="py-3 px-2.5 text-right tabular-nums whitespace-nowrap font-semibold text-slate-900 dark:text-slate-100">
                         {fmt(w.liveValuationMad ?? w.totalAccountValueMad, 0)}
                       </td>
-                      <td className="py-3 px-3 text-right tabular-nums">
+                      <td className="py-3 px-2.5 text-right tabular-nums whitespace-nowrap">
                         <div className={`font-medium ${signedTextClass(pnl)}`}>
                           {fmtSigned(pnl, 0)}
                         </div>
@@ -266,7 +289,7 @@ export const CapitalAndAccountsView: React.FC<CapitalAndAccountsViewProps> = ({
                                 walletName: w.name,
                                 currentBalanceMad: ledgerBal,
                                 suggestedBalanceMad: w.isBinanceConnected
-                                  ? w.binanceStablecoinCashMad
+                                  ? data.binance?.totalCombinedValueMad ?? w.binanceStablecoinCashMad
                                   : undefined,
                               })
                             }
@@ -299,66 +322,114 @@ export const CapitalAndAccountsView: React.FC<CapitalAndAccountsViewProps> = ({
       {/* Binance Live Read-Only Integration Panel */}
       {binance?.connected ? (
         <div className="ts-card rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between px-4 py-3 border-b border-slate-200 dark:border-slate-800">
-            <div>
-              <div className="flex items-center gap-2">
+          <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between px-4 py-3 border-b border-slate-200 dark:border-slate-800">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                 <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                   Binance Live Feed
                 </h2>
                 <span className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
                   Read-only connected
                 </span>
+                {(binance.openEquityOrders?.length ?? 0) > 0 && (
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                    · {binance.openEquityOrders!.length} open stock{' '}
+                    {binance.openEquityOrders!.length === 1 ? 'order' : 'orders'}
+                  </span>
+                )}
               </div>
               <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums mt-0.5">
                 Combined {fmt(binance.totalCombinedValueMad, 0)} (
-                {isPrivacyMode ? '••••' : formatUsd(binance.totalCombinedValueUsd)}) · Tokenized
-                stocks {fmt(binance.stockEquityMad, 0)} · Stablecoin cash{' '}
-                {fmt(binance.stablecoinReserveMad, 0)} · Spot/Earn crypto{' '}
+                {isPrivacyMode ? '••••' : formatUsd(binance.totalCombinedValueUsd)}) · Stocks{' '}
+                {fmt(binance.stockEquityMad, 0)} · Cash{' '}
+                {fmt(binance.stablecoinReserveMad, 0)} · Crypto &amp; Earn{' '}
                 {fmt(binance.cryptoEquityMad, 0)}
+                {binance.lastSyncedAt ? ` · Updated ${formatShortDate(binance.lastSyncedAt)}` : ''}
               </p>
             </div>
-            {onSyncBinance && (
-              <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap lg:flex-nowrap items-center gap-2 shrink-0">
+              {onOpenHistory && (
                 <button
                   type="button"
-                  disabled={syncingMode !== null}
-                  onClick={() => void handleSync('stablecoins_only')}
-                  className="inline-flex items-center gap-1 h-8 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0"
+                  onClick={onOpenHistory}
+                  className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
                 >
-                  <RefreshCw
-                    className={`h-3 w-3 ${
-                      syncingMode?.startsWith('stablecoins_only') ? 'animate-spin' : ''
-                    }`}
-                  />
-                  Sync Cash Only
+                  Trade History
                 </button>
-                <button
-                  type="button"
-                  disabled={syncingMode !== null}
-                  onClick={() => void handleSync('full_spot_balance')}
-                  className="inline-flex items-center gap-1 h-8 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0"
-                >
-                  Sync Full Value
-                </button>
-              </div>
-            )}
+              )}
+              {onSyncBinance && (
+                <>
+                  <button
+                    type="button"
+                    disabled={syncingMode !== null}
+                    onClick={() => void handleSync('stablecoins_only')}
+                    className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    <RefreshCw
+                      className={`h-3 w-3 ${
+                        syncingMode?.startsWith('stablecoins_only') ? 'animate-spin' : ''
+                      }`}
+                    />
+                    Sync Cash
+                  </button>
+                  <button
+                    type="button"
+                    disabled={syncingMode !== null}
+                    onClick={() => void handleSync('full_spot_balance')}
+                    className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    Sync Full Value
+                  </button>
+                </>
+              )}
+            </div>
           </div>
 
-          <div className="px-4 py-2.5 border-b border-slate-100 dark:border-slate-800/80 flex items-center justify-between gap-2">
-            <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-0.5 text-xs">
+          {/* Official Wallet Breakdown Row */}
+          {(binance.walletBreakdown?.length ?? 0) > 0 && (
+            <div className="px-4 py-2 border-b border-slate-100 dark:border-slate-800/80 bg-slate-50/50 dark:bg-slate-950/40 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-600 dark:text-slate-400 tabular-nums">
+              <span className="font-medium text-slate-700 dark:text-slate-300">
+                Binance wallets:
+              </span>
+              {binance.walletBreakdown!
+                .filter((w) => w.balanceUsd > 0.01)
+                .map((w, idx) => (
+                  <React.Fragment key={w.walletName}>
+                    {idx > 0 && <span aria-hidden="true">·</span>}
+                    <span>
+                      {w.walletName}{' '}
+                      <span className="font-medium text-slate-800 dark:text-slate-200">
+                        {fmt(w.balanceMad, 0)}
+                      </span>
+                    </span>
+                  </React.Fragment>
+                ))}
+            </div>
+          )}
+
+          {/* Category Filter Tabs */}
+          <div className="px-4 py-2.5 border-b border-slate-100 dark:border-slate-800/80 flex flex-wrap items-center justify-between gap-2 overflow-x-auto">
+            <div
+              role="tablist"
+              aria-label="Binance balance categories"
+              className="inline-flex rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-0.5 text-xs min-w-max"
+            >
               {(
                 [
-                  ['stocks', 'Tokenized Stocks'],
-                  ['all', 'All Balances'],
-                  ['cash_crypto', 'Cash & Crypto'],
+                  ['stocks', `Stocks & Equities (${binanceCounts.stocks})`],
+                  ['cash', `Cash & Stablecoins (${binanceCounts.cash})`],
+                  ['crypto', `Crypto & Earn (${binanceCounts.crypto})`],
+                  ['all', `All (${binanceCounts.all})`],
                 ] as const
               ).map(([k, label]) => (
                 <button
                   key={k}
                   type="button"
+                  role="tab"
+                  aria-selected={effectiveBinanceScope === k}
                   onClick={() => setBinanceScope(k)}
                   className={`px-2.5 py-1 rounded-md font-medium whitespace-nowrap shrink-0 ${
-                    binanceScope === k
+                    effectiveBinanceScope === k
                       ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100'
                       : 'text-slate-600 dark:text-slate-400'
                   }`}
@@ -367,9 +438,14 @@ export const CapitalAndAccountsView: React.FC<CapitalAndAccountsViewProps> = ({
                 </button>
               ))}
             </div>
-            <span className="text-[11px] text-slate-400 tabular-nums">
-              {binance.lastSyncedAt ? `Updated ${formatShortDate(binance.lastSyncedAt)}` : ''}
-            </span>
+            {(binance.totalFeesPaidMad > 0 || (binance.totalEstimatedFeesUsd ?? 0) > 0) && (
+              <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                Recorded fees {fmt(binance.totalFeesPaidMad, 2)}
+                {(binance.totalEstimatedFeesUsd ?? 0) > 0.005
+                  ? ` · Est. ${formatUsd(binance.totalEstimatedFeesUsd)}`
+                  : ''}
+              </span>
+            )}
           </div>
 
           {binanceBalances.length === 0 ? (
@@ -385,57 +461,224 @@ export const CapitalAndAccountsView: React.FC<CapitalAndAccountsViewProps> = ({
                     <th className="py-2 px-3">Wallet</th>
                     <th className="py-2 px-3 text-right">Quantity</th>
                     <th className="py-2 px-3 text-right">Price (USD)</th>
+                    <th className="py-2 px-3 text-right">Avg Cost</th>
                     <th className="py-2 px-3 text-right">Value</th>
-                    <th className="py-2 pl-3 pr-4 text-right">24h</th>
+                    <th className="py-2 pl-3 pr-4 text-right">Unrealized P&amp;L</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-                  {binanceBalances.map((b) => (
-                    <tr key={`${b.asset}-${b.walletType}`} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/30">
-                      <td className="py-2 pl-4 pr-3">
-                        <button
-                          type="button"
-                          onClick={() => onInspectSymbol(b.asset)}
-                          className="font-semibold text-slate-900 dark:text-slate-100 hover:text-indigo-600 dark:hover:text-indigo-400"
-                        >
-                          {b.asset}
-                        </button>
-                        <span className="ml-1.5 text-slate-500 dark:text-slate-400">
-                          {b.assetName}
-                        </span>
-                      </td>
-                      <td className="py-2 px-3 text-slate-500 dark:text-slate-400">
-                        {b.walletType} · {b.category}
-                      </td>
-                      <td className="py-2 px-3 text-right tabular-nums text-slate-700 dark:text-slate-300">
-                        {isPrivacyMode ? '••••' : formatQty(b.total)}
-                      </td>
-                      <td className="py-2 px-3 text-right tabular-nums text-slate-700 dark:text-slate-300">
-                        {formatUsd(b.priceUsd)}
-                      </td>
-                      <td className="py-2 px-3 text-right tabular-nums font-medium text-slate-900 dark:text-slate-100">
-                        {fmt(b.valueMad, 0)}
-                      </td>
-                      <td
-                        className={`py-2 pl-3 pr-4 text-right tabular-nums ${signedTextClass(
-                          b.change24hPercent
-                        )}`}
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 tabular-nums">
+                  {binanceBalances.map((b) => {
+                    const pxSrc = priceSourceLabel(b.priceSource);
+                    const cbSrc = costBasisSourceLabel(b.costBasisSource);
+                    const showRaw =
+                      b.rawAsset && b.rawAsset.toUpperCase() !== b.asset.toUpperCase();
+                    const walletParts: string[] = [];
+                    if (b.spotTotal > 0) walletParts.push('Spot');
+                    if (b.fundingTotal > 0) walletParts.push('Funding');
+                    if ((b.earnTotal ?? 0) > 0) walletParts.push('Earn');
+                    const walletStr =
+                      walletParts.length > 0 ? walletParts.join(' · ') : b.walletType;
+
+                    return (
+                      <tr
+                        key={`${b.asset}-${b.rawAsset || ''}-${b.walletType}`}
+                        className="hover:bg-slate-50/60 dark:hover:bg-slate-800/30"
                       >
-                        {b.isStablecoinOrFiat ? '—' : formatSignedPct(b.change24hPercent)}
-                      </td>
-                    </tr>
-                  ))}
+                        <td className="py-2 pl-4 pr-3">
+                          <div>
+                            <button
+                              type="button"
+                              onClick={() => onInspectSymbol(b.asset)}
+                              className="font-semibold text-slate-900 dark:text-slate-100 hover:text-indigo-600 dark:hover:text-indigo-400"
+                            >
+                              {b.asset}
+                            </button>
+                            {showRaw && (
+                              <span className="ml-1.5 text-[10px] text-slate-400 dark:text-slate-500">
+                                {b.rawAsset}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[200px]">
+                            {b.assetName}
+                          </div>
+                        </td>
+                        <td className="py-2 px-3 text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                          {walletStr}
+                          {b.locked > 0 && (
+                            <span className="text-[10px] text-slate-400">
+                              {' '}
+                              · {formatQty(b.locked)} locked
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2 px-3 text-right text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                          {isPrivacyMode ? '••••' : formatQty(b.total)}
+                        </td>
+                        <td className="py-2 px-3 text-right text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                          <div>{b.priceUsd > 0 ? formatUsd(b.priceUsd) : '—'}</div>
+                          {pxSrc && (
+                            <div className="text-[10px] text-slate-400 dark:text-slate-500">
+                              {pxSrc}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2 px-3 text-right text-slate-600 dark:text-slate-400 whitespace-nowrap">
+                          {b.isStablecoinOrFiat || !b.avgBuyPriceUsd || b.avgBuyPriceUsd <= 0 ? (
+                            '—'
+                          ) : (
+                            <>
+                              <div>{formatUsd(b.avgBuyPriceUsd)}</div>
+                              {cbSrc && (
+                                <div className="text-[10px] text-slate-400 dark:text-slate-500">
+                                  {cbSrc}
+                                </div>
+                              )}
+                            </>
+                          )}
+                        </td>
+                        <td className="py-2 px-3 text-right font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                          {b.priceUsd > 0 ? fmt(b.valueMad, 0) : '—'}
+                        </td>
+                        <td className="py-2 pl-3 pr-4 text-right whitespace-nowrap">
+                          {b.isStablecoinOrFiat || b.unrealizedPnlMad === null ? (
+                            <span className="text-slate-400">—</span>
+                          ) : (
+                            <>
+                              <div className={`font-medium ${signedTextClass(b.unrealizedPnlMad)}`}>
+                                {fmtSigned(b.unrealizedPnlMad, 0)}
+                              </div>
+                              {b.unrealizedPnlPercent !== null && (
+                                <div
+                                  className={`text-[10px] ${signedTextClass(
+                                    b.unrealizedPnlPercent
+                                  )}`}
+                                >
+                                  {isPrivacyMode
+                                    ? '••%'
+                                    : formatSignedPct(b.unrealizedPnlPercent)}
+                                </div>
+                              )}
+                            </>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
           )}
+
+          {/* Unsettled Equity Balances (T+1) */}
+          {(effectiveBinanceScope === 'cash' || effectiveBinanceScope === 'all') &&
+            (binance.unsettledBalances?.length ?? 0) > 0 && (
+              <div className="px-4 py-2.5 border-t border-slate-100 dark:border-slate-800/80 text-xs">
+                <div className="text-[11px] font-medium text-slate-600 dark:text-slate-300 mb-1">
+                  Unsettled Equity Proceeds (T+1)
+                </div>
+                <div className="divide-y divide-slate-100 dark:divide-slate-800/60 tabular-nums">
+                  {binance.unsettledBalances!.map((u) => (
+                    <div key={u.asset} className="flex items-center justify-between py-1">
+                      <span className="text-slate-600 dark:text-slate-400">
+                        {u.asset} · {isPrivacyMode ? '••••' : formatQty(u.unsettledAmount)} pending
+                        settlement
+                      </span>
+                      <span className="font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                        {fmt(u.unsettledMad, displayCurrency === 'USD' ? 2 : 0)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+          {/* Unitemized Wallet Balances (never folded into asset unit prices) */}
+          {(binance.unitemizedBalances?.length ?? 0) > 0 && (
+            <div className="px-4 py-2.5 border-t border-slate-200 dark:border-slate-800 bg-amber-50/40 dark:bg-amber-950/15 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 mb-1">
+                <span className="text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                  Unitemized Wallet Balances
+                </span>
+                <span className="text-[11px] text-amber-700 dark:text-amber-400">
+                  Kept separate so asset unit prices stay exact
+                </span>
+              </div>
+              <div className="divide-y divide-amber-200/50 dark:divide-amber-900/40 tabular-nums">
+                {binance.unitemizedBalances!.map((u) => (
+                  <div key={u.walletName} className="flex items-start justify-between gap-3 py-1.5">
+                    <div className="min-w-0">
+                      <span className="font-medium text-slate-900 dark:text-slate-100">
+                        {u.walletName}
+                      </span>
+                      <span className="mx-1.5 text-slate-400" aria-hidden="true">
+                        ·
+                      </span>
+                      <span className="text-[11px] text-slate-600 dark:text-slate-400">
+                        {u.reason}
+                      </span>
+                    </div>
+                    <span className="font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap shrink-0">
+                      {fmt(u.valueMad, 0)} ({isPrivacyMode ? '••••' : formatUsd(u.valueUsd)})
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Data Feed Coverage & Binance Alpha Disclosure */}
+          <div className="px-4 py-2.5 border-t border-slate-100 dark:border-slate-800/80 bg-slate-50/50 dark:bg-slate-950/40 text-[11px] text-slate-500 dark:text-slate-400 space-y-1">
+            {(binance.feedStatuses?.length ?? 0) > 0 && (
+              <div>
+                <button
+                  type="button"
+                  aria-expanded={showFeedDetails}
+                  onClick={() => setShowFeedDetails((v) => !v)}
+                  className="font-medium text-slate-600 dark:text-slate-300 hover:underline"
+                >
+                  Data feed coverage ({binance.feedStatuses!.filter((f) => f.status === 'ok').length}
+                  /{binance.feedStatuses!.length} ok)
+                </button>
+                {showFeedDetails && (
+                  <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                    {binance.feedStatuses!.map((f, idx) => (
+                      <React.Fragment key={f.feed}>
+                        {idx > 0 && <span aria-hidden="true">·</span>}
+                        <span
+                          className={
+                            f.status === 'error' || f.status === 'partial'
+                              ? 'text-amber-600 dark:text-amber-400'
+                              : undefined
+                          }
+                          title={f.note || undefined}
+                        >
+                          {f.label}: {f.status}
+                          {f.count !== undefined ? ` (${f.count})` : ''}
+                        </span>
+                      </React.Fragment>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+            <p>
+              Binance Alpha does not expose a private order-history API; export Alpha history via
+              CSV from Binance&apos;s Data Download Center.
+            </p>
+          </div>
+        </div>
+      ) : binance?.isSyncing ? (
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 px-4 py-3 flex items-center gap-2.5 text-xs text-slate-600 dark:text-slate-400">
+          <RefreshCw className="h-3.5 w-3.5 shrink-0 text-slate-400 animate-spin" />
+          <span>Binance live balances are syncing in the background…</span>
         </div>
       ) : (
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 px-4 py-3 flex items-center gap-2.5 text-xs text-slate-600 dark:text-slate-400">
           <Lock className="h-3.5 w-3.5 shrink-0 text-slate-400" />
           <span>
-            Optional read-only Binance live balance sync (tokenized equities, stablecoin cash, and
-            spot holdings) is managed via server-side credentials for the workspace owner.
+            {binance?.statusMessage ||
+              'Optional read-only Binance live balance sync (stocks, stablecoin cash, and spot holdings) is managed via server-side credentials for the workspace owner.'}
           </span>
         </div>
       )}
@@ -579,10 +822,10 @@ export const CapitalAndAccountsView: React.FC<CapitalAndAccountsViewProps> = ({
                 {filteredFlows.slice(0, 60).map((f) => {
                   const isOut = f.direction === 'WITHDRAWAL_TO_BANK';
                   const isRecon = f.direction === 'RECONCILIATION_ADJUSTMENT';
-                  const signedVal = isOut
-                    ? -f.amountMad
-                    : isRecon && f.type === 'Expense'
-                    ? -f.amountMad
+                  const signedVal = isRecon
+                    ? f.amountMad
+                    : isOut
+                    ? -Math.abs(f.amountMad)
                     : f.amountMad;
                   return (
                     <tr key={f.id}>

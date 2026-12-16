@@ -1145,14 +1145,25 @@ export function useDashboardData(token: string | null, experienceTier?: Experien
     }
   };
 
-  const handleFetchBinanceTrades = async (params: {
+  const handleFetchBinanceTrades = useCallback(async (params: {
     symbol: string;
     limit?: number;
     refresh?: boolean;
   }) => {
     if (!token) throw new Error('Authentication required');
     return await dashboardService.getBinanceTrades(params, token);
-  };
+  }, [token]);
+
+  const handleFetchBinanceHistory = useCallback(async (params: {
+    days?: number;
+    symbol?: string;
+    side?: 'BUY' | 'SELL';
+    limit?: number;
+    refresh?: boolean;
+  }) => {
+    if (!token) throw new Error('Authentication required');
+    return await dashboardService.getBinanceHistory(params, token);
+  }, [token]);
 
   const syncedGoals = useMemo(() => {
     if (!goals) return [];
@@ -1458,6 +1469,7 @@ export function useDashboardData(token: string | null, experienceTier?: Experien
     handleSyncBinanceWallet,
     handleLogWalletCapitalTransfer,
     handleFetchBinanceTrades,
+    handleFetchBinanceHistory,
     notifications,
   };
 }

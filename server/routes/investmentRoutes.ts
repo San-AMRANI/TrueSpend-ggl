@@ -27,6 +27,9 @@ router.get('/investments/binance/account', requireFeature('binance.integration')
 router.get('/investments/binance/trades', requireFeature('binance.integration'), (req, res) =>
   investmentController.getBinanceTrades(req as any, res)
 );
+router.get('/investments/binance/history', requireFeature('binance.integration'), (req, res) =>
+  investmentController.getBinanceHistory(req as any, res)
+);
 
 // TrueSpend Wallet Synchronization & Capital Flows (Local Ledger Only — Never Executes Binance Trades/Withdrawals)
 router.post('/investments/binance/sync-wallet', requireFeature('binance.integration'), (req, res) =>

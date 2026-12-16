@@ -632,9 +632,18 @@ export const PortfolioOverviewView: React.FC<PortfolioOverviewViewProps> = ({
                           {isPrivacyMode ? '••••' : formatQty(pos.sharesNum)}
                         </td>
                         <td className="py-2.5 px-3 text-right tabular-nums text-slate-600 dark:text-slate-400">
-                          {pos.avgCostNum > 0
-                            ? formatNative(pos.avgCostNum, pos.currency)
-                            : '—'}
+                          <div>
+                            {pos.avgCostNum > 0
+                              ? formatNative(pos.avgCostNum, pos.currency)
+                              : '—'}
+                          </div>
+                          {(pos.costBasisSource === 'capital_allocated' ||
+                            pos.costBasisSource === 'spot_mark') &&
+                            pos.avgCostNum > 0 && (
+                              <div className="text-[10px] text-slate-400 dark:text-slate-500">
+                                {pos.costBasisSource === 'capital_allocated' ? 'est.' : 'mark'}
+                              </div>
+                            )}
                         </td>
                         <td className="py-2.5 px-3 text-right tabular-nums">
                           <div className="font-medium text-slate-900 dark:text-slate-100">
@@ -753,8 +762,13 @@ export const PortfolioOverviewView: React.FC<PortfolioOverviewViewProps> = ({
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
                       <span>
                         {isPrivacyMode ? '••••' : formatQty(pos.sharesNum)} sh · Avg{' '}
-                        {formatNative(pos.avgCostNum, pos.currency)} · Now{' '}
-                        {formatNative(pos.currentPriceNum, pos.currency)}
+                        {formatNative(pos.avgCostNum, pos.currency)}
+                        {pos.costBasisSource === 'capital_allocated'
+                          ? ' est.'
+                          : pos.costBasisSource === 'spot_mark'
+                          ? ' mark'
+                          : ''}{' '}
+                        · Now {formatNative(pos.currentPriceNum, pos.currency)}
                       </span>
                       <span className={`font-medium ${toneTextClass(signal.tone)}`}>
                         {signal.label}

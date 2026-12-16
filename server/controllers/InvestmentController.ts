@@ -46,17 +46,24 @@ export class InvestmentController {
     applyPrivateNoCacheHeaders(res);
     try {
       const rawSymbol = typeof req.query.symbol === 'string' ? req.query.symbol.trim().toUpperCase() : '';
-      const cleaned = rawSymbol.replace(/[^A-Z0-9]/g, '');
-      if (!cleaned || cleaned.length > 24) {
+      const cleaned = rawSymbol.replace(/[^A-Z0-9._-]/g, '');
+      if (!cleaned || !SYMBOL_REGEX.test(cleaned)) {
         return res.status(400).json({
-          error: 'Please enter a valid asset ticker or trading pair (e.g., BTCUSDT, SOLUSDT, TSLA, NVDA, SPY).',
+          error: 'Please enter a valid asset ticker or trading pair (e.g., BTCUSDT, AAPL, EQ_AAPL, 0700.HK).',
         });
       }
 
-      const limit = req.query.limit !== undefined ? Number(req.query.limit) : 100;
-      const startTime = req.query.startTime !== undefined ? Number(req.query.startTime) : undefined;
-      const endTime = req.query.endTime !== undefined ? Number(req.query.endTime) : undefined;
-      const fromId = req.query.fromId !== undefined ? Number(req.query.fromId) : undefined;
+      const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : 100;
+      const limit = Number.isFinite(rawLimit) ? Math.min(500, Math.max(1, Math.floor(rawLimit))) : 100;
+      const parseOptionalEpoch = (v: unknown): number | undefined => {
+        if (v === undefined || v === '') return undefined;
+        const n = Number(v);
+        return Number.isFinite(n) && n > 0 ? Math.floor(n) : undefined;
+      };
+      const startTime = parseOptionalEpoch(req.query.startTime);
+      const endTime = parseOptionalEpoch(req.query.endTime);
+      const rawFromId = req.query.fromId !== undefined && req.query.fromId !== '' ? Number(req.query.fromId) : undefined;
+      const fromId = rawFromId !== undefined && Number.isFinite(rawFromId) && rawFromId >= 0 ? Math.floor(rawFromId) : undefined;
       const forceRefresh = req.query.refresh === 'true';
 
       const summary = await investmentService.getBinanceSymbolTrades(
@@ -74,7 +81,47 @@ export class InvestmentController {
       return res.json(summary);
     } catch (e: any) {
       console.error('InvestmentController.getBinanceTrades error:', e?.message || 'Unknown error');
-      return res.status(400).json({ error: e?.message || 'Failed to fetch personal trade and position history' });
+      return res.status(400).json({ error: 'Unable to fetch trade history for that symbol right now.' });
+    }
+  }
+
+  async getBinanceHistory(req: AuthRequest, res: Response) {
+    applyPrivateNoCacheHeaders(res);
+    try {
+      const rawDays = req.query.days !== undefined ? Number(req.query.days) : 90;
+      const days = Number.isFinite(rawDays) ? Math.min(365, Math.max(1, Math.floor(rawDays))) : 90;
+
+      const rawSymbol = typeof req.query.symbol === 'string' ? req.query.symbol.trim().toUpperCase() : '';
+      let symbol: string | undefined;
+      if (rawSymbol) {
+        if (!SYMBOL_REGEX.test(rawSymbol)) {
+          return res.status(400).json({ error: 'Invalid ticker symbol filter (e.g., AAPL, NVDA, BTCUSDT).' });
+        }
+        symbol = rawSymbol;
+      }
+
+      const rawSide = typeof req.query.side === 'string' ? req.query.side.trim().toUpperCase() : '';
+      if (rawSide && rawSide !== 'BUY' && rawSide !== 'SELL') {
+        return res.status(400).json({ error: 'Side filter must be BUY or SELL.' });
+      }
+      const side: 'BUY' | 'SELL' | undefined = rawSide === 'BUY' || rawSide === 'SELL' ? rawSide : undefined;
+
+      const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : 200;
+      const limit = Number.isFinite(rawLimit) ? Math.min(500, Math.max(1, Math.floor(rawLimit))) : 200;
+      const forceRefresh = req.query.refresh === 'true';
+
+      const payload = await investmentService.getBinanceTradeHistory(req.dbUser.id, {
+        days,
+        symbol,
+        side,
+        limit,
+        forceRefresh,
+      });
+
+      return res.json(payload);
+    } catch (e: any) {
+      console.error('InvestmentController.getBinanceHistory error:', e?.message || 'Unknown error');
+      return res.status(500).json({ error: 'Unable to load Binance trade history right now.' });
     }
   }
 

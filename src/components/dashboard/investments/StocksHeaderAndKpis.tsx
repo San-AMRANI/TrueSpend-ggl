@@ -54,10 +54,9 @@ export const StocksHeaderAndKpis: React.FC<StocksHeaderAndKpisProps> = ({
     recon?.initialCapitalMad ??
     0;
   const netReturnMad =
-    data.netTotalReturnMad ?? recon?.totalReturnWithDividendsMad ?? recon?.netCapitalPnlMad ?? 0;
+    data.netTotalReturnMad ?? recon?.netCapitalPnlMad ?? recon?.totalReturnWithDividendsMad ?? 0;
   const netReturnPct =
     data.netTotalReturnPercent ??
-    recon?.totalReturnWithDividendsPercent ??
     recon?.netCapitalPnlPercent ??
     (netCapitalMad > 0 ? (netReturnMad / netCapitalMad) * 100 : 0);
   const openUnrealizedMad = data.openUnrealizedPnlMad ?? recon?.unrealizedPnlMad ?? 0;
@@ -66,8 +65,8 @@ export const StocksHeaderAndKpis: React.FC<StocksHeaderAndKpisProps> = ({
   const liveOtherMad = recon?.liveCryptoAndOtherMad ?? 0;
 
   const openingCapitalMad = recon?.openingCapitalMad ?? 0;
-  const depositsMad =
-    (recon?.externalDepositsMad ?? 0) + (recon?.directExternalPurchasesMad ?? 0);
+  // externalDepositsMad in stockPortfolioEngine already includes directExternalPurchasesMad
+  const depositsMad = recon?.externalDepositsMad ?? 0;
   const withdrawalsMad = recon?.externalWithdrawalsMad ?? 0;
   const reconAdjMad = recon?.reconciliationAdjustmentsMad ?? 0;
   const hasDrift = Boolean(recon?.hasDriftWarning);
@@ -82,7 +81,10 @@ export const StocksHeaderAndKpis: React.FC<StocksHeaderAndKpisProps> = ({
   const heldCount = data.positions.filter((p) => !p.isWatchlistOnly && p.sharesNum > 0).length;
   const walletCount = (data.investmentWallets || []).length;
   const binanceConnected = Boolean(data.binance?.connected);
-  const lastSyncLabel = data.binance?.lastSyncedAt
+  const binanceSyncing = Boolean(data.binance?.isSyncing);
+  const lastSyncLabel = binanceSyncing
+    ? 'Binance syncing…'
+    : data.binance?.lastSyncedAt
     ? `Binance synced ${new Date(data.binance.lastSyncedAt).toLocaleTimeString('en-US', {
         hour: '2-digit',
         minute: '2-digit',

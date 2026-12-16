@@ -266,6 +266,7 @@ export function computeCapitalReconciliation(
         destinationWalletName: null,
         category: RECONCILIATION_CATEGORY,
         notes: tx.notes || 'Live balance reconciliation adjustment',
+        isExternal: false,
       });
       continue;
     }
@@ -288,6 +289,7 @@ export function computeCapitalReconciliation(
         destinationWalletName: dstWallet ? dstWallet.name : 'Investment Account',
         category: category || '📈 Investments',
         notes: tx.notes || `Capital deposit to ${dstWallet ? dstWallet.name : 'Investment Account'}`,
+        isExternal: true,
       });
     } else if (tx.type === 'Transfer' && srcIsInv && srcId && !dstIsInv) {
       externalWithdrawalsMad += amt;
@@ -307,6 +309,7 @@ export function computeCapitalReconciliation(
         destinationWalletName: bankName,
         category: category || '🔄 Transfer',
         notes: tx.notes || `Capital withdrawal to ${bankName}`,
+        isExternal: true,
       });
     } else if (tx.type === 'Transfer' && srcIsInv && dstIsInv && srcId && dstId && srcId !== dstId) {
       // Internal movement between two investment wallets — neutral to total Net Capital Contributed
@@ -325,6 +328,7 @@ export function computeCapitalReconciliation(
         destinationWalletName: dstWallet ? dstWallet.name : 'Investment Account',
         category: category || '🔄 Transfer',
         notes: tx.notes || 'Internal brokerage transfer',
+        isExternal: false,
       });
     } else if (tx.type === 'Expense' && (isInvCat || srcIsInv)) {
       if (!srcIsInv) {
@@ -345,6 +349,7 @@ export function computeCapitalReconciliation(
         destinationWalletName: null,
         category: category || '📈 Investments',
         notes: tx.notes || 'Asset purchase',
+        isExternal: !srcIsInv,
       });
     } else if (tx.type === 'Income' && (isInvCat || srcIsInv)) {
       if (!srcIsInv) {
@@ -366,6 +371,7 @@ export function computeCapitalReconciliation(
         destinationWalletName: null,
         category: category || '📈 Investment Returns / Dividends',
         notes: tx.notes || 'Investment return or dividend',
+        isExternal: !srcIsInv,
       });
     }
   }
@@ -721,6 +727,7 @@ export function buildHonestPortfolioHistory(params: {
   totalFeesPaidMad: number;
   totalDividendsCollectedMad: number;
   usdToMad: number;
+  investmentWalletIds?: string[];
   now?: Date;
 }): PortfolioHistoryPoint[] {
   const usd = params.usdToMad > 0 ? params.usdToMad : 9.95;
@@ -728,10 +735,12 @@ export function buildHonestPortfolioHistory(params: {
   const todayKey = now.toISOString().slice(0, 10);
 
   const byDate = new Map<string, { valueMad: number; capitalMad: number; costMad: number; divMad: number; label: string | null }>();
+  const storedSnapshotDates = new Set<string>();
 
   const sortedSnaps = [...params.snapshots].sort((a, b) => a.snapshotDate.localeCompare(b.snapshotDate));
   for (const s of sortedSnaps) {
     if (!s.snapshotDate || s.snapshotDate > todayKey) continue;
+    storedSnapshotDates.add(s.snapshotDate);
     byDate.set(s.snapshotDate, {
       valueMad: Math.max(0, s.totalMarketValueMad || 0),
       capitalMad: Math.max(0, s.netContributionsMad || 0),
@@ -741,9 +750,10 @@ export function buildHonestPortfolioHistory(params: {
     });
   }
 
-  // If fewer than 2 daily snapshots exist, construct real dated anchor points from capital flows
-  // (cumulative net capital — zero invented market swings).
+  // If fewer than 2 daily snapshots exist, construct real dated anchor points from external capital flows
+  // (cumulative net capital — zero invented market swings, excluding internal brokerage trades).
   if (byDate.size < 2 && params.capitalFlows.length > 0) {
+    const invSet = new Set(params.investmentWalletIds || []);
     const ascFlows = [...params.capitalFlows]
       .filter((f) => f.direction !== 'RECONCILIATION_ADJUSTMENT' && f.direction !== 'INTERNAL_INVESTMENT_TRANSFER')
       .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
@@ -752,14 +762,27 @@ export function buildHonestPortfolioHistory(params: {
     for (const f of ascFlows) {
       const dk = new Date(f.createdAt).toISOString().slice(0, 10);
       if (dk > todayKey) continue;
-      if (f.direction === 'DEPOSIT_TO_INVESTMENT' || f.direction === 'DIRECT_ASSET_PURCHASE') {
+      const isExternalFlow =
+        f.isExternal !== undefined ? f.isExternal : !invSet.has(f.sourceWalletId || '');
+      let touchedCapital = false;
+      if (f.direction === 'DEPOSIT_TO_INVESTMENT') {
         runningCapital += f.amountMad;
+        touchedCapital = true;
+      } else if (f.direction === 'DIRECT_ASSET_PURCHASE') {
+        if (!isExternalFlow) continue;
+        runningCapital += f.amountMad;
+        touchedCapital = true;
       } else if (f.direction === 'WITHDRAWAL_TO_BANK') {
         runningCapital = Math.max(0, runningCapital - f.amountMad);
+        touchedCapital = true;
       } else if (f.direction === 'DIVIDEND_OR_YIELD') {
         runningDiv += f.amountMad;
+        if (isExternalFlow) {
+          runningCapital = Math.max(0, runningCapital - f.amountMad);
+          touchedCapital = true;
+        }
       }
-      if (!byDate.has(dk)) {
+      if ((touchedCapital || f.direction === 'DIVIDEND_OR_YIELD') && !storedSnapshotDates.has(dk)) {
         const tag =
           f.direction === 'DEPOSIT_TO_INVESTMENT'
             ? `Deposit +${Math.round(f.amountMad)} MAD`

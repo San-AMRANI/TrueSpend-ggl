@@ -18,6 +18,7 @@ import {
   BinanceAccountOverview,
   BinancePersonalTrade,
   BinanceSymbolTradeSummary,
+  BinanceTradeHistoryPayload,
   StockPosition,
   StockOrder,
   StockCatalogItem,
@@ -478,6 +479,28 @@ export const dashboardService = {
     if (params.refresh) query.set('refresh', 'true');
     return apiClient.get<{ trades: BinancePersonalTrade[]; summary: BinanceSymbolTradeSummary }>(
       `/api/investments/binance/trades?${query.toString()}`,
+      token
+    );
+  },
+  getBinanceHistory: (
+    params: {
+      days?: number;
+      symbol?: string;
+      side?: 'BUY' | 'SELL';
+      limit?: number;
+      refresh?: boolean;
+    },
+    token: string | null
+  ) => {
+    const query = new URLSearchParams();
+    if (params.days !== undefined) query.set('days', String(params.days));
+    if (params.symbol && params.symbol.trim()) query.set('symbol', params.symbol.trim().toUpperCase());
+    if (params.side) query.set('side', params.side);
+    if (params.limit !== undefined) query.set('limit', String(params.limit));
+    if (params.refresh) query.set('refresh', 'true');
+    const qs = query.toString();
+    return apiClient.get<BinanceTradeHistoryPayload>(
+      `/api/investments/binance/history${qs ? `?${qs}` : ''}`,
       token
     );
   },

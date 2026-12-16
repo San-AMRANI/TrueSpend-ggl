@@ -36,6 +36,7 @@ interface AnalyticsAndJournalViewProps {
   onDeleteOrder: (id: string) => Promise<void>;
   onOpenDividendModal: () => void;
   onDeleteDividendEvent: (id: string) => Promise<void>;
+  onOpenHistory?: () => void;
 }
 
 export const AnalyticsAndJournalView: React.FC<AnalyticsAndJournalViewProps> = ({
@@ -45,6 +46,7 @@ export const AnalyticsAndJournalView: React.FC<AnalyticsAndJournalViewProps> = (
   onDeleteOrder,
   onOpenDividendModal,
   onDeleteDividendEvent,
+  onOpenHistory,
 }) => {
   const [attrMode, setAttrMode] = useState<'holding' | 'sector'>('holding');
   const [actionFilter, setActionFilter] = useState<'ALL' | 'BUY' | 'SELL' | 'DIVIDEND'>('ALL');
@@ -173,15 +175,18 @@ export const AnalyticsAndJournalView: React.FC<AnalyticsAndJournalViewProps> = (
     recon?.unexplainedDriftMad ?? (recon ? (recon.fxAndFundingSpreadMad ?? 0) - reconAdjMad : 0);
   const netReturnMad =
     data.netTotalReturnMad ??
+    recon?.netCapitalPnlMad ??
     recon?.totalReturnWithDividendsMad ??
     unrealizedMad + realizedGrossMad + dividendsMad - feesMad + reconAdjMad;
   const netCapitalMad = recon?.netCapitalContributedMad ?? data.netCapitalContributedMad ?? 0;
   const allTimeReturnPct =
     netCapitalMad > 0.01
-      ? recon?.totalReturnWithDividendsPercent ??
-        data.netTotalReturnPercent ??
-        returnMetrics.totalReturnWithDividendsPercent
+      ? data.netTotalReturnPercent ??
+        recon?.netCapitalPnlPercent ??
+        returnMetrics.allTimeSimpleReturnPercent
       : null;
+  const estExitFeesMad = recon?.estimatedExitFeesMad ?? 0;
+  const afterExitReturnMad = netReturnMad - estExitFeesMad;
 
   return (
     <div className="space-y-5">
@@ -352,6 +357,11 @@ export const AnalyticsAndJournalView: React.FC<AnalyticsAndJournalViewProps> = (
                 </span>
               </div>
             </div>
+            {estExitFeesMad > 0.01 && (
+              <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                After est. exit fees ({fmt(estExitFeesMad, 2)}): {fmtSigned(afterExitReturnMad, 0)}
+              </p>
+            )}
           </div>
           {returnMetrics.insufficientHistoryReason && (
             <p className="mt-2 text-[11px] text-slate-400 leading-relaxed">
@@ -571,6 +581,15 @@ export const AnalyticsAndJournalView: React.FC<AnalyticsAndJournalViewProps> = (
               )}
             </div>
             <div className="flex flex-wrap items-center gap-2">
+              {onOpenHistory && (
+                <button
+                  type="button"
+                  onClick={onOpenHistory}
+                  className="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+                >
+                  Open full trade history
+                </button>
+              )}
               <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-0.5 text-xs">
                 {(['ALL', 'BUY', 'SELL', 'DIVIDEND'] as const).map((act) => (
                   <button

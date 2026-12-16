@@ -630,11 +630,156 @@ export interface BinanceAssetDividendRecord {
   tranId: number;
 }
 
+export type BinancePriceSource =
+  | 'binance_equity_quote'
+  | 'binance_spot_ticker'
+  | 'external_stock_quote'
+  | 'binance_spot_cross'
+  | 'binance_btc_valuation'
+  | 'stablecoin_peg'
+  | 'unpriced';
+
+export type BinanceTradeSource =
+  | 'EQUITY'
+  | 'SPOT'
+  | 'CONVERT'
+  | 'FUNDING'
+  | 'EARN'
+  | 'MANUAL'
+  | 'BENCHMARK';
+
+export type BinanceFeeSource = 'exact' | 'order_allocated' | 'none' | 'unknown';
+
+export interface BinanceEquityOrderRecord {
+  orderId: string;
+  symbol: string;
+  rawSymbol: string;
+  quote: string;
+  side: 'BUY' | 'SELL';
+  orderType: string;
+  limitPrice: number | null;
+  avgFilledPrice: number | null;
+  qty: number;
+  notional: number | null;
+  filledQty: number;
+  filledTotal: number;
+  filledTotalMad: number;
+  fee: number;
+  feeAsset: string;
+  feeMad: number;
+  session: string | null;
+  status: string;
+  createdAt: string;
+  updatedAt: string;
+  createdTimeMs: number;
+}
+
+export interface BinanceUnsettledBalance {
+  asset: string;
+  unsettledAmount: number;
+  unsettledUsd: number;
+  unsettledMad: number;
+}
+
+export interface BinanceCorporateActionRecord {
+  id: string;
+  assetCode: string;
+  normalizedTicker: string;
+  eventType: string;
+  amount: number;
+  amountUsd: number | null;
+  amountMad: number | null;
+  timestamp: number;
+  eventDate: string;
+}
+
+export interface BinanceFeedStatus {
+  feed:
+    | 'account'
+    | 'funding'
+    | 'user_asset'
+    | 'earn'
+    | 'wallet_balance'
+    | 'spot_trades'
+    | 'convert'
+    | 'dividends'
+    | 'equity_trades'
+    | 'equity_orders'
+    | 'equity_open_orders'
+    | 'equity_unsettled'
+    | 'equity_corp_actions'
+    | 'equity_quotes';
+  label: string;
+  status: 'ok' | 'unavailable' | 'partial' | 'skipped' | 'error';
+  count?: number;
+  note?: string;
+}
+
+export interface BinanceUnitemizedBalance {
+  walletName: string;
+  valueUsd: number;
+  valueMad: number;
+  reason: string;
+}
+
+export interface BinanceTradeHistoryPayload {
+  isConfigured: boolean;
+  connected: boolean;
+  statusMessage: string;
+  days: number;
+  symbolFilter: string | null;
+  fetchedAt: string;
+  trades: BinancePersonalTrade[];
+  equityOrders: BinanceEquityOrderRecord[];
+  openEquityOrders: BinanceEquityOrderRecord[];
+  corporateActions: BinanceCorporateActionRecord[];
+  unsettledBalances: BinanceUnsettledBalance[];
+  symbolSummaries: BinanceSymbolTradeSummary[];
+  feedStatuses: BinanceFeedStatus[];
+}
+
+export interface UnifiedStockHistoryRow {
+  key: string;
+  origin: 'binance' | 'manual';
+  manualOrderId?: string;
+  source: 'EQUITY' | 'SPOT' | 'CONVERT' | 'MANUAL';
+  sourceLabel: string;
+  ticker: string;
+  rawSymbol: string;
+  quoteAsset: string;
+  side: 'BUY' | 'SELL';
+  orderType?: string;
+  session?: string;
+  isStock: boolean;
+  qty: number;
+  priceNative: number;
+  totalNative: number;
+  totalUsd: number;
+  totalMad: number;
+  feeNative: number;
+  feeAsset: string;
+  feeUsd: number;
+  feeMad: number;
+  feeSource: BinanceFeeSource;
+  pnlUsd: number | null;
+  pnlMad: number | null;
+  pnlPercent: number | null;
+  hasKnownCostBasis: boolean;
+  statusLabel: 'OPEN_LOT' | 'PARTIALLY_CLOSED' | 'CLOSED_REALIZED';
+  openQtyRemaining: number;
+  executedAt: string;
+  timestamp: number;
+  orderIdStr: string;
+  notes?: string;
+}
+
 export interface BinanceSpotAssetBalance {
   asset: string;
+  rawAsset?: string;
   assetName: string;
   category: BinanceAssetCategory;
   isStablecoinOrFiat: boolean;
+  isStock?: boolean;
   walletType: BinanceWalletType;
   spotFree: number;
   spotLocked: number;
@@ -648,6 +793,8 @@ export interface BinanceSpotAssetBalance {
   total: number;
   priceUsd: number;
   priceMad: number;
+  priceSource?: BinancePriceSource;
+  freshnessState?: PriceFreshnessState;
   change24hPercent: number;
   high24hUsd: number;
   low24hUsd: number;
@@ -658,7 +805,7 @@ export interface BinanceSpotAssetBalance {
   avgBuyPriceUsd: number | null;
   costBasisUsd: number | null;
   costBasisMad: number | null;
-  costBasisSource?: 'trades' | 'convert' | 'capital_allocated' | 'spot_mark';
+  costBasisSource?: 'equity_trades' | 'trades' | 'convert' | 'capital_allocated' | 'spot_mark';
   unrealizedPnlUsd: number | null;
   unrealizedPnlMad: number | null;
   unrealizedPnlPercent: number | null;
@@ -685,16 +832,22 @@ export interface BinanceSpotAssetBalance {
   accruedDividendMad?: number;
   totalReturnWithDividendUsd?: number | null;
   totalReturnWithDividendMad?: number | null;
+  holdingDays?: number;
   tradeCount: number;
 }
 
 export interface BinancePersonalTrade {
   id: number;
+  externalId?: string;
   orderId: number;
+  orderIdStr?: string;
   symbol: string;
+  rawSymbol?: string;
   baseAsset: string;
   quoteAsset: string;
   side: 'BUY' | 'SELL';
+  orderType?: string;
+  session?: string;
   price: number;
   qty: number;
   quoteQty: number;
@@ -704,13 +857,15 @@ export interface BinancePersonalTrade {
   commissionAsset: string;
   commissionUsd: number;
   commissionMad?: number;
+  feeSource?: BinanceFeeSource;
   time: number;
   executedAt: string;
   isMaker: boolean;
   // Deep Per-Trade Telemetry (Fees, Open/Closed Position P&L, Breakeven, Dividends)
-  tradeSource?: 'SPOT' | 'CONVERT' | 'FUNDING' | 'EARN' | 'MANUAL' | 'BENCHMARK';
+  tradeSource?: BinanceTradeSource;
   isCompletedTrade?: boolean;
   tradeStatusLabel?: 'OPEN_LOT' | 'PARTIALLY_CLOSED' | 'CLOSED_REALIZED';
+  hasKnownCostBasis?: boolean;
   openQtyRemaining?: number;
   currentMarketPriceUsd?: number;
   currentMarketPriceMad?: number;
@@ -757,6 +912,7 @@ export interface BinanceSymbolTradeSummary {
   avgSellPriceUsd: number;
   realizedPnlUsd: number;
   realizedPnlMad: number;
+  grossRealizedPnlUsd?: number;
   unrealizedOpenPnlUsd?: number;
   unrealizedOpenPnlMad?: number;
   netTotalPnlAfterFeesUsd?: number;
@@ -764,14 +920,17 @@ export interface BinanceSymbolTradeSummary {
   breakevenPriceUsd?: number;
   totalFeesUsd: number;
   totalFeesMad: number;
+  openEntryFeesUsd?: number;
   feeDragPercent?: number;
   firstTradeTime: string | null;
   lastTradeTime: string | null;
+  unmatchedSellQty?: number;
 }
 
 export interface BinanceAccountOverview {
   isConfigured: boolean;
   connected: boolean;
+  isSyncing?: boolean;
   statusMessage: string;
   errorCode?: string | null;
   accountType: string;
@@ -818,11 +977,18 @@ export interface BinanceAccountOverview {
   totalRealizedPnlMad: number;
   totalFeesPaidMad: number;
   totalFeesPaidUsd?: number;
+  totalEstimatedFeesUsd?: number;
   totalEstimatedExitFeesMad?: number;
   totalEstimatedExitFeesUsd?: number;
   balances: BinanceSpotAssetBalance[];
   fundingBalances: BinanceSpotAssetBalance[];
   walletBreakdown?: BinanceWalletBreakdownItem[];
+  unitemizedBalances?: BinanceUnitemizedBalance[];
+  unsettledBalances?: BinanceUnsettledBalance[];
+  openEquityOrders?: BinanceEquityOrderRecord[];
+  equityOrders?: BinanceEquityOrderRecord[];
+  corporateActions?: BinanceCorporateActionRecord[];
+  feedStatuses?: BinanceFeedStatus[];
   assetDividends?: BinanceAssetDividendRecord[];
   recentTrades: BinancePersonalTrade[];
   symbolSummaries: BinanceSymbolTradeSummary[];
@@ -852,6 +1018,7 @@ export interface WalletCapitalFlowEntry {
   destinationWalletName: string | null;
   category: string;
   notes: string;
+  isExternal?: boolean;
 }
 
 export type HeldInstrumentType =
@@ -1103,7 +1270,7 @@ export interface StockPosition {
   weightDriftPercent?: number;
   rebalanceActionMad?: number;
   holdingDays?: number;
-  costBasisSource?: 'trades' | 'convert' | 'capital_allocated' | 'manual' | 'spot_mark';
+  costBasisSource?: 'equity_trades' | 'trades' | 'convert' | 'capital_allocated' | 'manual' | 'spot_mark';
 }
 
 export interface StockOrder {
@@ -1145,6 +1312,7 @@ export interface StockOrder {
   accruedDividendMad?: number;
   totalReturnMad?: number;
   isOpenLot?: boolean;
+  openQtyRemaining?: number;
   holdingDays?: number;
 }
 

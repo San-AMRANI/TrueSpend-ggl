@@ -189,6 +189,7 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
     handleSyncBinanceWallet,
     handleLogWalletCapitalTransfer,
     handleFetchBinanceTrades,
+    handleFetchBinanceHistory,
     handleCreateContext,
     handleUpdateContext,
     handleDeleteContext,
@@ -515,6 +516,7 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
               onSyncBinanceWallet={handleSyncBinanceWallet}
               onLogWalletCapitalTransfer={handleLogWalletCapitalTransfer}
               onFetchBinanceTrades={handleFetchBinanceTrades}
+              onFetchBinanceHistory={handleFetchBinanceHistory}
               onRefreshInvestments={handleRefreshInvestments}
               onCreateWallet={handleCreateWallet}
               onSearchStocks={handleSearchStocks}

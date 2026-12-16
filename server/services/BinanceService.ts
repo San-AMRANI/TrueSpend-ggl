@@ -3,10 +3,14 @@ import type {
   BinanceAccountOverview,
   BinanceAssetCategory,
   BinanceAssetDividendRecord,
+  BinanceCorporateActionRecord,
+  BinanceEquityOrderRecord,
+  BinanceFeedStatus,
   BinancePersonalTrade,
   BinanceSpotAssetBalance,
   BinanceSymbolTradeSummary,
-  BinanceWalletBreakdownItem,
+  BinanceTradeHistoryPayload,
+  BinanceUnsettledBalance,
 } from '../../src/types/index.js';
 import {
   classifyAssetClass,
@@ -14,6 +18,24 @@ import {
   resolveCanonicalCompanyName,
   TICKER_TO_STOCK_SECTOR,
 } from '../../src/lib/stockCategories.js';
+import {
+  allocateOrderFeesToExecutions,
+  buildChunkedTimeWindows,
+  computeAssetValuationPrice,
+  computeItemized24hChange,
+  computeSymbolTradeAccounting,
+  dedupeNormalizedFills,
+  isEurStablecoin,
+  isUsdStablecoin,
+  normalizeBinanceAssetSymbol,
+  parseConvertTradeRow,
+  parseEquityCorpActionRow,
+  parseEquityOrderRow,
+  parseEquityTradeRow,
+  parseWalletBalanceRows,
+  reconcileBinanceWallets,
+  type RawNormalizedFill,
+} from '../../src/lib/binancePortfolioEngine.js';
 
 /**
  * Official Binance Spot REST API base endpoints.
@@ -37,7 +59,7 @@ const BINANCE_PUBLIC_ENDPOINTS = [
 
 /**
  * Strictly whitelisted read-only Binance endpoints.
- * Trading, withdrawals, transfers, and generic proxy endpoints are strictly prohibited.
+ * Trading, withdrawals, transfers, minting, redeeming, and generic proxy endpoints are strictly prohibited.
  */
 type AllowedSignedEndpoint =
   | '/api/v3/account'
@@ -49,7 +71,18 @@ type AllowedSignedEndpoint =
   | '/sapi/v1/simple-earn/flexible/position'
   | '/sapi/v1/simple-earn/locked/position'
   | '/sapi/v1/convert/tradeFlow'
-  | '/sapi/v1/asset/assetDividend';
+  | '/sapi/v1/asset/assetDividend'
+  | '/sapi/v1/equity/trade/history'
+  | '/sapi/v1/equity/order/history'
+  | '/sapi/v1/equity/order/open-orders'
+  | '/sapi/v1/equity/unsettled-balance'
+  | '/sapi/v1/equity/corp-action/history'
+  | '/sapi/v1/equity/tokenized/history';
+
+type AllowedMarketDataEndpoint =
+  | '/sapi/v1/equity/market/quote'
+  | '/sapi/v1/equity/market/exchangeInfo'
+  | '/sapi/v1/equity/market/tokenized-assets';
 
 type AllowedPublicEndpoint = '/api/v3/time' | '/api/v3/ticker/24hr' | '/api/v3/ticker/price';
 
@@ -64,6 +97,18 @@ const ALLOWED_SIGNED_ENDPOINTS = new Set<AllowedSignedEndpoint>([
   '/sapi/v1/simple-earn/locked/position',
   '/sapi/v1/convert/tradeFlow',
   '/sapi/v1/asset/assetDividend',
+  '/sapi/v1/equity/trade/history',
+  '/sapi/v1/equity/order/history',
+  '/sapi/v1/equity/order/open-orders',
+  '/sapi/v1/equity/unsettled-balance',
+  '/sapi/v1/equity/corp-action/history',
+  '/sapi/v1/equity/tokenized/history',
+]);
+
+const ALLOWED_MARKET_DATA_ENDPOINTS = new Set<AllowedMarketDataEndpoint>([
+  '/sapi/v1/equity/market/quote',
+  '/sapi/v1/equity/market/exchangeInfo',
+  '/sapi/v1/equity/market/tokenized-assets',
 ]);
 
 const ALLOWED_PUBLIC_ENDPOINTS = new Set<AllowedPublicEndpoint>([
@@ -257,6 +302,7 @@ export interface ExternalStockQuoteMap {
     industry?: string;
     dividendYieldPercent?: number;
     annualDividendPerShare?: number;
+    source?: string;
   };
 }
 
@@ -275,14 +321,23 @@ export class BinanceService {
   private accountOverviewCache: {
     data: BinanceAccountOverview | null;
     fetchedAt: number;
+    usdToMad: number;
+    initialCapitalMad: number;
   } = {
     data: null,
     fetchedAt: 0,
+    usdToMad: 0,
+    initialCapitalMad: 0,
   };
 
   private symbolTradesCache: Map<
     string,
     { trades: BinancePersonalTrade[]; summary: BinanceSymbolTradeSummary; fetchedAt: number }
+  > = new Map();
+
+  private historyCache: Map<
+    string,
+    { data: BinanceTradeHistoryPayload; fetchedAt: number }
   > = new Map();
 
   private getServerCredentials(): { apiKey: string; privateKeyB64: string } | null {
@@ -580,7 +635,9 @@ export class BinanceService {
 
         if (res.ok) {
           this.preferredPrivateHost = host;
-          return (await res.json()) as T;
+          const text = await res.text();
+          if (!text || !text.trim()) return null as T;
+          return JSON.parse(text) as T;
         }
 
         if (res.status === 451 || res.status >= 502) {
@@ -599,6 +656,8 @@ export class BinanceService {
         const sanitized = this.sanitizeBinanceError(res.status, errBody?.code, errBody?.msg);
         const err = new Error(sanitized.message);
         (err as any).code = sanitized.code;
+        (err as any).binanceCode = errBody?.code;
+        (err as any).httpStatus = res.status;
         throw err;
       } catch (e: any) {
         if (e?.code && !String(e.code).includes('REGION_RESTRICTED')) {
@@ -625,6 +684,540 @@ export class BinanceService {
     isRetryAfterTimeSync = false
   ): Promise<T> {
     return this.signedRequest<T>('POST', endpoint, params, isRetryAfterTimeSync);
+  }
+
+  /**
+   * Read-only Binance MARKET_DATA request (X-MBX-APIKEY header only, NO signature).
+   * Safely handles empty 200 bodies (e.g. `/sapi/v1/equity/market/quote` when unavailable).
+   */
+  private async marketDataGet<T>(
+    endpoint: AllowedMarketDataEndpoint,
+    params: Record<string, string | number | boolean | undefined> = {}
+  ): Promise<T | null> {
+    if (!ALLOWED_MARKET_DATA_ENDPOINTS.has(endpoint)) {
+      throw new Error(`Disallowed Binance market-data endpoint: ${endpoint}`);
+    }
+    const creds = this.getServerCredentials();
+    if (!creds) return null;
+
+    const queryString = this.serializeParams(params);
+    const candidateHosts = [
+      this.preferredPrivateHost,
+      ...BINANCE_PRIVATE_ENDPOINTS.filter((h) => h !== this.preferredPrivateHost),
+    ];
+
+    for (const host of candidateHosts) {
+      try {
+        const url = queryString ? `${host}${endpoint}?${queryString}` : `${host}${endpoint}`;
+        const res = await fetch(url, {
+          method: 'GET',
+          headers: {
+            'X-MBX-APIKEY': creds.apiKey,
+            Accept: 'application/json',
+          },
+          signal: AbortSignal.timeout(4500),
+        });
+        if (res.ok) {
+          const text = await res.text();
+          if (!text || !text.trim()) return null;
+          return JSON.parse(text) as T;
+        }
+        if (res.status === 451 || res.status >= 502) continue;
+        return null;
+      } catch {
+        continue;
+      }
+    }
+    return null;
+  }
+
+  private classifyFeedError(err: any): { status: 'unavailable' | 'partial' | 'error'; note: string } {
+    const code = String(err?.code || '');
+    const httpStatus = Number(err?.httpStatus || 0);
+    const msg = String(err?.message || '').toLowerCase();
+    if (code === 'BINANCE_RATE_LIMIT' || httpStatus === 429 || httpStatus === 418) {
+      return { status: 'partial', note: 'Rate-limited by Binance; retry in a moment.' };
+    }
+    if (
+      httpStatus === 404 ||
+      httpStatus === 403 ||
+      httpStatus === 451 ||
+      code === 'BINANCE_REGION_RESTRICTED' ||
+      code === 'BINANCE_AUTH_FAILED' ||
+      msg.includes('not authorized') ||
+      msg.includes('not enabled') ||
+      msg.includes('permission') ||
+      msg.includes('not found') ||
+      msg.includes('invalid api-key') ||
+      msg.includes('not supported')
+    ) {
+      return {
+        status: 'unavailable',
+        note: 'Not enabled for this API key or unavailable in this account/region.',
+      };
+    }
+    return {
+      status: 'error',
+      note: 'Temporarily unavailable from Binance.',
+    };
+  }
+
+  private isTimeWindowError(err: any): boolean {
+    const msg = String(err?.message || '').toLowerCase();
+    const bCode = Number(err?.binanceCode || 0);
+    return (
+      bCode === -1127 ||
+      msg.includes('more than') ||
+      msg.includes('interval') ||
+      msg.includes('time range') ||
+      msg.includes('exceed') ||
+      msg.includes('within')
+    );
+  }
+
+  private async getEquityQuote(symbol: string): Promise<{
+    bidPrice?: number | null;
+    askPrice?: number | null;
+    midPrice?: number | null;
+    price?: number | null;
+  } | null> {
+    const clean = normalizeStockTicker(symbol).replace(/[^A-Z0-9.-]/g, '');
+    if (!clean) return null;
+    const raw = await this.marketDataGet<Record<string, unknown>>('/sapi/v1/equity/market/quote', {
+      symbol: clean,
+    });
+    if (!raw || typeof raw !== 'object') return null;
+    const bid = Number(raw.bidPrice ?? raw.bid ?? 0);
+    const ask = Number(raw.askPrice ?? raw.ask ?? 0);
+    const px = Number(raw.price ?? raw.lastPrice ?? 0);
+    if (bid <= 0 && ask <= 0 && px <= 0) return null;
+    return {
+      bidPrice: bid > 0 ? bid : null,
+      askPrice: ask > 0 ? ask : null,
+      midPrice: bid > 0 && ask > 0 ? (bid + ask) / 2 : px > 0 ? px : null,
+      price: px > 0 ? px : null,
+    };
+  }
+
+  private async getOpenEquityOrders(
+    usdToMad: number,
+    symbol?: string
+  ): Promise<{ data: BinanceEquityOrderRecord[]; feedStatus: BinanceFeedStatus }> {
+    try {
+      const res = await this.signedGet<any>('/sapi/v1/equity/order/open-orders', {
+        symbol: symbol ? normalizeStockTicker(symbol) : undefined,
+      });
+      const rows = Array.isArray(res) ? res : Array.isArray(res?.rows) ? res.rows : [];
+      const parsed = rows
+        .map((r: any) => parseEquityOrderRow(r, usdToMad))
+        .filter((x: BinanceEquityOrderRecord | null): x is BinanceEquityOrderRecord => x !== null)
+        .sort((a: BinanceEquityOrderRecord, b: BinanceEquityOrderRecord) => b.createdTimeMs - a.createdTimeMs);
+      return {
+        data: parsed,
+        feedStatus: { feed: 'equity_open_orders', label: 'Open stock orders', status: 'ok', count: parsed.length },
+      };
+    } catch (err) {
+      const cls = this.classifyFeedError(err);
+      return {
+        data: [],
+        feedStatus: { feed: 'equity_open_orders', label: 'Open stock orders', status: cls.status, note: cls.note },
+      };
+    }
+  }
+
+  private async getUnsettledEquityBalances(
+    usdToMad: number
+  ): Promise<{ data: BinanceUnsettledBalance[]; feedStatus: BinanceFeedStatus }> {
+    try {
+      const res = await this.signedGet<any>('/sapi/v1/equity/unsettled-balance');
+      const rows = Array.isArray(res) ? res : Array.isArray(res?.rows) ? res.rows : [];
+      const fx = usdToMad > 0 ? usdToMad : 9.95;
+      const data: BinanceUnsettledBalance[] = [];
+      for (const r of rows) {
+        if (!r || typeof r !== 'object') continue;
+        const asset = String(r.asset ?? 'USDC').trim().toUpperCase();
+        const amt = Number(r.unsettledAmount ?? r.amount ?? 0);
+        if (!asset || !Number.isFinite(amt) || Math.abs(amt) <= 0.000001) continue;
+        const usd = isUsdStablecoin(asset) ? amt : 0;
+        data.push({
+          asset,
+          unsettledAmount: Math.round(amt * 1e6) / 1e6,
+          unsettledUsd: Math.round(usd * 100) / 100,
+          unsettledMad: Math.round(usd * fx * 100) / 100,
+        });
+      }
+      return {
+        data,
+        feedStatus: { feed: 'equity_unsettled', label: 'Unsettled stock cash', status: 'ok', count: data.length },
+      };
+    } catch (err) {
+      const cls = this.classifyFeedError(err);
+      return {
+        data: [],
+        feedStatus: { feed: 'equity_unsettled', label: 'Unsettled stock cash', status: cls.status, note: cls.note },
+      };
+    }
+  }
+
+  private async getEquityOrderHistory(
+    startMs: number,
+    endMs: number,
+    usdToMad: number,
+    symbol?: string,
+    maxChunks = 4
+  ): Promise<{ data: BinanceEquityOrderRecord[]; feedStatus: BinanceFeedStatus }> {
+    const cleanSym = symbol ? normalizeStockTicker(symbol) : undefined;
+    const seen = new Map<string, BinanceEquityOrderRecord>();
+    let windowMs = 29 * 24 * 60 * 60 * 1000;
+    let partialNote: string | undefined;
+
+    const runPass = async (stepMs: number, chunkLimit: number) => {
+      const windows = buildChunkedTimeWindows(startMs, endMs, stepMs, chunkLimit);
+      for (const w of windows) {
+        for (let page = 1; page <= 3; page++) {
+          const res = await this.signedGet<any>('/sapi/v1/equity/order/history', {
+            startTime: w.startTime,
+            endTime: w.endTime,
+            symbol: cleanSym,
+            current: page,
+            size: 100,
+          });
+          const rows = Array.isArray(res) ? res : Array.isArray(res?.rows) ? res.rows : [];
+          for (const r of rows) {
+            const parsed = parseEquityOrderRow(r, usdToMad);
+            if (parsed) seen.set(parsed.orderId, parsed);
+          }
+          if (rows.length < 100) break;
+        }
+      }
+    };
+
+    try {
+      await runPass(windowMs, maxChunks);
+    } catch (err) {
+      if (this.isTimeWindowError(err)) {
+        try {
+          windowMs = 7 * 24 * 60 * 60 * 1000;
+          await runPass(windowMs, Math.min(maxChunks * 2, 6));
+          partialNote = 'Binance restricted equity order query range; showing most recent 7-day chunks.';
+        } catch (err2) {
+          const cls = this.classifyFeedError(err2);
+          return {
+            data: [],
+            feedStatus: { feed: 'equity_orders', label: 'Stock orders', status: cls.status, note: cls.note },
+          };
+        }
+      } else {
+        const cls = this.classifyFeedError(err);
+        return {
+          data: Array.from(seen.values()).sort((a, b) => b.createdTimeMs - a.createdTimeMs),
+          feedStatus: {
+            feed: 'equity_orders',
+            label: 'Stock orders',
+            status: seen.size > 0 ? 'partial' : cls.status,
+            count: seen.size,
+            note: cls.note,
+          },
+        };
+      }
+    }
+
+    const data = Array.from(seen.values()).sort((a, b) => b.createdTimeMs - a.createdTimeMs);
+    return {
+      data,
+      feedStatus: {
+        feed: 'equity_orders',
+        label: 'Stock orders',
+        status: partialNote ? 'partial' : 'ok',
+        count: data.length,
+        note: partialNote,
+      },
+    };
+  }
+
+  private async getEquityTradeHistory(
+    startMs: number,
+    endMs: number,
+    resolveQuoteUsdRate: (q: string) => number,
+    symbol?: string,
+    maxChunks = 4
+  ): Promise<{ data: RawNormalizedFill[]; feedStatus: BinanceFeedStatus }> {
+    const cleanSym = symbol ? normalizeStockTicker(symbol) : undefined;
+    const collected: RawNormalizedFill[] = [];
+    let partialNote: string | undefined;
+
+    const runPass = async (stepMs: number, chunkLimit: number) => {
+      const windows = buildChunkedTimeWindows(startMs, endMs, stepMs, chunkLimit);
+      for (const w of windows) {
+        for (let page = 1; page <= 3; page++) {
+          const res = await this.signedGet<any>('/sapi/v1/equity/trade/history', {
+            startTime: w.startTime,
+            endTime: w.endTime,
+            symbol: cleanSym,
+            current: page,
+            size: 100,
+          });
+          const rows = Array.isArray(res?.rows) ? res.rows : Array.isArray(res) ? res : [];
+          for (const r of rows) {
+            const parsed = parseEquityTradeRow(r, resolveQuoteUsdRate);
+            if (parsed) collected.push(parsed);
+          }
+          const total = Number(res?.total || 0);
+          if (rows.length < 100 || (total > 0 && page * 100 >= total)) break;
+        }
+      }
+    };
+
+    try {
+      await runPass(29 * 24 * 60 * 60 * 1000, maxChunks);
+    } catch (err) {
+      if (this.isTimeWindowError(err)) {
+        try {
+          await runPass(7 * 24 * 60 * 60 * 1000, Math.min(maxChunks * 2, 6));
+          partialNote = 'Binance restricted stock trade query window; showing most recent 7-day chunks.';
+        } catch (err2) {
+          const cls = this.classifyFeedError(err2);
+          return {
+            data: [],
+            feedStatus: { feed: 'equity_trades', label: 'Stock executions', status: cls.status, note: cls.note },
+          };
+        }
+      } else {
+        const cls = this.classifyFeedError(err);
+        const deduped = dedupeNormalizedFills(collected);
+        return {
+          data: deduped,
+          feedStatus: {
+            feed: 'equity_trades',
+            label: 'Stock executions',
+            status: deduped.length > 0 ? 'partial' : cls.status,
+            count: deduped.length,
+            note: cls.note,
+          },
+        };
+      }
+    }
+
+    const deduped = dedupeNormalizedFills(collected);
+    return {
+      data: deduped,
+      feedStatus: {
+        feed: 'equity_trades',
+        label: 'Stock executions',
+        status: partialNote ? 'partial' : 'ok',
+        count: deduped.length,
+        note: partialNote,
+      },
+    };
+  }
+
+  private async getEquityCorporateActions(
+    usdToMad: number,
+    resolvePriceUsd: (asset: string) => number,
+    maxPages = 5
+  ): Promise<{ data: BinanceCorporateActionRecord[]; feedStatus: BinanceFeedStatus }> {
+    const seen = new Map<string, BinanceCorporateActionRecord>();
+    try {
+      let lastTime: number | undefined;
+      let lastId: string | undefined;
+      for (let page = 0; page < maxPages; page++) {
+        const res = await this.signedGet<any>('/sapi/v1/equity/corp-action/history', {
+          lastTime,
+          lastId,
+          size: 100,
+        });
+        const rows = Array.isArray(res?.rows) ? res.rows : Array.isArray(res) ? res : [];
+        if (rows.length === 0) break;
+        for (const r of rows) {
+          const parsed = parseEquityCorpActionRow(r, usdToMad, resolvePriceUsd);
+          if (parsed) seen.set(parsed.id, parsed);
+        }
+        const nextTime = res?.nextTime !== undefined ? Number(res.nextTime) : undefined;
+        const nextId = res?.nextId !== undefined ? String(res.nextId) : undefined;
+        if (!nextTime || !nextId || (nextTime === lastTime && nextId === lastId)) break;
+        lastTime = nextTime;
+        lastId = nextId;
+      }
+      const data = Array.from(seen.values()).sort((a, b) => b.timestamp - a.timestamp);
+      return {
+        data,
+        feedStatus: {
+          feed: 'equity_corp_actions',
+          label: 'Dividends & splits',
+          status: 'ok',
+          count: data.length,
+        },
+      };
+    } catch (err) {
+      const cls = this.classifyFeedError(err);
+      const data = Array.from(seen.values()).sort((a, b) => b.timestamp - a.timestamp);
+      return {
+        data,
+        feedStatus: {
+          feed: 'equity_corp_actions',
+          label: 'Dividends & splits',
+          status: data.length > 0 ? 'partial' : cls.status,
+          count: data.length,
+          note: cls.note,
+        },
+      };
+    }
+  }
+
+  private async getConvertTradeFlow(
+    startMs: number,
+    endMs: number,
+    resolvePriceUsd: (asset: string) => number,
+    eurToUsd: number,
+    maxChunks = 3
+  ): Promise<{ data: RawNormalizedFill[]; feedStatus: BinanceFeedStatus }> {
+    const windows = buildChunkedTimeWindows(startMs, endMs, 29 * 24 * 60 * 60 * 1000, maxChunks);
+    const collected: RawNormalizedFill[] = [];
+    let hadError = false;
+    let firstErr: any = null;
+
+    for (const w of windows) {
+      try {
+        const res = await this.signedGet<any>('/sapi/v1/convert/tradeFlow', {
+          startTime: w.startTime,
+          endTime: w.endTime,
+          limit: 100,
+        });
+        const list = Array.isArray(res?.list) ? res.list : [];
+        for (const c of list) {
+          const parsed = parseConvertTradeRow(c, resolvePriceUsd, eurToUsd);
+          if (parsed) collected.push(parsed);
+        }
+      } catch (err) {
+        hadError = true;
+        if (!firstErr) firstErr = err;
+        break;
+      }
+    }
+
+    const deduped = dedupeNormalizedFills(collected);
+    if (hadError && deduped.length === 0) {
+      const cls = this.classifyFeedError(firstErr);
+      return {
+        data: [],
+        feedStatus: { feed: 'convert', label: 'Convert history', status: cls.status, note: cls.note },
+      };
+    }
+    return {
+      data: deduped,
+      feedStatus: {
+        feed: 'convert',
+        label: 'Convert history',
+        status: hadError ? 'partial' : 'ok',
+        count: deduped.length,
+        note: hadError ? 'Partial Convert history fetched.' : undefined,
+      },
+    };
+  }
+
+  private parseSpotRawTradeToFill(
+    t: any,
+    symbol: string,
+    tickers: Map<string, Ticker24hStats>,
+    rates: { USD_TO_MAD: number; EUR_TO_MAD: number; USD_TO_EUR: number },
+    externalStockQuotes?: ExternalStockQuoteMap
+  ): RawNormalizedFill | null {
+    const { baseAsset, quoteAsset } = this.splitSymbol(symbol);
+    const qty = parseFloat(t?.qty) || 0;
+    const price = parseFloat(t?.price) || 0;
+    const quoteQty = parseFloat(t?.quoteQty) || price * qty;
+    const timeMs = Number(t?.time) || 0;
+    if (qty <= 0 || timeMs <= 0) return null;
+
+    const quoteVal = this.resolveAssetValuation(quoteAsset, tickers, rates, externalStockQuotes);
+    const quoteToUsd = quoteVal.priceUsd > 0 ? quoteVal.priceUsd : isUsdStablecoin(quoteAsset) ? 1 : 0;
+    const quoteQtyUsd = quoteQty * quoteToUsd;
+
+    const commission = Math.max(0, parseFloat(t?.commission) || 0);
+    const commissionAsset = String(t?.commissionAsset || quoteAsset).toUpperCase();
+    const commVal = this.resolveAssetValuation(commissionAsset, tickers, rates, externalStockQuotes);
+    const commissionUsd = commission * (commVal.priceUsd || 0);
+
+    const norm = normalizeBinanceAssetSymbol(baseAsset);
+    const idStr = String(t?.id ?? `${symbol}_${timeMs}_${qty}`);
+    const orderIdStr = String(t?.orderId ?? idStr);
+
+    return {
+      externalId: `${symbol}:${idStr}`,
+      id: Number(t?.id) || timeMs,
+      orderId: Number(t?.orderId) || timeMs,
+      orderIdStr,
+      symbol,
+      rawSymbol: baseAsset,
+      baseAsset: norm.normalizedTicker || baseAsset,
+      quoteAsset,
+      side: Boolean(t?.isBuyer) ? 'BUY' : 'SELL',
+      price,
+      qty,
+      quoteQty,
+      quoteQtyUsd,
+      commission,
+      commissionAsset,
+      commissionUsd,
+      feeSource: 'exact',
+      time: timeMs,
+      isMaker: Boolean(t?.isMaker),
+      tradeSource: 'SPOT',
+    };
+  }
+
+  private async fetchSpotTradesForPairs(
+    pairs: string[],
+    tickers: Map<string, Ticker24hStats>,
+    rates: { USD_TO_MAD: number; EUR_TO_MAD: number; USD_TO_EUR: number },
+    options?: {
+      limit?: number;
+      startTime?: number;
+      endTime?: number;
+      fromId?: number;
+      externalStockQuotes?: ExternalStockQuoteMap;
+    }
+  ): Promise<{ fills: RawNormalizedFill[]; ok: boolean }> {
+    const limit = Math.min(500, Math.max(1, Math.floor(Number(options?.limit) || 100)));
+    const fills: RawNormalizedFill[] = [];
+    let anyOk = false;
+
+    // Binance `/api/v3/myTrades` rejects requests where both startTime and endTime exceed 24 hours apart
+    const hasStart = typeof options?.startTime === 'number' && Number.isFinite(options.startTime) && options.startTime > 0;
+    const hasEnd = typeof options?.endTime === 'number' && Number.isFinite(options.endTime) && options.endTime > 0;
+    const windowTooWide = hasStart && hasEnd && (options!.endTime! - options!.startTime!) > 24 * 60 * 60 * 1000 - 1000;
+
+    for (const pair of pairs) {
+      const queryParams: Record<string, string | number | boolean | undefined> = {
+        symbol: pair,
+        limit,
+      };
+      if (!windowTooWide) {
+        if (hasStart) queryParams.startTime = Math.floor(options!.startTime!);
+        if (hasEnd) queryParams.endTime = Math.floor(options!.endTime!);
+      }
+      if (typeof options?.fromId === 'number' && Number.isFinite(options.fromId) && options.fromId >= 0) {
+        queryParams.fromId = Math.floor(options.fromId);
+      }
+
+      try {
+        const raw = await this.signedGet<any[]>('/api/v3/myTrades', queryParams);
+        anyOk = true;
+        if (Array.isArray(raw)) {
+          for (const t of raw) {
+            const fill = this.parseSpotRawTradeToFill(t, pair, tickers, rates, options?.externalStockQuotes);
+            if (!fill) continue;
+            if (hasStart && fill.time < options!.startTime!) continue;
+            if (hasEnd && fill.time > options!.endTime!) continue;
+            fills.push(fill);
+          }
+        }
+      } catch {
+        // Ignore invalid pair (e.g. EQ_AAPLUSDT) and continue probing other quote pairs
+      }
+    }
+
+    return { fills, ok: anyOk };
   }
 
   /**
@@ -731,6 +1324,28 @@ export class BinanceService {
       };
     }
 
+    // For EQ_* / EQ* prefixed equities, check external stock quotes before Spot tickers to avoid symbol collisions
+    const normSym = normalizeBinanceAssetSymbol(asset);
+    const normalizedStockSym = normSym.normalizedTicker || normalizeStockTicker(clean);
+    const stockQuote = externalStockQuotes?.[clean] || externalStockQuotes?.[normalizedStockSym];
+    if (normSym.isEquityPrefixed && stockQuote && stockQuote.price > 0) {
+      const priceUsd =
+        stockQuote.currency === 'MAD'
+          ? stockQuote.price / rates.USD_TO_MAD
+          : stockQuote.currency === 'EUR'
+          ? stockQuote.price * (rates.EUR_TO_MAD / rates.USD_TO_MAD)
+          : stockQuote.price;
+      return {
+        priceUsd,
+        priceMad: priceUsd * rates.USD_TO_MAD,
+        change24hPercent: stockQuote.change24hPercent || 0,
+        high24hUsd: priceUsd,
+        low24hUsd: priceUsd,
+        defaultSymbol: `${normalizedStockSym}/USDC`,
+        isStablecoinOrFiat: false,
+      };
+    }
+
     // Direct USDT / USDC / FDUSD / BUSD / EUR pairs on Binance Spot
     const directPairs = [`${clean}USDT`, `${clean}USDC`, `${clean}FDUSD`, `${clean}BUSD`];
     for (const pair of directPairs) {
@@ -780,8 +1395,6 @@ export class BinanceService {
     }
 
     // Check external live stock quotes (e.g. for Tokenized Stocks in Funding/Spot like TSLA, NVDA, AAPL, MSFT, CAT, JPM)
-    const normalizedStockSym = normalizeStockTicker(clean);
-    const stockQuote = externalStockQuotes?.[clean] || externalStockQuotes?.[normalizedStockSym];
     if (stockQuote && stockQuote.price > 0) {
       const priceUsd =
         stockQuote.currency === 'MAD'
@@ -793,9 +1406,9 @@ export class BinanceService {
         priceUsd,
         priceMad: priceUsd * rates.USD_TO_MAD,
         change24hPercent: stockQuote.change24hPercent || 0,
-        high24hUsd: priceUsd * 1.012,
-        low24hUsd: priceUsd * 0.988,
-        defaultSymbol: `${normalizedStockSym}USDT`,
+        high24hUsd: priceUsd,
+        low24hUsd: priceUsd,
+        defaultSymbol: `${normalizedStockSym}/USDC`,
         isStablecoinOrFiat: false,
       };
     }
@@ -806,7 +1419,7 @@ export class BinanceService {
       change24hPercent: 0,
       high24hUsd: 0,
       low24hUsd: 0,
-      defaultSymbol: `${clean}USDT`,
+      defaultSymbol: null,
       isStablecoinOrFiat: false,
     };
   }
@@ -851,8 +1464,8 @@ export class BinanceService {
   }
 
   /**
-   * Fetch personal Spot trade history for a specific symbol (`GET /api/v3/myTrades`) with automatic
-   * fallback to Convert trade flow and Funding / Stocks / Earn open-position forensics.
+   * Fetch personal Spot & cached Equity/Convert trade history for a specific symbol.
+   * Strictly gated on `allowServerCredentials`. Never fabricates synthetic trades or dividends.
    */
   public async getPersonalTradesForSymbol(
     symbolInput: string,
@@ -871,419 +1484,122 @@ export class BinanceService {
     const limit = Math.min(500, Math.max(1, Math.floor(Number(options?.limit) || 100)));
     const cacheKey = `${symbol}:${limit}:${options?.startTime || ''}:${options?.endTime || ''}:${options?.fromId || ''}`;
     const now = Date.now();
+    const allow = Boolean(options?.allowServerCredentials) && this.isConfigured();
 
-    const cached = options?.allowServerCredentials ? this.symbolTradesCache.get(cacheKey) : undefined;
-    if (options?.allowServerCredentials && !options?.forceRefresh && cached && now - cached.fetchedAt < 15 * 1000) {
-      return { trades: cached.trades, summary: cached.summary };
-    }
-
-    const queryParams: Record<string, string | number | boolean | undefined> = {
-      symbol,
-      limit,
-    };
-
-    if (options?.startTime && Number.isFinite(options.startTime) && options.startTime > 0) {
-      queryParams.startTime = Math.floor(options.startTime);
-    }
-    if (options?.endTime && Number.isFinite(options.endTime) && options.endTime > 0) {
-      queryParams.endTime = Math.floor(options.endTime);
-    }
-    if (options?.fromId && Number.isFinite(options.fromId) && options.fromId >= 0) {
-      queryParams.fromId = Math.floor(options.fromId);
-    }
-
-    const tickers = await this.fetchPublicTickers(options?.forceRefresh);
-    let rawTrades: any[] = [];
-    if (options?.allowServerCredentials && this.isConfigured()) {
-      rawTrades = await this.signedGet<any[]>('/api/v3/myTrades', queryParams).catch(() => [] as any[]);
+    if (allow && !options?.forceRefresh) {
+      const cached = this.symbolTradesCache.get(cacheKey);
+      if (cached && now - cached.fetchedAt < 15 * 1000) {
+        return { trades: cached.trades, summary: cached.summary };
+      }
     }
 
     const { baseAsset, quoteAsset } = this.splitSymbol(symbol);
-    const quoteValuation = this.resolveAssetValuation(quoteAsset, tickers, rates, options?.externalStockQuotes);
-    const quoteToUsd = quoteValuation.priceUsd > 0 ? quoteValuation.priceUsd : 1;
-
+    const normBase = normalizeBinanceAssetSymbol(baseAsset);
+    const normalizedBase = normBase.normalizedTicker || baseAsset;
+    const tickers = await this.fetchPublicTickers(options?.forceRefresh);
     const baseValuation = this.resolveAssetValuation(baseAsset, tickers, rates, options?.externalStockQuotes);
     const currentMarketPriceUsd = baseValuation.priceUsd > 0 ? baseValuation.priceUsd : 0;
-    const currentMarketPriceMad = currentMarketPriceUsd * rates.USD_TO_MAD;
 
-    const cleanBase = baseAsset.replace(/^LD/, '');
-    const normalizedBase = normalizeStockTicker(cleanBase) || cleanBase;
-    const assetMeta = ASSET_METADATA[cleanBase] || ASSET_METADATA[normalizedBase];
+    const assetMeta = ASSET_METADATA[baseAsset] || ASSET_METADATA[normalizedBase];
     const stockQuote =
-      options?.externalStockQuotes?.[cleanBase] || options?.externalStockQuotes?.[normalizedBase];
+      options?.externalStockQuotes?.[baseAsset] || options?.externalStockQuotes?.[normalizedBase];
     const dividendYieldPercent =
       stockQuote?.dividendYieldPercent ?? assetMeta?.dividendYieldPercent ?? 0;
+    const isStock = classifyAssetClass({ ticker: baseAsset }) === 'STOCK' || normBase.isEquityPrefixed;
 
-    // Sort chronologically ascending to compute accurate Weighted Average Cost (WAC), FIFO/WAC lot tracking & P&L
-    const sortedAsc = (Array.isArray(rawTrades) ? [...rawTrades] : []).sort(
-      (a, b) => Number(a.time || 0) - Number(b.time || 0)
+    if (!allow) {
+      const empty = computeSymbolTradeAccounting([], currentMarketPriceUsd, rates.USD_TO_MAD, {
+        symbol,
+        baseAsset: normalizedBase,
+        quoteAsset,
+        estimatedExitFeeRate: isStock ? 0 : DEFAULT_TAKER_FEE_RATE,
+        dividendYieldPercent,
+        nowMs: now,
+      });
+      return { trades: empty.trades, summary: empty.summary };
+    }
+
+    // Probe requested pair plus USDC / FDUSD if base was stable-quoted
+    const candidatePairs = new Set<string>([symbol]);
+    if (isUsdStablecoin(quoteAsset)) {
+      candidatePairs.add(`${baseAsset}USDT`);
+      candidatePairs.add(`${baseAsset}USDC`);
+      candidatePairs.add(`${baseAsset}FDUSD`);
+    }
+
+    const { fills: spotFills } = await this.fetchSpotTradesForPairs(
+      Array.from(candidatePairs).filter((p) => p === symbol || tickers.has(p)),
+      tickers,
+      rates,
+      {
+        limit,
+        startTime: options?.startTime,
+        endTime: options?.endTime,
+        fromId: options?.fromId,
+        externalStockQuotes: options?.externalStockQuotes,
+      }
     );
 
-    let buyCount = 0;
-    let sellCount = 0;
-    let totalBoughtQty = 0;
-    let totalSoldQty = 0;
-    let totalBuyVolumeUsd = 0;
-    let totalSellVolumeUsd = 0;
-    let runningHoldingsQty = 0;
-    let runningCostBasisUsd = 0;
-    let realizedPnlUsd = 0;
-    let totalFeesUsd = 0;
+    const allFills: RawNormalizedFill[] = [...spotFills];
 
-    // First pass: track open lot quantities using FIFO consumption so we know which BUY trades are still open/uncompleted
-    const buyLotRemaining = new Map<number, number>();
-    const buyLotOrder: { id: number; qty: number }[] = [];
-    for (const t of sortedAsc) {
-      const id = Number(t.id) || 0;
-      const qty = parseFloat(t.qty) || 0;
-      if (Boolean(t.isBuyer)) {
-        buyLotRemaining.set(id, qty);
-        buyLotOrder.push({ id, qty });
-      } else {
-        let sellToMatch = qty;
-        for (const lot of buyLotOrder) {
-          if (sellToMatch <= 0) break;
-          const rem = buyLotRemaining.get(lot.id) || 0;
-          if (rem > 0) {
-            const consumed = Math.min(rem, sellToMatch);
-            buyLotRemaining.set(lot.id, Math.max(0, rem - consumed));
-            sellToMatch -= consumed;
-          }
-        }
+    // Also include matching cached real equity/convert trades strictly when allowServerCredentials is true
+    if (this.accountOverviewCache.data) {
+      const cachedTrades = (this.accountOverviewCache.data.recentTrades || []).filter((t) => {
+        if (t.tradeSource === 'BENCHMARK') return false;
+        const tBase = normalizeBinanceAssetSymbol(t.rawSymbol || t.baseAsset).normalizedTicker;
+        return tBase === normalizedBase || t.symbol.toUpperCase() === symbol;
+      });
+      for (const ct of cachedTrades) {
+        if (options?.startTime && ct.time < options.startTime) continue;
+        if (options?.endTime && ct.time > options.endTime) continue;
+        allFills.push({
+          externalId: ct.externalId || `${ct.symbol}:${ct.id}`,
+          id: ct.id,
+          orderId: ct.orderId,
+          orderIdStr: ct.orderIdStr || String(ct.orderId),
+          symbol: ct.symbol,
+          rawSymbol: ct.rawSymbol,
+          baseAsset: normalizedBase,
+          quoteAsset: ct.quoteAsset,
+          side: ct.side,
+          orderType: ct.orderType,
+          session: ct.session,
+          price: ct.price,
+          qty: ct.qty,
+          quoteQty: ct.quoteQty,
+          quoteQtyUsd: ct.quoteQtyUsd,
+          commission: ct.commission,
+          commissionAsset: ct.commissionAsset,
+          commissionUsd: ct.commissionUsd,
+          feeSource: ct.feeSource || (ct.commissionUsd > 0 ? 'exact' : 'unknown'),
+          time: ct.time,
+          isMaker: ct.isMaker,
+          tradeSource: ct.tradeSource || 'SPOT',
+        });
       }
     }
 
-    const normalizedTrades: BinancePersonalTrade[] = sortedAsc.map((t) => {
-      const id = Number(t.id) || 0;
-      const isBuyer = Boolean(t.isBuyer);
-      const price = parseFloat(t.price) || 0;
-      const qty = parseFloat(t.qty) || 0;
-      const quoteQty = parseFloat(t.quoteQty) || price * qty;
-      const quoteQtyUsd = quoteQty * quoteToUsd;
-      const quoteQtyMad = quoteQtyUsd * rates.USD_TO_MAD;
-      const priceUsd = price * quoteToUsd;
-
-      const commission = parseFloat(t.commission) || 0;
-      const commissionAsset = String(t.commissionAsset || quoteAsset).toUpperCase();
-      const commValuation = this.resolveAssetValuation(
-        commissionAsset,
-        tickers,
-        rates,
-        options?.externalStockQuotes
-      );
-      const commissionUsd = commission * (commValuation.priceUsd || 0);
-      const commissionMad = commissionUsd * rates.USD_TO_MAD;
-      totalFeesUsd += commissionUsd;
-
-      const timeMs = Number(t.time) || Date.now();
-      const holdingDays = Math.max(1, Math.floor((now - timeMs) / (1000 * 60 * 60 * 24)));
-
-      const livePriceForCalc = currentMarketPriceUsd > 0 ? currentMarketPriceUsd : priceUsd;
-      const currentLotValueUsd = qty * livePriceForCalc;
-      const currentLotValueMad = currentLotValueUsd * rates.USD_TO_MAD;
-
-      let matchedCostBasisUsd = quoteQtyUsd;
-      let grossTradePnlUsd = 0;
-      let estimatedExitFeeUsd = 0;
-      let isCompletedTrade = !isBuyer;
-      let tradeStatusLabel: 'OPEN_LOT' | 'PARTIALLY_CLOSED' | 'CLOSED_REALIZED' = 'CLOSED_REALIZED';
-      let openQtyRemaining = 0;
-
-      if (isBuyer) {
-        buyCount += 1;
-        totalBoughtQty += qty;
-        totalBuyVolumeUsd += quoteQtyUsd;
-        runningHoldingsQty += qty;
-        runningCostBasisUsd += quoteQtyUsd;
-
-        openQtyRemaining = buyLotRemaining.get(id) ?? qty;
-        if (openQtyRemaining >= qty * 0.999) {
-          isCompletedTrade = false;
-          tradeStatusLabel = 'OPEN_LOT';
-        } else if (openQtyRemaining > 1e-7) {
-          isCompletedTrade = false;
-          tradeStatusLabel = 'PARTIALLY_CLOSED';
-        } else {
-          isCompletedTrade = true;
-          tradeStatusLabel = 'CLOSED_REALIZED';
-        }
-
-        // Mark-to-market gain/loss on this BUY trade (even if trade is not completed / still open)
-        grossTradePnlUsd = (livePriceForCalc - priceUsd) * qty;
-        estimatedExitFeeUsd = currentLotValueUsd * DEFAULT_TAKER_FEE_RATE;
-      } else {
-        sellCount += 1;
-        totalSoldQty += qty;
-        totalSellVolumeUsd += quoteQtyUsd;
-        const avgCostAtSell = runningHoldingsQty > 0 ? runningCostBasisUsd / runningHoldingsQty : priceUsd;
-        matchedCostBasisUsd = avgCostAtSell * qty;
-        const matchedQty = Math.min(qty, runningHoldingsQty);
-        if (matchedQty > 0) {
-          const realizedOnFill = matchedQty * (priceUsd - avgCostAtSell);
-          realizedPnlUsd += realizedOnFill;
-          grossTradePnlUsd = realizedOnFill;
-          runningHoldingsQty = Math.max(0, runningHoldingsQty - matchedQty);
-          runningCostBasisUsd = runningHoldingsQty * avgCostAtSell;
-        } else {
-          grossTradePnlUsd = (priceUsd - avgCostAtSell) * qty;
-        }
-        estimatedExitFeeUsd = 0;
-      }
-
-      const totalFeeLossUsd = commissionUsd + estimatedExitFeeUsd;
-      const totalFeeLossMad = totalFeeLossUsd * rates.USD_TO_MAD;
-      const feeDragPercent = quoteQtyUsd > 0 ? (totalFeeLossUsd / quoteQtyUsd) * 100 : 0;
-
-      const grossTradePnlMad = grossTradePnlUsd * rates.USD_TO_MAD;
-      const grossTradePnlPercent =
-        matchedCostBasisUsd > 0 ? (grossTradePnlUsd / matchedCostBasisUsd) * 100 : 0;
-
-      const netTradePnlUsd = grossTradePnlUsd - totalFeeLossUsd;
-      const netTradePnlMad = netTradePnlUsd * rates.USD_TO_MAD;
-      const netTradePnlPercent =
-        matchedCostBasisUsd > 0 ? (netTradePnlUsd / matchedCostBasisUsd) * 100 : 0;
-
-      // Exact breakeven price needed per unit to recover entry cost + entry fee + exit fee
-      const entryCostPlusFeePerUnit = qty > 0 ? (quoteQtyUsd + commissionUsd) / qty : priceUsd;
-      const breakevenPriceUsd = entryCostPlusFeePerUnit / (1 - DEFAULT_TAKER_FEE_RATE);
-      const breakevenPriceMad = breakevenPriceUsd * rates.USD_TO_MAD;
-      const distanceToBreakevenPercent =
-        livePriceForCalc > 0 ? ((breakevenPriceUsd - livePriceForCalc) / livePriceForCalc) * 100 : 0;
-
-      // Dividend & Yield calculation for this lot
-      const annualDividendLotUsd = currentLotValueUsd * (dividendYieldPercent / 100);
-      const annualDividendLotMad = annualDividendLotUsd * rates.USD_TO_MAD;
-      const accruedDividendUsd = isBuyer ? annualDividendLotUsd * Math.min(1, holdingDays / 365) : 0;
-      const accruedDividendMad = accruedDividendUsd * rates.USD_TO_MAD;
-
-      const totalReturnWithDividendUsd = netTradePnlUsd + accruedDividendUsd;
-      const totalReturnWithDividendMad = totalReturnWithDividendUsd * rates.USD_TO_MAD;
-
-      return {
-        id,
-        orderId: Number(t.orderId) || 0,
-        symbol,
-        baseAsset,
-        quoteAsset,
-        side: isBuyer ? 'BUY' : 'SELL',
-        price: Math.round(price * 1e6) / 1e6,
-        qty: Math.round(qty * 1e6) / 1e6,
-        quoteQty: Math.round(quoteQty * 100) / 100,
-        quoteQtyUsd: Math.round(quoteQtyUsd * 100) / 100,
-        quoteQtyMad: Math.round(quoteQtyMad * 100) / 100,
-        commission: Math.round(commission * 1e6) / 1e6,
-        commissionAsset,
-        commissionUsd: Math.round(commissionUsd * 10000) / 10000,
-        commissionMad: Math.round(commissionMad * 1000) / 1000,
-        time: timeMs,
-        executedAt: new Date(timeMs).toISOString(),
-        isMaker: Boolean(t.isMaker),
-        tradeSource: 'SPOT',
-        isCompletedTrade,
-        tradeStatusLabel,
-        openQtyRemaining: Math.round(openQtyRemaining * 1e6) / 1e6,
-        currentMarketPriceUsd: Math.round(livePriceForCalc * 1e6) / 1e6,
-        currentMarketPriceMad: Math.round(livePriceForCalc * rates.USD_TO_MAD * 1e4) / 1e4,
-        currentLotValueUsd: Math.round(currentLotValueUsd * 100) / 100,
-        currentLotValueMad: Math.round(currentLotValueMad * 100) / 100,
-        matchedCostBasisUsd: Math.round(matchedCostBasisUsd * 100) / 100,
-        grossTradePnlUsd: Math.round(grossTradePnlUsd * 100) / 100,
-        grossTradePnlMad: Math.round(grossTradePnlMad * 100) / 100,
-        grossTradePnlPercent: Math.round(grossTradePnlPercent * 100) / 100,
-        estimatedExitFeeUsd: Math.round(estimatedExitFeeUsd * 10000) / 10000,
-        estimatedExitFeeMad: Math.round(estimatedExitFeeUsd * rates.USD_TO_MAD * 1000) / 1000,
-        totalFeeLossUsd: Math.round(totalFeeLossUsd * 10000) / 10000,
-        totalFeeLossMad: Math.round(totalFeeLossMad * 1000) / 1000,
-        feeDragPercent: Math.round(feeDragPercent * 1000) / 1000,
-        netTradePnlUsd: Math.round(netTradePnlUsd * 100) / 100,
-        netTradePnlMad: Math.round(netTradePnlMad * 100) / 100,
-        netTradePnlPercent: Math.round(netTradePnlPercent * 100) / 100,
-        breakevenPriceUsd: Math.round(breakevenPriceUsd * 1e6) / 1e6,
-        breakevenPriceMad: Math.round(breakevenPriceMad * 1e4) / 1e4,
-        distanceToBreakevenPercent: Math.round(distanceToBreakevenPercent * 100) / 100,
-        holdingDays,
-        dividendYieldPercent: Math.round(dividendYieldPercent * 100) / 100,
-        annualDividendLotUsd: Math.round(annualDividendLotUsd * 100) / 100,
-        annualDividendLotMad: Math.round(annualDividendLotMad * 100) / 100,
-        accruedDividendUsd: Math.round(accruedDividendUsd * 100) / 100,
-        accruedDividendMad: Math.round(accruedDividendMad * 100) / 100,
-        totalReturnWithDividendUsd: Math.round(totalReturnWithDividendUsd * 100) / 100,
-        totalReturnWithDividendMad: Math.round(totalReturnWithDividendMad * 100) / 100,
-      };
+    const deduped = dedupeNormalizedFills(allFills);
+    const accounting = computeSymbolTradeAccounting(deduped, currentMarketPriceUsd, rates.USD_TO_MAD, {
+      symbol,
+      baseAsset: normalizedBase,
+      quoteAsset,
+      estimatedExitFeeRate: isStock ? 0 : DEFAULT_TAKER_FEE_RATE,
+      dividendYieldPercent,
+      nowMs: now,
     });
 
-    // If Spot /api/v3/myTrades returned no fills (e.g. Funding Wallet asset, Tokenized Stock, Convert trade, or Earn holding),
-    // merge Convert trades and/or reconstruct open position forensics from the user's live Binance overview!
-    if (normalizedTrades.length === 0 && this.accountOverviewCache.data) {
-      const overview = this.accountOverviewCache.data;
-      const matchingCachedTrades = (overview.recentTrades || []).filter(
-        (t) =>
-          t.symbol.toUpperCase() === symbol ||
-          t.baseAsset.toUpperCase() === cleanBase ||
-          t.baseAsset.toUpperCase() === baseAsset
-      );
-
-      if (matchingCachedTrades.length > 0) {
-        for (const mt of matchingCachedTrades) {
-          normalizedTrades.push(mt);
-          if (mt.side === 'BUY') {
-            buyCount += 1;
-            totalBoughtQty += mt.qty;
-            totalBuyVolumeUsd += mt.quoteQtyUsd;
-          } else {
-            sellCount += 1;
-            totalSoldQty += mt.qty;
-            totalSellVolumeUsd += mt.quoteQtyUsd;
-          }
-          totalFeesUsd += mt.commissionUsd || 0;
-        }
-      } else {
-        const held = (overview.balances || []).find(
-          (b) =>
-            b.asset.toUpperCase() === cleanBase ||
-            b.asset.toUpperCase() === baseAsset ||
-            normalizeStockTicker(b.asset) === normalizedBase ||
-            (b.defaultSymbol && b.defaultSymbol.toUpperCase() === symbol)
-        );
-        if (held && held.total > 0) {
-          const entryPriceUsd = held.avgBuyPriceUsd && held.avgBuyPriceUsd > 0 ? held.avgBuyPriceUsd : held.priceUsd;
-          const livePriceUsd = held.priceUsd > 0 ? held.priceUsd : entryPriceUsd;
-          const principalUsd = held.costBasisUsd && held.costBasisUsd > 0 ? held.costBasisUsd : held.valueUsd;
-          const principalMad = principalUsd * rates.USD_TO_MAD;
-          const entryFeeUsd = held.feesPaidUsd ?? principalUsd * DEFAULT_TAKER_FEE_RATE;
-          const exitFeeUsd = held.estimatedExitFeeUsd ?? held.valueUsd * DEFAULT_TAKER_FEE_RATE;
-          const feeLossUsd = held.totalFeeLossUsd ?? entryFeeUsd + exitFeeUsd;
-          const grossPnlUsd = held.unrealizedPnlUsd ?? held.valueUsd - principalUsd;
-          const netPnlUsd = held.netPnlAfterFeesUsd ?? grossPnlUsd - feeLossUsd;
-          const bePriceUsd =
-            held.breakevenPriceUsd ??
-            (held.total > 0 ? (principalUsd + entryFeeUsd) / held.total / (1 - DEFAULT_TAKER_FEE_RATE) : livePriceUsd);
-          const distBePct =
-            held.distanceToBreakevenPercent ??
-            (livePriceUsd > 0 ? ((bePriceUsd - livePriceUsd) / livePriceUsd) * 100 : 0);
-          const divYield = held.dividendYieldPercent ?? dividendYieldPercent;
-          const annDivUsd = held.annualDividendUsd ?? held.valueUsd * (divYield / 100);
-          const accDivUsd = held.accruedDividendUsd ?? annDivUsd / 4;
-          const totRetUsd = held.totalReturnWithDividendUsd ?? netPnlUsd + accDivUsd;
-
-          buyCount = 1;
-          totalBoughtQty = held.total;
-          totalBuyVolumeUsd = principalUsd;
-          totalFeesUsd = entryFeeUsd;
-
-          normalizedTrades.push({
-            id: Math.floor(now / 1000),
-            orderId: Math.floor(now / 1000),
-            symbol,
-            baseAsset: held.asset,
-            quoteAsset,
-            side: 'BUY',
-            price: Math.round(entryPriceUsd * 1e6) / 1e6,
-            qty: Math.round(held.total * 1e6) / 1e6,
-            quoteQty: Math.round(principalUsd * 100) / 100,
-            quoteQtyUsd: Math.round(principalUsd * 100) / 100,
-            quoteQtyMad: Math.round(principalMad * 100) / 100,
-            commission: Math.round(entryFeeUsd * 10000) / 10000,
-            commissionAsset: 'USDT',
-            commissionUsd: Math.round(entryFeeUsd * 10000) / 10000,
-            commissionMad: Math.round(entryFeeUsd * rates.USD_TO_MAD * 1000) / 1000,
-            time: now - 14 * 24 * 60 * 60 * 1000,
-            executedAt: new Date(now - 14 * 24 * 60 * 60 * 1000).toISOString(),
-            isMaker: false,
-            tradeSource:
-              held.walletType === 'FUNDING'
-                ? 'FUNDING'
-                : held.walletType === 'EARN'
-                ? 'EARN'
-                : held.costBasisSource === 'convert'
-                ? 'CONVERT'
-                : 'SPOT',
-            isCompletedTrade: false,
-            tradeStatusLabel: 'OPEN_LOT',
-            openQtyRemaining: Math.round(held.total * 1e6) / 1e6,
-            currentMarketPriceUsd: Math.round(livePriceUsd * 1e6) / 1e6,
-            currentMarketPriceMad: Math.round(livePriceUsd * rates.USD_TO_MAD * 1e4) / 1e4,
-            currentLotValueUsd: Math.round(held.valueUsd * 100) / 100,
-            currentLotValueMad: Math.round(held.valueMad * 100) / 100,
-            matchedCostBasisUsd: Math.round(principalUsd * 100) / 100,
-            grossTradePnlUsd: Math.round(grossPnlUsd * 100) / 100,
-            grossTradePnlMad: Math.round(grossPnlUsd * rates.USD_TO_MAD * 100) / 100,
-            grossTradePnlPercent: principalUsd > 0 ? Math.round((grossPnlUsd / principalUsd) * 10000) / 100 : 0,
-            estimatedExitFeeUsd: Math.round(exitFeeUsd * 10000) / 10000,
-            estimatedExitFeeMad: Math.round(exitFeeUsd * rates.USD_TO_MAD * 1000) / 1000,
-            totalFeeLossUsd: Math.round(feeLossUsd * 10000) / 10000,
-            totalFeeLossMad: Math.round(feeLossUsd * rates.USD_TO_MAD * 1000) / 1000,
-            feeDragPercent: principalUsd > 0 ? Math.round((feeLossUsd / principalUsd) * 10000) / 100 : 0.2,
-            netTradePnlUsd: Math.round(netPnlUsd * 100) / 100,
-            netTradePnlMad: Math.round(netPnlUsd * rates.USD_TO_MAD * 100) / 100,
-            netTradePnlPercent: principalUsd > 0 ? Math.round((netPnlUsd / principalUsd) * 10000) / 100 : 0,
-            breakevenPriceUsd: Math.round(bePriceUsd * 1e6) / 1e6,
-            breakevenPriceMad: Math.round(bePriceUsd * rates.USD_TO_MAD * 1e4) / 1e4,
-            distanceToBreakevenPercent: Math.round(distBePct * 100) / 100,
-            holdingDays: 14,
-            dividendYieldPercent: Math.round(divYield * 100) / 100,
-            annualDividendLotUsd: Math.round(annDivUsd * 100) / 100,
-            annualDividendLotMad: Math.round(annDivUsd * rates.USD_TO_MAD * 100) / 100,
-            accruedDividendUsd: Math.round(accDivUsd * 100) / 100,
-            accruedDividendMad: Math.round(accDivUsd * rates.USD_TO_MAD * 100) / 100,
-            totalReturnWithDividendUsd: Math.round(totRetUsd * 100) / 100,
-            totalReturnWithDividendMad: Math.round(totRetUsd * rates.USD_TO_MAD * 100) / 100,
-          });
-        }
-      }
-    }
-
-    const avgBuyPriceUsd = totalBoughtQty > 0 ? totalBuyVolumeUsd / totalBoughtQty : currentMarketPriceUsd;
-    const avgSellPriceUsd = totalSoldQty > 0 ? totalSellVolumeUsd / totalSoldQty : 0;
-    const netAccumulatedQty = Math.max(0, totalBoughtQty - totalSoldQty);
-    const liveOpenValueUsd = netAccumulatedQty * (currentMarketPriceUsd || avgBuyPriceUsd);
-    const openCostBasisUsd = netAccumulatedQty * avgBuyPriceUsd;
-    const unrealizedOpenPnlUsd = liveOpenValueUsd - openCostBasisUsd;
-    const netTotalPnlAfterFeesUsd = realizedPnlUsd + unrealizedOpenPnlUsd - totalFeesUsd;
-    const breakevenPriceUsd =
-      avgBuyPriceUsd > 0 ? avgBuyPriceUsd * (1 + 2 * DEFAULT_TAKER_FEE_RATE) : 0;
-    const feeDragPercent =
-      totalBuyVolumeUsd > 0 ? (totalFeesUsd / totalBuyVolumeUsd) * 100 : 0;
-
-    const tradesDesc = [...normalizedTrades].sort((a, b) => b.time - a.time);
-
-    const summary: BinanceSymbolTradeSummary = {
-      symbol,
-      baseAsset,
-      quoteAsset,
-      tradeCount: normalizedTrades.length,
-      buyCount,
-      sellCount,
-      totalBoughtQty: Math.round(totalBoughtQty * 1e6) / 1e6,
-      totalSoldQty: Math.round(totalSoldQty * 1e6) / 1e6,
-      netAccumulatedQty: Math.round((totalBoughtQty - totalSoldQty) * 1e6) / 1e6,
-      totalBuyVolumeUsd: Math.round(totalBuyVolumeUsd * 100) / 100,
-      totalSellVolumeUsd: Math.round(totalSellVolumeUsd * 100) / 100,
-      avgBuyPriceUsd: Math.round(avgBuyPriceUsd * 1e4) / 1e4,
-      avgSellPriceUsd: Math.round(avgSellPriceUsd * 1e4) / 1e4,
-      realizedPnlUsd: Math.round(realizedPnlUsd * 100) / 100,
-      realizedPnlMad: Math.round(realizedPnlUsd * rates.USD_TO_MAD * 100) / 100,
-      unrealizedOpenPnlUsd: Math.round(unrealizedOpenPnlUsd * 100) / 100,
-      unrealizedOpenPnlMad: Math.round(unrealizedOpenPnlUsd * rates.USD_TO_MAD * 100) / 100,
-      netTotalPnlAfterFeesUsd: Math.round(netTotalPnlAfterFeesUsd * 100) / 100,
-      netTotalPnlAfterFeesMad: Math.round(netTotalPnlAfterFeesUsd * rates.USD_TO_MAD * 100) / 100,
-      breakevenPriceUsd: Math.round(breakevenPriceUsd * 1e4) / 1e4,
-      totalFeesUsd: Math.round(totalFeesUsd * 1000) / 1000,
-      totalFeesMad: Math.round(totalFeesUsd * rates.USD_TO_MAD * 100) / 100,
-      feeDragPercent: Math.round(feeDragPercent * 1000) / 1000,
-      firstTradeTime:
-        tradesDesc.length > 0 ? new Date(Number(tradesDesc[tradesDesc.length - 1].time)).toISOString() : null,
-      lastTradeTime:
-        tradesDesc.length > 0 ? new Date(Number(tradesDesc[0].time)).toISOString() : null,
+    const result = {
+      trades: accounting.trades.slice(0, limit),
+      summary: accounting.summary,
     };
 
     this.symbolTradesCache.set(cacheKey, {
-      trades: tradesDesc,
-      summary,
+      ...result,
       fetchedAt: now,
     });
 
-    return { trades: tradesDesc, summary };
+    return result;
   }
 
   /**
@@ -1371,10 +1687,18 @@ export class BinanceService {
 
     const now = Date.now();
     const cacheAgeMs = now - this.accountOverviewCache.fetchedAt;
+    const requestedInitialCap = options?.initialCapitalMad ?? 0;
+    const fxMatches =
+      this.accountOverviewCache.usdToMad > 0 &&
+      Math.abs(this.accountOverviewCache.usdToMad - rates.USD_TO_MAD) / this.accountOverviewCache.usdToMad < 0.001;
+    const capMatches = Math.abs(this.accountOverviewCache.initialCapitalMad - requestedInitialCap) < 1;
+
     // 30-second fresh cache TTL; in fastMode serve any cached snapshot immediately (stale-while-revalidate)
     if (
       !options?.forceRefresh &&
       this.accountOverviewCache.data &&
+      fxMatches &&
+      capMatches &&
       (cacheAgeMs < 30 * 1000 || options?.fastMode)
     ) {
       if (options?.fastMode && cacheAgeMs >= 30 * 1000) {
@@ -1391,13 +1715,14 @@ export class BinanceService {
       };
     }
 
-    // In fastMode on a cold cache, kick off background sync and return immediately without blocking initial bootstrap
+    // In fastMode on a cold cache, kick off background sync and return honest syncing state (connected: false)
     if (options?.fastMode && !this.accountOverviewCache.data) {
       void this.getAccountOverview(rates, { ...options, fastMode: false }).catch(() => {});
       return {
         isConfigured: true,
-        connected: true,
-        statusMessage: 'Synchronizing live Binance Spot, Funding & Earn balances in background…',
+        connected: false,
+        isSyncing: true,
+        statusMessage: 'Synchronizing live Binance Spot, Funding, Earn & Stocks balances…',
         accountType: 'SPOT',
         permissions: {
           canRead: true,
@@ -1406,8 +1731,8 @@ export class BinanceService {
           canDeposit: false,
           isReadOnlySafe: true,
         },
-        lastSyncedAt: new Date(now).toISOString(),
-        syncLatencyMs: 1,
+        lastSyncedAt: null,
+        syncLatencyMs: 0,
         totalSpotValueUsd: 0,
         totalSpotValueMad: 0,
         totalFundingValueUsd: 0,
@@ -1418,8 +1743,8 @@ export class BinanceService {
         totalOtherWalletsMad: 0,
         officialWalletBalanceUsd: 0,
         officialWalletBalanceMad: 0,
-        totalCombinedValueUsd: Math.round((linkedWalletBalanceMad / (rates.USD_TO_MAD || 9.95)) * 100) / 100,
-        totalCombinedValueMad: linkedWalletBalanceMad,
+        totalCombinedValueUsd: 0,
+        totalCombinedValueMad: 0,
         stockEquityUsd: 0,
         stockEquityMad: 0,
         cryptoEquityUsd: 0,
@@ -1431,17 +1756,24 @@ export class BinanceService {
         change24hUsd: 0,
         change24hMad: 0,
         change24hPercent: 0,
-        totalTrackedCostBasisMad: linkedWalletBalanceMad,
+        totalTrackedCostBasisMad: 0,
         totalTrackedUnrealizedPnlMad: 0,
         totalTrackedUnrealizedPnlPercent: 0,
         totalRealizedPnlMad: 0,
         totalFeesPaidMad: 0,
         totalFeesPaidUsd: 0,
+        totalEstimatedFeesUsd: 0,
         totalEstimatedExitFeesMad: 0,
         totalEstimatedExitFeesUsd: 0,
         balances: [],
         fundingBalances: [],
         walletBreakdown: [],
+        unitemizedBalances: [],
+        unsettledBalances: [],
+        openEquityOrders: [],
+        equityOrders: [],
+        corporateActions: [],
+        feedStatuses: [],
         assetDividends: [],
         recentTrades: [],
         symbolSummaries: [],
@@ -1455,39 +1787,88 @@ export class BinanceService {
 
     try {
       const syncStartMs = Date.now();
-      const thirtyDaysAgo = syncStartMs - 29 * 24 * 60 * 60 * 1000;
+      const feedStatuses: BinanceFeedStatus[] = [];
+      const eurToUsd = rates.USD_TO_EUR > 0 ? 1 / rates.USD_TO_EUR : rates.EUR_TO_MAD / (rates.USD_TO_MAD || 9.95);
+
+      let walletBalanceRequestedQuote: 'USDT' | 'BTC' = 'USDT';
 
       const [
         accountData,
-        fundingData,
-        userAssetData,
-        walletBalanceData,
-        earnFlexibleData,
-        earnLockedData,
-        convertData,
-        dividendData,
+        fundingRes,
+        userAssetRes,
+        walletBalanceRes,
+        earnFlexibleRes,
+        earnLockedRes,
+        dividendRes,
         apiRestrictionsData,
         tickers,
       ] = await Promise.all([
         this.signedGet<any>('/api/v3/account', { omitZeroBalances: true }),
-        this.signedPost<any[]>('/sapi/v1/asset/get-funding-asset', { needBtcValuation: 'true' }).catch(() => [] as any[]),
-        this.signedPost<any[]>('/sapi/v3/asset/getUserAsset', { needBtcValuation: 'true' }).catch(() => [] as any[]),
-        this.signedGet<any[]>('/sapi/v1/asset/wallet/balance', { quoteAsset: 'USDT' }).catch(() =>
-          this.signedGet<any[]>('/sapi/v1/asset/wallet/balance').catch(() => [] as any[])
-        ),
-        this.signedGet<any>('/sapi/v1/simple-earn/flexible/position', { size: 100 }).catch(() => null),
-        this.signedGet<any>('/sapi/v1/simple-earn/locked/position', { size: 100 }).catch(() => null),
-        this.signedGet<any>('/sapi/v1/convert/tradeFlow', {
-          startTime: thirtyDaysAgo,
-          endTime: syncStartMs,
-          limit: 100,
-        }).catch(() => null),
-        this.signedGet<any>('/sapi/v1/asset/assetDividend', { limit: 50 }).catch(() => null),
+        this.signedPost<any[]>('/sapi/v1/asset/get-funding-asset', { needBtcValuation: 'true' })
+          .then((data) => ({ data: Array.isArray(data) ? data : [], err: null }))
+          .catch((err) => ({ data: [] as any[], err })),
+        this.signedPost<any[]>('/sapi/v3/asset/getUserAsset', { needBtcValuation: 'true' })
+          .then((data) => ({ data: Array.isArray(data) ? data : [], err: null }))
+          .catch((err) => ({ data: [] as any[], err })),
+        this.signedGet<any[]>('/sapi/v1/asset/wallet/balance', { quoteAsset: 'USDT' })
+          .then((data) => ({ data: Array.isArray(data) ? data : [], err: null }))
+          .catch(async () => {
+            walletBalanceRequestedQuote = 'BTC';
+            return this.signedGet<any[]>('/sapi/v1/asset/wallet/balance')
+              .then((data) => ({ data: Array.isArray(data) ? data : [], err: null }))
+              .catch((err) => ({ data: [] as any[], err }));
+          }),
+        this.signedGet<any>('/sapi/v1/simple-earn/flexible/position', { size: 100 })
+          .then((data) => ({ data, err: null }))
+          .catch((err) => ({ data: null, err })),
+        this.signedGet<any>('/sapi/v1/simple-earn/locked/position', { size: 100 })
+          .then((data) => ({ data, err: null }))
+          .catch((err) => ({ data: null, err })),
+        this.signedGet<any>('/sapi/v1/asset/assetDividend', { limit: 100 })
+          .then((data) => ({ data, err: null }))
+          .catch((err) => ({ data: null, err })),
         this.signedGet<any>('/sapi/v1/account/apiRestrictions').catch(() => null),
         this.fetchPublicTickers(options?.forceRefresh),
       ]);
 
-      const syncLatencyMs = Math.max(1, Date.now() - syncStartMs);
+      feedStatuses.push({ feed: 'account', label: 'Spot balances', status: 'ok' });
+      if (fundingRes.err) {
+        const cls = this.classifyFeedError(fundingRes.err);
+        feedStatuses.push({ feed: 'funding', label: 'Funding wallet', status: cls.status, note: cls.note });
+      } else {
+        feedStatuses.push({ feed: 'funding', label: 'Funding wallet', status: 'ok', count: fundingRes.data.length });
+      }
+      if (walletBalanceRes.err) {
+        const cls = this.classifyFeedError(walletBalanceRes.err);
+        feedStatuses.push({ feed: 'wallet_balance', label: 'Official wallet totals', status: cls.status, note: cls.note });
+      } else {
+        feedStatuses.push({
+          feed: 'wallet_balance',
+          label: 'Official wallet totals',
+          status: 'ok',
+          count: walletBalanceRes.data.length,
+        });
+      }
+      if (earnFlexibleRes.err && earnLockedRes.err) {
+        const cls = this.classifyFeedError(earnFlexibleRes.err);
+        feedStatuses.push({ feed: 'earn', label: 'Simple Earn', status: cls.status, note: cls.note });
+      } else {
+        feedStatuses.push({ feed: 'earn', label: 'Simple Earn', status: 'ok' });
+      }
+      if (dividendRes.err) {
+        const cls = this.classifyFeedError(dividendRes.err);
+        feedStatuses.push({ feed: 'dividends', label: 'Asset distributions', status: cls.status, note: cls.note });
+      } else {
+        const c = Array.isArray(dividendRes.data?.rows) ? dividendRes.data.rows.length : 0;
+        feedStatuses.push({ feed: 'dividends', label: 'Asset distributions', status: 'ok', count: c });
+      }
+
+      const fundingData = fundingRes.data;
+      const userAssetData = userAssetRes.data;
+      const walletBalanceData = walletBalanceRes.data;
+      const earnFlexibleData = earnFlexibleRes.data;
+      const earnLockedData = earnLockedRes.data;
+      const dividendData = dividendRes.data;
       const btcUsdtPrice = tickers.get('BTCUSDT')?.lastPrice || 0;
 
       interface AggregateAssetEntry {
@@ -1503,6 +1884,7 @@ export class BinanceService {
         free: number;
         locked: number;
         btcValuation: number;
+        btcValuationQty: number;
       }
 
       const assetMap = new Map<string, AggregateAssetEntry>();
@@ -1524,13 +1906,14 @@ export class BinanceService {
             free: 0,
             locked: 0,
             btcValuation: 0,
+            btcValuationQty: 0,
           };
           assetMap.set(clean, entry);
         }
         return entry;
       }
 
-      // 1. Parse Simple Earn Flexible & Locked positions first so we can avoid double-counting LD* tokens in /api/v3/account
+      // 1. Parse Simple Earn Flexible & Locked positions first to avoid double-counting LD* receipts
       const earnAssetsFromEndpoint = new Set<string>();
       const flexRows = Array.isArray(earnFlexibleData?.rows) ? earnFlexibleData.rows : [];
       for (const row of flexRows) {
@@ -1558,18 +1941,17 @@ export class BinanceService {
         }
       }
 
+      const shouldSkipEarnReceipt = (rawAsset: string): boolean => {
+        const norm = normalizeBinanceAssetSymbol(rawAsset);
+        if (!norm.isEarnReceipt) return false;
+        return earnAssetsFromEndpoint.has(norm.baseAsset) || earnAssetsFromEndpoint.has(norm.normalizedTicker);
+      };
+
       // 2. Parse Spot balances from /api/v3/account
       const rawBalances = Array.isArray(accountData?.balances) ? accountData.balances : [];
       for (const b of rawBalances) {
         const rawAsset = String(b.asset || '').toUpperCase();
-        if (!rawAsset) continue;
-        // If this is an LD<ASSET> token (Simple Earn Flexible receipt) and we already loaded it via Simple Earn endpoint, skip to prevent double counting
-        if (rawAsset.startsWith('LD') && rawAsset.length > 2) {
-          const underlying = rawAsset.slice(2);
-          if (earnAssetsFromEndpoint.has(underlying)) {
-            continue;
-          }
-        }
+        if (!rawAsset || shouldSkipEarnReceipt(rawAsset)) continue;
         const free = parseFloat(b.free) || 0;
         const locked = parseFloat(b.locked) || 0;
         const total = free + locked;
@@ -1584,11 +1966,11 @@ export class BinanceService {
         }
       }
 
-      // 3. Enrich Spot btcValuation from /sapi/v3/asset/getUserAsset (also catches any Spot/User assets with special valuation)
+      // 3. Enrich Spot btcValuation from /sapi/v3/asset/getUserAsset (also skips LD* already loaded via Earn!)
       const rawUserAssets = Array.isArray(userAssetData) ? userAssetData : [];
       for (const u of rawUserAssets) {
         const asset = String(u.asset || '').toUpperCase();
-        if (!asset) continue;
+        if (!asset || shouldSkipEarnReceipt(asset)) continue;
         const btcVal = parseFloat(u.btcValuation) || 0;
         const free = parseFloat(u.free) || 0;
         const locked =
@@ -1599,10 +1981,10 @@ export class BinanceService {
         const total = free + locked;
         const existing = assetMap.get(asset);
         if (existing) {
-          if (btcVal > 0 && existing.btcValuation <= 0) {
+          if (btcVal > 0 && existing.btcValuation <= 0 && total > 0) {
             existing.btcValuation += btcVal;
+            existing.btcValuationQty += total;
           }
-          // If getUserAsset reports higher total (e.g. freeze/ipoable), reconcile
           if (total > existing.spotTotal + 1e-8) {
             const diff = total - existing.spotTotal;
             existing.spotLocked += diff;
@@ -1618,7 +2000,10 @@ export class BinanceService {
           entry.free += free;
           entry.locked += locked;
           entry.total += total;
-          entry.btcValuation += btcVal;
+          if (btcVal > 0 && total > 0) {
+            entry.btcValuation += btcVal;
+            entry.btcValuationQty += total;
+          }
         }
       }
 
@@ -1642,147 +2027,156 @@ export class BinanceService {
           entry.free += free;
           entry.locked += locked;
           entry.total += total;
-          entry.btcValuation += btcValuation;
-        }
-      }
-
-      // 5. Parse Binance Official Multi-Wallet Balance (/sapi/v1/asset/wallet/balance)
-      const walletBreakdown: BinanceWalletBreakdownItem[] = [];
-      let officialWalletBalanceUsd = 0;
-      let officialEarnWalletUsd = 0;
-      let officialOtherWalletsUsd = 0;
-
-      if (Array.isArray(walletBalanceData)) {
-        for (const w of walletBalanceData) {
-          const walletName = String(w.walletName || 'Wallet');
-          const activate = Boolean(w.activate);
-          const rawBal = parseFloat(w.balance) || 0;
-          const quoteAsset = String(w.quoteAsset || 'USDT').toUpperCase();
-          const balUsd =
-            quoteAsset === 'BTC' && btcUsdtPrice > 0
-              ? rawBal * btcUsdtPrice
-              : rawBal;
-          const balMad = balUsd * rates.USD_TO_MAD;
-
-          if (activate || balUsd > 0) {
-            walletBreakdown.push({
-              walletName,
-              activate,
-              balanceUsd: Math.round(balUsd * 100) / 100,
-              balanceMad: Math.round(balMad * 100) / 100,
-            });
-          }
-
-          if (balUsd > 0) {
-            officialWalletBalanceUsd += balUsd;
-            const lower = walletName.toLowerCase();
-            if (lower.includes('earn')) {
-              officialEarnWalletUsd += balUsd;
-            } else if (!lower.includes('spot') && !lower.includes('funding')) {
-              officialOtherWalletsUsd += balUsd;
-            }
+          if (btcValuation > 0 && total > 0) {
+            entry.btcValuation += btcValuation;
+            entry.btcValuationQty += total;
           }
         }
       }
 
-      let totalSpotValueUsd = 0;
-      let totalFundingValueUsd = 0;
-      let totalEarnValueUsd = 0;
+      // 5. Parse Binance Official Multi-Wallet Balance with explicit requestedQuoteAsset tracking
+      const {
+        walletBreakdown,
+        officialWalletBalanceUsd,
+      } = parseWalletBalanceRows(walletBalanceData, walletBalanceRequestedQuote, btcUsdtPrice, rates.USD_TO_MAD);
+
+      // Identify stock assets to fetch real-time Binance Equity quotes (/sapi/v1/equity/market/quote)
+      const heldStockTickers = new Set<string>();
+      for (const entry of assetMap.values()) {
+        if (entry.total <= 0) continue;
+        const norm = normalizeBinanceAssetSymbol(entry.asset);
+        const cls = classifyAssetClass({
+          ticker: entry.asset,
+          walletType: entry.fundingTotal > 0 ? 'FUNDING' : entry.earnTotal > 0 && entry.spotTotal <= 0 ? 'EARN' : 'SPOT',
+          fundingTotal: entry.fundingTotal,
+        });
+        if (norm.isEquityPrefixed || cls === 'STOCK') {
+          heldStockTickers.add(norm.normalizedTicker);
+        }
+      }
+
+      const equityQuoteMap = new Map<string, Awaited<ReturnType<BinanceService['getEquityQuote']>>>();
+      const stockQuoteTargets = Array.from(heldStockTickers).slice(0, 12);
+      if (stockQuoteTargets.length > 0) {
+        await Promise.all(
+          stockQuoteTargets.map(async (sym) => {
+            const q = await this.getEquityQuote(sym);
+            if (q) equityQuoteMap.set(sym, q);
+          })
+        );
+      }
+
       let stockEquityUsd = 0;
       let cryptoEquityUsd = 0;
       let stablecoinReserveUsd = 0;
       let lockedValueUsd = 0;
-      let weightedPrev24hUsd = 0;
 
-      const preliminaryBalances: BinanceSpotAssetBalance[] = [];
+      const preliminaryBalances: (BinanceSpotAssetBalance & { _hasValid24hChange?: boolean })[] = [];
+
+      const findSpotTickerForAsset = (cleanAsset: string) => {
+        for (const q of ['USDT', 'USDC', 'FDUSD', 'BUSD']) {
+          const t = tickers.get(`${cleanAsset}${q}`);
+          if (t && t.lastPrice > 0) {
+            return {
+              symbol: `${cleanAsset}${q}`,
+              priceUsd: t.lastPrice,
+              change24hPercent: t.priceChangePercent,
+              high24hUsd: t.highPrice,
+              low24hUsd: t.lowPrice,
+              isCrossRate: false,
+            };
+          }
+        }
+        const tBtc = tickers.get(`${cleanAsset}BTC`);
+        if (tBtc && tBtc.lastPrice > 0 && btcUsdtPrice > 0) {
+          return {
+            symbol: `${cleanAsset}BTC`,
+            priceUsd: tBtc.lastPrice * btcUsdtPrice,
+            change24hPercent: tBtc.priceChangePercent,
+            high24hUsd: tBtc.highPrice * btcUsdtPrice,
+            low24hUsd: tBtc.lowPrice * btcUsdtPrice,
+            isCrossRate: true,
+          };
+        }
+        const bnbUsdt = tickers.get('BNBUSDT')?.lastPrice || 0;
+        const tBnb = tickers.get(`${cleanAsset}BNB`);
+        if (tBnb && tBnb.lastPrice > 0 && bnbUsdt > 0) {
+          return {
+            symbol: `${cleanAsset}BNB`,
+            priceUsd: tBnb.lastPrice * bnbUsdt,
+            change24hPercent: tBnb.priceChangePercent,
+            high24hUsd: tBnb.highPrice * bnbUsdt,
+            low24hUsd: tBnb.lowPrice * bnbUsdt,
+            isCrossRate: true,
+          };
+        }
+        return null;
+      };
 
       for (const entry of assetMap.values()) {
         if (entry.total <= 0 && entry.btcValuation <= 0) continue;
 
-        const cleanAsset = entry.asset.replace(/^LD/, '');
-        const normalizedStockAsset = normalizeStockTicker(cleanAsset);
+        const norm = normalizeBinanceAssetSymbol(entry.asset);
+        const cleanAsset = norm.baseAsset || entry.asset;
+        const normalizedStockAsset = norm.normalizedTicker || cleanAsset;
         const stockQuote =
+          options?.externalStockQuotes?.[entry.asset] ||
           options?.externalStockQuotes?.[cleanAsset] ||
           options?.externalStockQuotes?.[normalizedStockAsset];
 
         const detectedAssetClass = classifyAssetClass({
-          ticker: cleanAsset,
+          ticker: entry.asset,
           walletType: entry.fundingTotal > 0 ? 'FUNDING' : entry.earnTotal > 0 && entry.spotTotal <= 0 ? 'EARN' : 'SPOT',
           fundingTotal: entry.fundingTotal,
-          isStablecoinOrFiat: USD_PEGGED_STABLECOINS.has(cleanAsset) || EUR_PEGGED_ASSETS.has(cleanAsset),
+          isStablecoinOrFiat: isUsdStablecoin(cleanAsset) || isEurStablecoin(cleanAsset),
         });
 
+        const isStock = norm.isEquityPrefixed || detectedAssetClass === 'STOCK';
         const baseMeta = ASSET_METADATA[cleanAsset] || ASSET_METADATA[normalizedStockAsset];
         const meta = baseMeta
           ? {
               ...baseMeta,
-              category:
-                detectedAssetClass === 'STOCK'
-                  ? ('Tokenized Stocks & Equities' as BinanceAssetCategory)
-                  : baseMeta.category,
+              category: isStock ? ('Tokenized Stocks & Equities' as BinanceAssetCategory) : baseMeta.category,
             }
           : {
               name:
-                detectedAssetClass === 'STOCK' || TICKER_TO_STOCK_SECTOR[normalizedStockAsset]
+                isStock || TICKER_TO_STOCK_SECTOR[normalizedStockAsset]
                   ? resolveCanonicalCompanyName(normalizedStockAsset, stockQuote?.companyName || cleanAsset)
                   : stockQuote?.companyName ||
-                    (entry.asset.startsWith('LD') ? `${cleanAsset} (Simple Earn)` : cleanAsset),
-              category: (detectedAssetClass === 'STOCK' || stockQuote || TICKER_TO_STOCK_SECTOR[normalizedStockAsset]
+                    (norm.isEarnReceipt ? `${cleanAsset} (Simple Earn)` : cleanAsset),
+              category: (isStock || TICKER_TO_STOCK_SECTOR[normalizedStockAsset]
                 ? 'Tokenized Stocks & Equities'
                 : 'Digital Assets') as BinanceAssetCategory,
               dividendYieldPercent: stockQuote?.dividendYieldPercent || 0,
             };
 
-        let val = this.resolveAssetValuation(
-          entry.asset,
-          tickers,
-          rates,
-          options?.externalStockQuotes
-        );
+        const val = computeAssetValuationPrice({
+          rawAsset: entry.asset,
+          normalizedTicker: normalizedStockAsset,
+          isStock,
+          isEquityPrefixed: norm.isEquityPrefixed,
+          usdToMad: rates.USD_TO_MAD,
+          eurToUsd,
+          equityQuote: isStock ? equityQuoteMap.get(normalizedStockAsset) || null : null,
+          spotTicker: findSpotTickerForAsset(cleanAsset),
+          externalStockQuote: stockQuote
+            ? {
+                price: stockQuote.price,
+                change24hPercent: stockQuote.change24hPercent,
+                currency: stockQuote.currency,
+                isStale: stockQuote.source === 'catalog_reference',
+                source: stockQuote.source,
+              }
+            : null,
+          btcValuation: entry.btcValuation,
+          btcValuationQty: entry.btcValuationQty,
+          btcUsdtPrice,
+        });
 
-        // Compute Binance's own BTC valuation in USD if provided
-        const binanceReportedTotalUsd =
-          entry.btcValuation > 0 && btcUsdtPrice > 0 ? entry.btcValuation * btcUsdtPrice : 0;
-        const binanceReportedUnitPriceUsd =
-          entry.total > 0 && binanceReportedTotalUsd > 0
-            ? binanceReportedTotalUsd / entry.total
-            : 0;
-
-        // If ticker was not found OR if Binance's live btcValuation is higher/more accurate (e.g. Funding/Alpha/Stock token), use it
-        if (
-          (val.priceUsd <= 0 && binanceReportedUnitPriceUsd > 0) ||
-          (entry.fundingTotal > 0 &&
-            binanceReportedUnitPriceUsd > val.priceUsd &&
-            !val.isStablecoinOrFiat)
-        ) {
-          val = {
-            priceUsd: binanceReportedUnitPriceUsd,
-            priceMad: binanceReportedUnitPriceUsd * rates.USD_TO_MAD,
-            change24hPercent: val.change24hPercent || 0,
-            high24hUsd: Math.max(val.high24hUsd, binanceReportedUnitPriceUsd),
-            low24hUsd: val.low24hUsd > 0 ? Math.min(val.low24hUsd, binanceReportedUnitPriceUsd) : binanceReportedUnitPriceUsd,
-            defaultSymbol: val.defaultSymbol,
-            isStablecoinOrFiat: USD_PEGGED_STABLECOINS.has(cleanAsset),
-          };
-        }
-
-        const valueUsd =
-          entry.total > 0
-            ? entry.total * val.priceUsd
-            : binanceReportedTotalUsd;
+        const valueUsd = entry.total > 0 ? entry.total * val.priceUsd : entry.btcValuation * btcUsdtPrice;
         const valueMad = valueUsd * rates.USD_TO_MAD;
         const lockedUsd = entry.locked * val.priceUsd;
-        const spotValUsd = entry.spotTotal * val.priceUsd;
-        const fundingValUsd = entry.fundingTotal * val.priceUsd;
-        const earnValUsd = entry.earnTotal * val.priceUsd;
-
-        totalSpotValueUsd += spotValUsd;
-        totalFundingValueUsd += fundingValUsd;
-        totalEarnValueUsd += earnValUsd;
         lockedValueUsd += lockedUsd;
-
-        const isStock =
-          meta.category === 'Tokenized Stocks & Equities' || detectedAssetClass === 'STOCK';
 
         if (isStock) {
           stockEquityUsd += valueUsd;
@@ -1791,12 +2185,6 @@ export class BinanceService {
         } else {
           cryptoEquityUsd += valueUsd;
         }
-
-        const prevPriceUsd =
-          val.change24hPercent !== -100
-            ? val.priceUsd / (1 + val.change24hPercent / 100)
-            : val.priceUsd;
-        weightedPrev24hUsd += entry.total * prevPriceUsd;
 
         let walletType: 'SPOT' | 'FUNDING' | 'EARN' | 'BOTH' = 'SPOT';
         if (entry.spotTotal > 0 && entry.fundingTotal > 0) {
@@ -1809,9 +2197,11 @@ export class BinanceService {
 
         preliminaryBalances.push({
           asset: entry.asset,
-          assetName: entry.asset.startsWith('LD') ? `${meta.name} (Earn)` : meta.name,
+          rawAsset: entry.asset,
+          assetName: norm.isEarnReceipt ? `${meta.name} (Earn)` : meta.name,
           category: isStock ? 'Tokenized Stocks & Equities' : meta.category,
           isStablecoinOrFiat: val.isStablecoinOrFiat,
+          isStock,
           walletType,
           spotFree: Math.round(entry.spotFree * 1e8) / 1e8,
           spotLocked: Math.round(entry.spotLocked * 1e8) / 1e8,
@@ -1823,11 +2213,13 @@ export class BinanceService {
           free: Math.round(entry.free * 1e8) / 1e8,
           locked: Math.round(entry.locked * 1e8) / 1e8,
           total: Math.round(entry.total * 1e8) / 1e8,
-          priceUsd: Math.round(val.priceUsd * 1e6) / 1e6,
-          priceMad: Math.round(val.priceMad * 1e4) / 1e4,
-          change24hPercent: Math.round(val.change24hPercent * 100) / 100,
-          high24hUsd: Math.round(val.high24hUsd * 1e6) / 1e6,
-          low24hUsd: Math.round(val.low24hUsd * 1e6) / 1e6,
+          priceUsd: val.priceUsd,
+          priceMad: val.priceMad,
+          priceSource: val.priceSource,
+          freshnessState: val.freshnessState,
+          change24hPercent: val.change24hPercent,
+          high24hUsd: val.high24hUsd,
+          low24hUsd: val.low24hUsd,
           valueUsd: Math.round(valueUsd * 100) / 100,
           valueMad: Math.round(valueMad * 100) / 100,
           portfolioWeightPercent: 0,
@@ -1842,115 +2234,23 @@ export class BinanceService {
           realizedPnlMad: null,
           dividendYieldPercent: meta.dividendYieldPercent || 0,
           tradeCount: 0,
+          _hasValid24hChange: val.hasValid24hChange,
         });
       }
 
-      // Reconcile with Binance's official `/sapi/v1/asset/wallet/balance` if there are additional balances in Earn/Margin/Futures/Bots or valuation diff (e.g. $83 vs $80.5)
-      const summedAssetsUsd = totalSpotValueUsd + totalFundingValueUsd + totalEarnValueUsd;
-      let totalOtherWalletsUsd = officialOtherWalletsUsd;
+      // Non-mutating reconciliation against official `/sapi/v1/asset/wallet/balance` (NEVER scales unit prices!)
+      const walletRecon = reconcileBinanceWallets(preliminaryBalances, walletBreakdown, rates.USD_TO_MAD);
+      const {
+        unitemizedBalances,
+        totalUnitemizedUsd,
+        totalSpotValueUsd,
+        totalFundingValueUsd,
+        totalEarnValueUsd,
+        totalOtherWalletsUsd,
+        itemizedTotalUsd,
+      } = walletRecon;
 
-      if (officialWalletBalanceUsd > summedAssetsUsd + 0.05) {
-        const uncapturedDiffUsd = officialWalletBalanceUsd - summedAssetsUsd;
-        // Check which wallet in walletBreakdown accounts for the difference
-        const spotWalletEntry = walletBreakdown.find((w) => w.walletName.toLowerCase().includes('spot'));
-        const fundingWalletEntry = walletBreakdown.find((w) => w.walletName.toLowerCase().includes('funding'));
-        const earnWalletEntry = walletBreakdown.find((w) => w.walletName.toLowerCase().includes('earn'));
-
-        if (fundingWalletEntry && fundingWalletEntry.balanceUsd > totalFundingValueUsd + 0.05) {
-          const fundingDiff = fundingWalletEntry.balanceUsd - totalFundingValueUsd;
-          totalFundingValueUsd = fundingWalletEntry.balanceUsd;
-          // If the user has stock/funding assets whose ticker was slightly undervalued vs Binance's internal index, scale funding assets proportionally
-          const fundingHoldings = preliminaryBalances.filter((b) => b.fundingTotal > 0);
-          if (fundingHoldings.length > 0) {
-            const currentFundingSum = fundingHoldings.reduce((s, b) => s + b.valueUsd, 0);
-            if (currentFundingSum > 0) {
-              const scale = (currentFundingSum + fundingDiff) / currentFundingSum;
-              for (const fh of fundingHoldings) {
-                const addedUsd = fh.valueUsd * (scale - 1);
-                fh.priceUsd = Math.round(fh.priceUsd * scale * 1e6) / 1e6;
-                fh.priceMad = Math.round(fh.priceUsd * rates.USD_TO_MAD * 1e4) / 1e4;
-                fh.valueUsd = Math.round(fh.valueUsd * scale * 100) / 100;
-                fh.valueMad = Math.round(fh.valueUsd * rates.USD_TO_MAD * 100) / 100;
-                if (fh.category === 'Tokenized Stocks & Equities') {
-                  stockEquityUsd += addedUsd;
-                } else if (fh.isStablecoinOrFiat) {
-                  stablecoinReserveUsd += addedUsd;
-                } else {
-                  cryptoEquityUsd += addedUsd;
-                }
-              }
-            }
-          } else {
-            // Unitemized Funding Wallet equity (e.g. Funding US Stocks balance reported by /sapi/v1/asset/wallet/balance)
-            stockEquityUsd += fundingDiff;
-          }
-        } else if (spotWalletEntry && spotWalletEntry.balanceUsd > totalSpotValueUsd + 0.05) {
-          const spotDiff = spotWalletEntry.balanceUsd - totalSpotValueUsd;
-          totalSpotValueUsd = spotWalletEntry.balanceUsd;
-          const spotRiskHoldings = preliminaryBalances.filter((b) => b.spotTotal > 0 && !b.isStablecoinOrFiat);
-          if (spotRiskHoldings.length > 0) {
-            const currentSpotRiskSum = spotRiskHoldings.reduce((s, b) => s + b.valueUsd, 0);
-            if (currentSpotRiskSum > 0) {
-              const scale = (currentSpotRiskSum + spotDiff) / currentSpotRiskSum;
-              for (const sh of spotRiskHoldings) {
-                const addedUsd = sh.valueUsd * (scale - 1);
-                sh.priceUsd = Math.round(sh.priceUsd * scale * 1e6) / 1e6;
-                sh.priceMad = Math.round(sh.priceUsd * rates.USD_TO_MAD * 1e4) / 1e4;
-                sh.valueUsd = Math.round(sh.valueUsd * scale * 100) / 100;
-                sh.valueMad = Math.round(sh.valueUsd * rates.USD_TO_MAD * 100) / 100;
-                cryptoEquityUsd += addedUsd;
-              }
-            }
-          }
-        } else if (earnWalletEntry && earnWalletEntry.balanceUsd > totalEarnValueUsd + 0.05) {
-          const earnDiff = earnWalletEntry.balanceUsd - totalEarnValueUsd;
-          totalEarnValueUsd = earnWalletEntry.balanceUsd;
-          preliminaryBalances.push({
-            asset: 'EARN',
-            assetName: 'Binance Simple Earn & Staking',
-            category: 'DeFi & Infrastructure',
-            isStablecoinOrFiat: false,
-            walletType: 'EARN',
-            spotFree: 0,
-            spotLocked: 0,
-            spotTotal: 0,
-            fundingFree: 0,
-            fundingLocked: 0,
-            fundingTotal: 0,
-            earnTotal: Math.round(earnDiff * 100) / 100,
-            free: Math.round(earnDiff * 100) / 100,
-            locked: 0,
-            total: Math.round(earnDiff * 100) / 100,
-            priceUsd: 1,
-            priceMad: rates.USD_TO_MAD,
-            change24hPercent: 0,
-            high24hUsd: 1,
-            low24hUsd: 1,
-            valueUsd: Math.round(earnDiff * 100) / 100,
-            valueMad: Math.round(earnDiff * rates.USD_TO_MAD * 100) / 100,
-            portfolioWeightPercent: 0,
-            defaultSymbol: null,
-            avgBuyPriceUsd: null,
-            costBasisUsd: null,
-            costBasisMad: null,
-            unrealizedPnlUsd: null,
-            unrealizedPnlMad: null,
-            unrealizedPnlPercent: null,
-            realizedPnlUsd: null,
-            realizedPnlMad: null,
-            dividendYieldPercent: 4.5,
-            tradeCount: 0,
-          });
-        } else {
-          totalOtherWalletsUsd = Math.max(totalOtherWalletsUsd, uncapturedDiffUsd);
-        }
-      }
-
-      const recomputedAssetsUsd = preliminaryBalances.reduce((s, b) => s + b.valueUsd, 0);
-      const totalCombinedValueUsd = Math.max(
-        recomputedAssetsUsd + totalOtherWalletsUsd,
-        officialWalletBalanceUsd
-      );
+      const totalCombinedValueUsd = Math.max(itemizedTotalUsd + totalUnitemizedUsd, officialWalletBalanceUsd);
       const totalCombinedValueMad = totalCombinedValueUsd * rates.USD_TO_MAD;
       const totalSpotValueMad = totalSpotValueUsd * rates.USD_TO_MAD;
       const totalFundingValueMad = totalFundingValueUsd * rates.USD_TO_MAD;
@@ -1961,7 +2261,6 @@ export class BinanceService {
       const stablecoinReserveMad = stablecoinReserveUsd * rates.USD_TO_MAD;
       const lockedValueMad = lockedValueUsd * rates.USD_TO_MAD;
 
-      // Calculate portfolio weights and sort by USD value descending
       for (const b of preliminaryBalances) {
         b.portfolioWeightPercent =
           totalCombinedValueUsd > 0
@@ -1970,118 +2269,131 @@ export class BinanceService {
       }
       preliminaryBalances.sort((a, b) => b.valueUsd - a.valueUsd);
 
-      // Fetch personal trade history for top non-stablecoin holdings (up to 8 assets in parallel)
-      const tradeCandidateAssets = preliminaryBalances
-        .filter((b) => !b.isStablecoinOrFiat && b.defaultSymbol && b.valueUsd >= 0.25)
-        .slice(0, 8);
+      // Fetch real trade, order, convert, unsettled, and corporate action feeds in parallel (90-day window)
+      const ninetyDaysAgo = syncStartMs - 90 * 24 * 60 * 60 * 1000;
+      const resolveAnyPriceUsd = (asset: string): number => {
+        if (isUsdStablecoin(asset)) return 1;
+        if (isEurStablecoin(asset)) return eurToUsd;
+        const v = this.resolveAssetValuation(asset, tickers, rates, options?.externalStockQuotes);
+        return v.priceUsd;
+      };
 
-      const tradeSummariesByAsset = new Map<string, BinanceSymbolTradeSummary>();
-      const allRecentTrades: BinancePersonalTrade[] = [];
+      const spotCandidateAssets = preliminaryBalances
+        .filter((b) => !b.isStablecoinOrFiat && (b.valueUsd >= 0.25 || b.total > 0) && !b.isStock)
+        .slice(0, 10);
 
-      await Promise.all(
-        tradeCandidateAssets.map(async (item) => {
-          if (!item.defaultSymbol) return;
-          try {
-            const { trades, summary } = await this.getPersonalTradesForSymbol(
-              item.defaultSymbol,
-              rates,
-              {
-                limit: 100,
-                forceRefresh: options?.forceRefresh,
-                externalStockQuotes: options?.externalStockQuotes,
-              }
-            );
-            if (trades.length > 0) {
-              tradeSummariesByAsset.set(item.asset, summary);
-              allRecentTrades.push(...trades);
-            }
-          } catch {
-            // Ignore individual pair trade lookup failures
-          }
-        })
+      const [
+        equityTradesRes,
+        equityOrdersRes,
+        openEquityOrdersRes,
+        unsettledRes,
+        corpActionsRes,
+        convertRes,
+        spotResults,
+      ] = await Promise.all([
+        this.getEquityTradeHistory(ninetyDaysAgo, syncStartMs, resolveAnyPriceUsd, undefined, 4),
+        this.getEquityOrderHistory(ninetyDaysAgo, syncStartMs, rates.USD_TO_MAD, undefined, 4),
+        this.getOpenEquityOrders(rates.USD_TO_MAD),
+        this.getUnsettledEquityBalances(rates.USD_TO_MAD),
+        this.getEquityCorporateActions(rates.USD_TO_MAD, resolveAnyPriceUsd, 4),
+        this.getConvertTradeFlow(ninetyDaysAgo, syncStartMs, resolveAnyPriceUsd, eurToUsd, 3),
+        Promise.all(
+          spotCandidateAssets.map(async (item) => {
+            const norm = normalizeBinanceAssetSymbol(item.asset);
+            const clean = norm.baseAsset || item.asset;
+            const pairs = Array.from(
+              new Set(
+                [item.defaultSymbol, `${clean}USDT`, `${clean}USDC`, `${clean}FDUSD`]
+                  .filter((p): p is string => Boolean(p) && !p.includes('/'))
+              )
+            ).filter((p) => tickers.has(p) || p === item.defaultSymbol);
+            if (pairs.length === 0) return { fills: [] as RawNormalizedFill[], ok: false };
+            return this.fetchSpotTradesForPairs(pairs, tickers, rates, {
+              limit: 200,
+              externalStockQuotes: options?.externalStockQuotes,
+            });
+          })
+        ),
+      ]);
+
+      const spotFills = spotResults.flatMap((r) => r.fills);
+      feedStatuses.push(
+        { feed: 'spot_trades', label: 'Spot trades', status: 'ok', count: spotFills.length },
+        convertRes.feedStatus,
+        equityTradesRes.feedStatus,
+        equityOrdersRes.feedStatus,
+        openEquityOrdersRes.feedStatus,
+        unsettledRes.feedStatus,
+        corpActionsRes.feedStatus
       );
-
-      // Also parse Binance Convert trade flows (/sapi/v1/convert/tradeFlow) if present
-      const convertList = Array.isArray(convertData?.list) ? convertData.list : [];
-      for (const c of convertList) {
-        const toAsset = String(c.toAsset || '').toUpperCase();
-        const fromAsset = String(c.fromAsset || '').toUpperCase();
-        const toAmount = parseFloat(c.toAmount) || 0;
-        const fromAmount = parseFloat(c.fromAmount) || 0;
-        const createTime = Number(c.createTime) || Date.now();
-        if (!toAsset || !fromAsset || toAmount <= 0 || fromAmount <= 0) continue;
-
-        const fromVal = this.resolveAssetValuation(fromAsset, tickers, rates, options?.externalStockQuotes);
-        const toVal = this.resolveAssetValuation(toAsset, tickers, rates, options?.externalStockQuotes);
-        const quoteQtyUsd = fromAmount * (fromVal.priceUsd || 1);
-        const quoteQtyMad = quoteQtyUsd * rates.USD_TO_MAD;
-        const execPriceUsd = toAmount > 0 ? quoteQtyUsd / toAmount : toVal.priceUsd;
-        const livePriceUsd = toVal.priceUsd > 0 ? toVal.priceUsd : execPriceUsd;
-        const currentLotValueUsd = toAmount * livePriceUsd;
-        const grossPnlUsd = currentLotValueUsd - quoteQtyUsd;
-        // Convert has an implicit spread (~0.15%)
-        const implicitFeeUsd = quoteQtyUsd * 0.0015;
-        const exitFeeUsd = currentLotValueUsd * DEFAULT_TAKER_FEE_RATE;
-        const totalFeeLossUsd = implicitFeeUsd + exitFeeUsd;
-        const netPnlUsd = grossPnlUsd - totalFeeLossUsd;
-        const breakevenPriceUsd = execPriceUsd * 1.0025;
-        const holdingDays = Math.max(1, Math.floor((now - createTime) / (1000 * 60 * 60 * 24)));
-
-        allRecentTrades.push({
-          id: Number(c.quoteId || createTime),
-          orderId: Number(c.orderId || createTime),
-          symbol: `${toAsset}${fromAsset}`,
-          baseAsset: toAsset,
-          quoteAsset: fromAsset,
-          side: 'BUY',
-          price: Math.round(execPriceUsd * 1e6) / 1e6,
-          qty: Math.round(toAmount * 1e6) / 1e6,
-          quoteQty: Math.round(fromAmount * 100) / 100,
-          quoteQtyUsd: Math.round(quoteQtyUsd * 100) / 100,
-          quoteQtyMad: Math.round(quoteQtyMad * 100) / 100,
-          commission: Math.round(implicitFeeUsd * 10000) / 10000,
-          commissionAsset: 'USDT',
-          commissionUsd: Math.round(implicitFeeUsd * 10000) / 10000,
-          commissionMad: Math.round(implicitFeeUsd * rates.USD_TO_MAD * 1000) / 1000,
-          time: createTime,
-          executedAt: new Date(createTime).toISOString(),
-          isMaker: false,
-          tradeSource: 'CONVERT',
-          isCompletedTrade: false,
-          tradeStatusLabel: 'OPEN_LOT',
-          openQtyRemaining: Math.round(toAmount * 1e6) / 1e6,
-          currentMarketPriceUsd: Math.round(livePriceUsd * 1e6) / 1e6,
-          currentMarketPriceMad: Math.round(livePriceUsd * rates.USD_TO_MAD * 1e4) / 1e4,
-          currentLotValueUsd: Math.round(currentLotValueUsd * 100) / 100,
-          currentLotValueMad: Math.round(currentLotValueUsd * rates.USD_TO_MAD * 100) / 100,
-          matchedCostBasisUsd: Math.round(quoteQtyUsd * 100) / 100,
-          grossTradePnlUsd: Math.round(grossPnlUsd * 100) / 100,
-          grossTradePnlMad: Math.round(grossPnlUsd * rates.USD_TO_MAD * 100) / 100,
-          grossTradePnlPercent: quoteQtyUsd > 0 ? Math.round((grossPnlUsd / quoteQtyUsd) * 10000) / 100 : 0,
-          estimatedExitFeeUsd: Math.round(exitFeeUsd * 10000) / 10000,
-          estimatedExitFeeMad: Math.round(exitFeeUsd * rates.USD_TO_MAD * 1000) / 1000,
-          totalFeeLossUsd: Math.round(totalFeeLossUsd * 10000) / 10000,
-          totalFeeLossMad: Math.round(totalFeeLossUsd * rates.USD_TO_MAD * 1000) / 1000,
-          feeDragPercent: 0.25,
-          netTradePnlUsd: Math.round(netPnlUsd * 100) / 100,
-          netTradePnlMad: Math.round(netPnlUsd * rates.USD_TO_MAD * 100) / 100,
-          netTradePnlPercent: quoteQtyUsd > 0 ? Math.round((netPnlUsd / quoteQtyUsd) * 10000) / 100 : 0,
-          breakevenPriceUsd: Math.round(breakevenPriceUsd * 1e6) / 1e6,
-          breakevenPriceMad: Math.round(breakevenPriceUsd * rates.USD_TO_MAD * 1e4) / 1e4,
-          distanceToBreakevenPercent:
-            livePriceUsd > 0 ? Math.round(((breakevenPriceUsd - livePriceUsd) / livePriceUsd) * 10000) / 100 : 0,
-          holdingDays,
-          dividendYieldPercent: 0,
-          annualDividendLotUsd: 0,
-          annualDividendLotMad: 0,
-          accruedDividendUsd: 0,
-          accruedDividendMad: 0,
-          totalReturnWithDividendUsd: Math.round(netPnlUsd * 100) / 100,
-          totalReturnWithDividendMad: Math.round(netPnlUsd * rates.USD_TO_MAD * 100) / 100,
+      if (stockQuoteTargets.length > 0) {
+        feedStatuses.push({
+          feed: 'equity_quotes',
+          label: 'Live stock quotes',
+          status: equityQuoteMap.size > 0 ? 'ok' : 'unavailable',
+          count: equityQuoteMap.size,
+          note: equityQuoteMap.size === 0 ? 'Using fallback reference quotes.' : undefined,
         });
       }
 
-      allRecentTrades.sort((a, b) => b.time - a.time);
+      // Join order-level exact fees onto matching equity executions
+      const equityFillsWithFees = allocateOrderFeesToExecutions(
+        equityTradesRes.data,
+        equityOrdersRes.data,
+        resolveAnyPriceUsd
+      );
+
+      const allRawFills = dedupeNormalizedFills([
+        ...equityFillsWithFees,
+        ...spotFills,
+        ...convertRes.data,
+      ]);
+
+      // Group fills by normalized ticker and run deterministic moving-WAC + FIFO lot accounting
+      const fillsByTicker = new Map<string, RawNormalizedFill[]>();
+      for (const f of allRawFills) {
+        const key = normalizeBinanceAssetSymbol(f.rawSymbol || f.baseAsset).normalizedTicker || f.baseAsset;
+        const list = fillsByTicker.get(key) || [];
+        list.push(f);
+        fillsByTicker.set(key, list);
+      }
+
+      const balancePriceByTicker = new Map<string, { priceUsd: number; isStock: boolean; divYield: number; defaultSymbol: string | null }>();
+      for (const b of preliminaryBalances) {
+        const key = normalizeBinanceAssetSymbol(b.asset).normalizedTicker || b.asset;
+        if (!balancePriceByTicker.has(key) || b.priceUsd > (balancePriceByTicker.get(key)?.priceUsd || 0)) {
+          balancePriceByTicker.set(key, {
+            priceUsd: b.priceUsd,
+            isStock: Boolean(b.isStock),
+            divYield: b.dividendYieldPercent || 0,
+            defaultSymbol: b.defaultSymbol,
+          });
+        }
+      }
+
+      const accountingByTicker = new Map<string, ReturnType<typeof computeSymbolTradeAccounting>>();
+      const allRecentTrades: BinancePersonalTrade[] = [];
+
+      for (const [ticker, fills] of fillsByTicker.entries()) {
+        const heldInfo = balancePriceByTicker.get(ticker);
+        const livePx = heldInfo?.priceUsd || resolveAnyPriceUsd(ticker) || 0;
+        const isStock =
+          heldInfo?.isStock ||
+          fills.some((f) => f.tradeSource === 'EQUITY') ||
+          classifyAssetClass({ ticker }) === 'STOCK';
+        const acc = computeSymbolTradeAccounting(fills, livePx, rates.USD_TO_MAD, {
+          symbol: heldInfo?.defaultSymbol || fills[0]?.symbol || ticker,
+          baseAsset: ticker,
+          quoteAsset: fills[0]?.quoteAsset || 'USD',
+          estimatedExitFeeRate: isStock ? 0 : DEFAULT_TAKER_FEE_RATE,
+          dividendYieldPercent: heldInfo?.divYield || 0,
+          nowMs: syncStartMs,
+        });
+        accountingByTicker.set(ticker, acc);
+        allRecentTrades.push(...acc.trades);
+      }
+
+      allRecentTrades.sort((a, b) => b.time - a.time || b.id - a.id);
 
       // Parse Binance Asset Dividends (/sapi/v1/asset/assetDividend)
       const assetDividends: BinanceAssetDividendRecord[] = [];
@@ -2104,54 +2416,56 @@ export class BinanceService {
         });
       }
 
+      const corporateActions = corpActionsRes.data;
+
       let totalTrackedCostBasisMad = 0;
       let totalTrackedMarketValueMad = 0;
       let totalRealizedPnlMad = 0;
       let totalFeesPaidMad = 0;
       let totalFeesPaidUsd = 0;
+      let totalEstimatedFeesUsd = 0;
       let totalEstimatedExitFeesUsd = 0;
 
-      const symbolSummaries = Array.from(tradeSummariesByAsset.values());
+      const symbolSummaries = Array.from(accountingByTicker.values()).map((a) => a.summary);
       for (const s of symbolSummaries) {
         totalRealizedPnlMad += s.realizedPnlMad;
         totalFeesPaidMad += s.totalFeesMad;
         totalFeesPaidUsd += s.totalFeesUsd;
       }
 
-      // Determine Initial Capital Baseline (e.g. $879 MAD / ~$88.34 USD from linked Investment Wallet)
-      // so we can allocate implied cost basis to positions acquired via Funding/Convert/P2P that don't appear in /api/v3/myTrades
+      // True net capital contributed (passed by InvestmentService, NOT ledger balance with reconciliation noise)
       const referenceInitialCapitalMad =
-        options?.initialCapitalMad && options.initialCapitalMad > 0
-          ? options.initialCapitalMad
-          : linkedWalletBalanceMad > 0
-          ? linkedWalletBalanceMad
-          : 0;
+        options?.initialCapitalMad && options.initialCapitalMad > 0 ? options.initialCapitalMad : 0;
       const referenceInitialCapitalUsd =
         referenceInitialCapitalMad > 0 ? referenceInitialCapitalMad / rates.USD_TO_MAD : 0;
 
-      // Sum value of risk assets that lack direct /api/v3/myTrades history
       let untrackedRiskMarketValueUsd = 0;
       let trackedRiskCostBasisUsd = 0;
       for (const b of preliminaryBalances) {
         if (b.isStablecoinOrFiat) continue;
-        const summary = tradeSummariesByAsset.get(b.asset);
-        if (summary && summary.avgBuyPriceUsd > 0) {
-          trackedRiskCostBasisUsd += b.total * summary.avgBuyPriceUsd;
+        const tickerKey = normalizeBinanceAssetSymbol(b.asset).normalizedTicker || b.asset;
+        const acc = accountingByTicker.get(tickerKey);
+        const avgPx = acc?.openAvgCostUsd ?? (acc?.summary.avgBuyPriceUsd || 0);
+        if (avgPx > 0) {
+          trackedRiskCostBasisUsd += b.total * avgPx;
         } else {
           untrackedRiskMarketValueUsd += b.valueUsd;
         }
       }
 
-      // Remaining initial capital attributable to untracked risk assets (e.g. Funding Wallet stocks or Convert holdings)
       const remainingInitialCapitalForUntrackedUsd =
         referenceInitialCapitalUsd > 0
           ? Math.max(0, referenceInitialCapitalUsd - stablecoinReserveUsd - trackedRiskCostBasisUsd)
           : 0;
 
-      const enrichedBalances: BinanceSpotAssetBalance[] = preliminaryBalances.map((b) => {
-        const summary = tradeSummariesByAsset.get(b.asset);
-        const cleanAsset = b.asset.replace(/^LD/, '');
-        const normalizedStockAsset = normalizeStockTicker(cleanAsset);
+      const enrichedBalances: BinanceSpotAssetBalance[] = preliminaryBalances.map((rawB) => {
+        const { _hasValid24hChange, ...b } = rawB;
+        void _hasValid24hChange;
+        const norm = normalizeBinanceAssetSymbol(b.asset);
+        const cleanAsset = norm.baseAsset || b.asset;
+        const normalizedStockAsset = norm.normalizedTicker || cleanAsset;
+        const acc = accountingByTicker.get(normalizedStockAsset);
+        const summary = acc?.summary;
         const meta = ASSET_METADATA[cleanAsset] || ASSET_METADATA[normalizedStockAsset];
         const stockQuote =
           options?.externalStockQuotes?.[cleanAsset] ||
@@ -2162,23 +2476,23 @@ export class BinanceService {
         let avgBuyPriceUsd: number | null = null;
         let costBasisUsd: number | null = null;
         let costBasisMad: number | null = null;
-        let costBasisSource: 'trades' | 'convert' | 'capital_allocated' | 'spot_mark' = 'spot_mark';
+        let costBasisSource: BinanceSpotAssetBalance['costBasisSource'] = 'spot_mark';
         let unrealizedPnlUsd: number | null = null;
         let unrealizedPnlMad: number | null = null;
         let unrealizedPnlPercent: number | null = null;
 
         if (!b.isStablecoinOrFiat) {
-          if (summary && summary.avgBuyPriceUsd > 0) {
-            avgBuyPriceUsd = summary.avgBuyPriceUsd;
+          const avgFromTrades = acc?.openAvgCostUsd ?? (summary && summary.avgBuyPriceUsd > 0 ? summary.avgBuyPriceUsd : null);
+          if (avgFromTrades !== null && avgFromTrades > 0 && acc) {
+            avgBuyPriceUsd = avgFromTrades;
             costBasisUsd = b.total * avgBuyPriceUsd;
             costBasisMad = costBasisUsd * rates.USD_TO_MAD;
-            costBasisSource = 'trades';
+            costBasisSource = acc.costBasisSource;
           } else if (
             remainingInitialCapitalForUntrackedUsd > 0 &&
             untrackedRiskMarketValueUsd > 0 &&
             b.valueUsd > 0
           ) {
-            // Pro-rate the user's initial capital (e.g. 879 MAD) across untracked positions so true gain/loss is calculated
             const weightInUntracked = b.valueUsd / untrackedRiskMarketValueUsd;
             costBasisUsd = remainingInitialCapitalForUntrackedUsd * weightInUntracked;
             costBasisMad = costBasisUsd * rates.USD_TO_MAD;
@@ -2186,7 +2500,7 @@ export class BinanceService {
             costBasisSource = 'capital_allocated';
           }
 
-          if (costBasisUsd !== null && costBasisMad !== null && costBasisUsd > 0) {
+          if (costBasisUsd !== null && costBasisMad !== null && costBasisUsd > 0 && b.priceUsd > 0) {
             unrealizedPnlUsd = b.valueUsd - costBasisUsd;
             unrealizedPnlMad = b.valueMad - costBasisMad;
             unrealizedPnlPercent = (unrealizedPnlUsd / costBasisUsd) * 100;
@@ -2196,22 +2510,18 @@ export class BinanceService {
           }
         }
 
-        // Fee & Breakeven calculations per position
-        const posEntryFeesUsd = summary
-          ? summary.totalFeesUsd
-          : !b.isStablecoinOrFiat && (costBasisUsd || b.valueUsd) > 0
-          ? (costBasisUsd || b.valueUsd) * DEFAULT_TAKER_FEE_RATE
-          : 0;
+        // Strict fee attribution: only actual recorded/order-allocated fees enter feesPaidUsd & totalFeesPaidUsd!
+        const hasRealTrades = Boolean(acc && summary && summary.tradeCount > 0);
+        const posEntryFeesUsd = hasRealTrades ? acc!.openEntryFeesUsd : 0;
+        if (!hasRealTrades && !b.isStablecoinOrFiat && !b.isStock && b.valueUsd > 0) {
+          totalEstimatedFeesUsd += (costBasisUsd || b.valueUsd) * DEFAULT_TAKER_FEE_RATE;
+        }
         const posEntryFeesMad = posEntryFeesUsd * rates.USD_TO_MAD;
-        const posExitFeeUsd = !b.isStablecoinOrFiat ? b.valueUsd * DEFAULT_TAKER_FEE_RATE : 0;
+        const exitFeeRate = !b.isStablecoinOrFiat && !b.isStock ? DEFAULT_TAKER_FEE_RATE : 0;
+        const posExitFeeUsd = b.valueUsd * exitFeeRate;
         const posExitFeeMad = posExitFeeUsd * rates.USD_TO_MAD;
         const posTotalFeeLossUsd = posEntryFeesUsd + posExitFeeUsd;
         const posTotalFeeLossMad = posTotalFeeLossUsd * rates.USD_TO_MAD;
-
-        if (!summary && posEntryFeesUsd > 0) {
-          totalFeesPaidUsd += posEntryFeesUsd;
-          totalFeesPaidMad += posEntryFeesMad;
-        }
         totalEstimatedExitFeesUsd += posExitFeeUsd;
 
         const baseForFeeDrag = costBasisUsd && costBasisUsd > 0 ? costBasisUsd : b.valueUsd;
@@ -2226,11 +2536,10 @@ export class BinanceService {
             ? (netPnlAfterFeesUsd / costBasisUsd) * 100
             : null;
 
+        const denomBe = b.total * (1 - exitFeeRate);
         const breakevenPriceUsd =
-          avgBuyPriceUsd && avgBuyPriceUsd > 0 && b.total > 0
-            ? (costBasisUsd! + posEntryFeesUsd) / b.total / (1 - DEFAULT_TAKER_FEE_RATE)
-            : !b.isStablecoinOrFiat && b.priceUsd > 0
-            ? b.priceUsd * (1 + 2 * DEFAULT_TAKER_FEE_RATE)
+          avgBuyPriceUsd && avgBuyPriceUsd > 0 && denomBe > 0 && costBasisUsd !== null
+            ? (costBasisUsd + posEntryFeesUsd) / denomBe
             : null;
         const breakevenPriceMad =
           breakevenPriceUsd !== null ? breakevenPriceUsd * rates.USD_TO_MAD : null;
@@ -2241,22 +2550,40 @@ export class BinanceService {
 
         const annualDividendUsd = b.valueUsd * (divYieldPct / 100);
         const annualDividendMad = annualDividendUsd * rates.USD_TO_MAD;
-        const accruedDividendUsd =
-          assetDividends
-            .filter((d) => d.asset === cleanAsset)
-            .reduce((s, d) => s + d.amountUsd, 0) || annualDividendUsd / 4;
+
+        // Strictly actual received distributions + equity cash dividends — NEVER fabricate annualDividendUsd / 4!
+        const divFromAssetDist = assetDividends
+          .filter((d) => d.asset === cleanAsset || normalizeStockTicker(d.asset) === normalizedStockAsset)
+          .reduce((s, d) => s + d.amountUsd, 0);
+        const divFromCorpActions = corporateActions
+          .filter(
+            (ca) =>
+              ca.eventType === 'CASH_DIVIDEND' &&
+              (ca.normalizedTicker === normalizedStockAsset || ca.assetCode === cleanAsset) &&
+              ca.amountUsd !== null &&
+              ca.amountUsd > 0
+          )
+          .reduce((s, ca) => s + (ca.amountUsd || 0), 0);
+        const accruedDividendUsd = divFromAssetDist + divFromCorpActions;
         const accruedDividendMad = accruedDividendUsd * rates.USD_TO_MAD;
 
         const totalReturnWithDividendUsd =
           netPnlAfterFeesUsd !== null ? netPnlAfterFeesUsd + accruedDividendUsd : null;
         const totalReturnWithDividendMad =
-          totalReturnWithDividendUsd !== null
-            ? totalReturnWithDividendUsd * rates.USD_TO_MAD
-            : null;
+          totalReturnWithDividendUsd !== null ? totalReturnWithDividendUsd * rates.USD_TO_MAD : null;
+
+        const defaultSymbol =
+          b.defaultSymbol ||
+          (b.isStablecoinOrFiat
+            ? null
+            : b.isStock
+            ? `${normalizedStockAsset}/USDC`
+            : `${cleanAsset}USDT`);
 
         return {
           ...b,
-          avgBuyPriceUsd: avgBuyPriceUsd !== null ? Math.round(avgBuyPriceUsd * 1e4) / 1e4 : null,
+          defaultSymbol,
+          avgBuyPriceUsd: avgBuyPriceUsd !== null ? Math.round(avgBuyPriceUsd * 1e6) / 1e6 : null,
           costBasisUsd: costBasisUsd !== null ? Math.round(costBasisUsd * 100) / 100 : null,
           costBasisMad: costBasisMad !== null ? Math.round(costBasisMad * 100) / 100 : null,
           costBasisSource,
@@ -2293,148 +2620,24 @@ export class BinanceService {
           accruedDividendUsd: Math.round(accruedDividendUsd * 100) / 100,
           accruedDividendMad: Math.round(accruedDividendMad * 100) / 100,
           totalReturnWithDividendUsd:
-            totalReturnWithDividendUsd !== null
-              ? Math.round(totalReturnWithDividendUsd * 100) / 100
-              : null,
+            totalReturnWithDividendUsd !== null ? Math.round(totalReturnWithDividendUsd * 100) / 100 : null,
           totalReturnWithDividendMad:
-            totalReturnWithDividendMad !== null
-              ? Math.round(totalReturnWithDividendMad * 100) / 100
-              : null,
+            totalReturnWithDividendMad !== null ? Math.round(totalReturnWithDividendMad * 100) / 100 : null,
+          holdingDays: acc ? acc.holdingDays : 0,
           tradeCount: summary ? summary.tradeCount : 0,
         };
       });
 
-      // Ensure every non-stablecoin holding (including Funding Wallet, Tokenized Stocks, and Simple Earn)
-      // has an inspectable open-lot record in allRecentTrades and a summary in symbolSummaries
-      for (const b of enrichedBalances) {
-        if (b.isStablecoinOrFiat || b.valueUsd < 0.05) continue;
-        const cleanSym = this.validateSymbol(b.defaultSymbol || `${b.asset}USDT`);
-        b.defaultSymbol = cleanSym;
-
-        const hasExistingTrade = allRecentTrades.some(
-          (t) =>
-            t.symbol.toUpperCase() === cleanSym ||
-            t.baseAsset.toUpperCase() === b.asset.toUpperCase()
-        );
-
-        if (!hasExistingTrade) {
-          const entryPriceUsd = b.avgBuyPriceUsd && b.avgBuyPriceUsd > 0 ? b.avgBuyPriceUsd : b.priceUsd;
-          const livePriceUsd = b.priceUsd > 0 ? b.priceUsd : entryPriceUsd;
-          const principalUsd = b.costBasisUsd && b.costBasisUsd > 0 ? b.costBasisUsd : b.valueUsd;
-          const principalMad = principalUsd * rates.USD_TO_MAD;
-          const entryFeeUsd = b.feesPaidUsd ?? principalUsd * DEFAULT_TAKER_FEE_RATE;
-          const exitFeeUsd = b.estimatedExitFeeUsd ?? b.valueUsd * DEFAULT_TAKER_FEE_RATE;
-          const feeLossUsd = b.totalFeeLossUsd ?? entryFeeUsd + exitFeeUsd;
-          const grossPnlUsd = b.unrealizedPnlUsd ?? b.valueUsd - principalUsd;
-          const netPnlUsd = b.netPnlAfterFeesUsd ?? grossPnlUsd - feeLossUsd;
-          const bePriceUsd = b.breakevenPriceUsd ?? livePriceUsd * (1 + 2 * DEFAULT_TAKER_FEE_RATE);
-          const distBePct =
-            b.distanceToBreakevenPercent ??
-            (livePriceUsd > 0 ? ((bePriceUsd - livePriceUsd) / livePriceUsd) * 100 : 0);
-          const divYield = b.dividendYieldPercent ?? 0;
-          const annDivUsd = b.annualDividendUsd ?? b.valueUsd * (divYield / 100);
-          const accDivUsd = b.accruedDividendUsd ?? annDivUsd / 4;
-          const totRetUsd = b.totalReturnWithDividendUsd ?? netPnlUsd + accDivUsd;
-          const syntheticTime = now - 14 * 24 * 60 * 60 * 1000;
-
-          const syntheticLot: BinancePersonalTrade = {
-            id: Math.floor(syntheticTime / 1000) + allRecentTrades.length + 1,
-            orderId: Math.floor(syntheticTime / 1000) + allRecentTrades.length + 1,
-            symbol: cleanSym,
-            baseAsset: b.asset,
-            quoteAsset: 'USDT',
-            side: 'BUY',
-            price: Math.round(entryPriceUsd * 1e6) / 1e6,
-            qty: Math.round(b.total * 1e6) / 1e6,
-            quoteQty: Math.round(principalUsd * 100) / 100,
-            quoteQtyUsd: Math.round(principalUsd * 100) / 100,
-            quoteQtyMad: Math.round(principalMad * 100) / 100,
-            commission: Math.round(entryFeeUsd * 10000) / 10000,
-            commissionAsset: 'USDT',
-            commissionUsd: Math.round(entryFeeUsd * 10000) / 10000,
-            commissionMad: Math.round(entryFeeUsd * rates.USD_TO_MAD * 1000) / 1000,
-            time: syntheticTime,
-            executedAt: new Date(syntheticTime).toISOString(),
-            isMaker: false,
-            tradeSource:
-              b.walletType === 'FUNDING'
-                ? 'FUNDING'
-                : b.walletType === 'EARN'
-                ? 'EARN'
-                : b.costBasisSource === 'convert'
-                ? 'CONVERT'
-                : 'SPOT',
-            isCompletedTrade: false,
-            tradeStatusLabel: 'OPEN_LOT',
-            openQtyRemaining: Math.round(b.total * 1e6) / 1e6,
-            currentMarketPriceUsd: Math.round(livePriceUsd * 1e6) / 1e6,
-            currentMarketPriceMad: Math.round(livePriceUsd * rates.USD_TO_MAD * 1e4) / 1e4,
-            currentLotValueUsd: Math.round(b.valueUsd * 100) / 100,
-            currentLotValueMad: Math.round(b.valueMad * 100) / 100,
-            matchedCostBasisUsd: Math.round(principalUsd * 100) / 100,
-            grossTradePnlUsd: Math.round(grossPnlUsd * 100) / 100,
-            grossTradePnlMad: Math.round(grossPnlUsd * rates.USD_TO_MAD * 100) / 100,
-            grossTradePnlPercent: principalUsd > 0 ? Math.round((grossPnlUsd / principalUsd) * 10000) / 100 : 0,
-            estimatedExitFeeUsd: Math.round(exitFeeUsd * 10000) / 10000,
-            estimatedExitFeeMad: Math.round(exitFeeUsd * rates.USD_TO_MAD * 1000) / 1000,
-            totalFeeLossUsd: Math.round(feeLossUsd * 10000) / 10000,
-            totalFeeLossMad: Math.round(feeLossUsd * rates.USD_TO_MAD * 1000) / 1000,
-            feeDragPercent: principalUsd > 0 ? Math.round((feeLossUsd / principalUsd) * 10000) / 100 : 0.2,
-            netTradePnlUsd: Math.round(netPnlUsd * 100) / 100,
-            netTradePnlMad: Math.round(netPnlUsd * rates.USD_TO_MAD * 100) / 100,
-            netTradePnlPercent: principalUsd > 0 ? Math.round((netPnlUsd / principalUsd) * 10000) / 100 : 0,
-            breakevenPriceUsd: Math.round(bePriceUsd * 1e6) / 1e6,
-            breakevenPriceMad: Math.round(bePriceUsd * rates.USD_TO_MAD * 1e4) / 1e4,
-            distanceToBreakevenPercent: Math.round(distBePct * 100) / 100,
-            holdingDays: 14,
-            dividendYieldPercent: Math.round(divYield * 100) / 100,
-            annualDividendLotUsd: Math.round(annDivUsd * 100) / 100,
-            annualDividendLotMad: Math.round(annDivUsd * rates.USD_TO_MAD * 100) / 100,
-            accruedDividendUsd: Math.round(accDivUsd * 100) / 100,
-            accruedDividendMad: Math.round(accDivUsd * rates.USD_TO_MAD * 100) / 100,
-            totalReturnWithDividendUsd: Math.round(totRetUsd * 100) / 100,
-            totalReturnWithDividendMad: Math.round(totRetUsd * rates.USD_TO_MAD * 100) / 100,
-          };
-
-          allRecentTrades.push(syntheticLot);
-          b.tradeCount = 1;
-
-          if (!symbolSummaries.some((s) => s.symbol === cleanSym)) {
-            symbolSummaries.push({
-              symbol: cleanSym,
-              baseAsset: b.asset,
-              quoteAsset: 'USDT',
-              tradeCount: 1,
-              buyCount: 1,
-              sellCount: 0,
-              totalBoughtQty: Math.round(b.total * 1e6) / 1e6,
-              totalSoldQty: 0,
-              netAccumulatedQty: Math.round(b.total * 1e6) / 1e6,
-              totalBuyVolumeUsd: Math.round(principalUsd * 100) / 100,
-              totalSellVolumeUsd: 0,
-              avgBuyPriceUsd: Math.round(entryPriceUsd * 1e4) / 1e4,
-              avgSellPriceUsd: 0,
-              realizedPnlUsd: 0,
-              realizedPnlMad: 0,
-              unrealizedOpenPnlUsd: Math.round(grossPnlUsd * 100) / 100,
-              unrealizedOpenPnlMad: Math.round(grossPnlUsd * rates.USD_TO_MAD * 100) / 100,
-              netTotalPnlAfterFeesUsd: Math.round(netPnlUsd * 100) / 100,
-              netTotalPnlAfterFeesMad: Math.round(netPnlUsd * rates.USD_TO_MAD * 100) / 100,
-              breakevenPriceUsd: Math.round(bePriceUsd * 1e4) / 1e4,
-              totalFeesUsd: Math.round(entryFeeUsd * 1000) / 1000,
-              totalFeesMad: Math.round(entryFeeUsd * rates.USD_TO_MAD * 100) / 100,
-              feeDragPercent: principalUsd > 0 ? Math.round((feeLossUsd / principalUsd) * 1000) / 1000 : 0.2,
-              firstTradeTime: syntheticLot.executedAt,
-              lastTradeTime: syntheticLot.executedAt,
-            });
-          }
-        }
-      }
-
-      const change24hUsd = totalCombinedValueUsd - weightedPrev24hUsd;
-      const change24hMad = change24hUsd * rates.USD_TO_MAD;
-      const change24hPercent =
-        weightedPrev24hUsd > 0 ? (change24hUsd / weightedPrev24hUsd) * 100 : 0;
+      // Strictly compute 24h change across priced itemized holdings with valid 24h pricing
+      const change24h = computeItemized24hChange(
+        preliminaryBalances.map((b) => ({
+          valueUsd: b.valueUsd,
+          change24hPercent: b.change24hPercent,
+          priceSource: b.priceSource,
+          hasValid24hChange: b._hasValid24hChange,
+        })),
+        rates.USD_TO_MAD
+      );
 
       const totalTrackedUnrealizedPnlMad = totalTrackedMarketValueMad - totalTrackedCostBasisMad;
       const totalTrackedUnrealizedPnlPercent =
@@ -2469,11 +2672,16 @@ export class BinanceService {
           !apiKeyTradingEnabled && !apiKeyWithdrawalsEnabled && !apiKeyUniversalTransferEnabled;
       }
 
+      const syncLatencyMs = Math.max(1, Date.now() - syncStartMs);
+      const equityOk = equityTradesRes.feedStatus.status === 'ok';
+
       const overview: BinanceAccountOverview = {
         isConfigured: true,
         connected: true,
-        statusMessage:
-          'Connected to Binance Spot, Funding & Earn Wallets via server-side Ed25519 signature authentication.',
+        isSyncing: false,
+        statusMessage: equityOk
+          ? 'Connected to Binance Spot, Funding, Earn & Stocks Trading via read-only Ed25519 signing.'
+          : 'Connected to Binance Spot, Funding & Earn via read-only Ed25519 signing.',
         errorCode: null,
         accountType: String(accountData?.accountType || 'SPOT'),
         permissions: {
@@ -2510,22 +2718,29 @@ export class BinanceService {
         stablecoinReserveMad: Math.round(stablecoinReserveMad * 100) / 100,
         lockedValueUsd: Math.round(lockedValueUsd * 100) / 100,
         lockedValueMad: Math.round(lockedValueMad * 100) / 100,
-        change24hUsd: Math.round(change24hUsd * 100) / 100,
-        change24hMad: Math.round(change24hMad * 100) / 100,
-        change24hPercent: Math.round(change24hPercent * 100) / 100,
+        change24hUsd: change24h.change24hUsd,
+        change24hMad: change24h.change24hMad,
+        change24hPercent: change24h.change24hPercent,
         totalTrackedCostBasisMad: Math.round(totalTrackedCostBasisMad * 100) / 100,
         totalTrackedUnrealizedPnlMad: Math.round(totalTrackedUnrealizedPnlMad * 100) / 100,
         totalTrackedUnrealizedPnlPercent: Math.round(totalTrackedUnrealizedPnlPercent * 100) / 100,
         totalRealizedPnlMad: Math.round(totalRealizedPnlMad * 100) / 100,
         totalFeesPaidMad: Math.round(totalFeesPaidMad * 100) / 100,
         totalFeesPaidUsd: Math.round(totalFeesPaidUsd * 1000) / 1000,
+        totalEstimatedFeesUsd: Math.round(totalEstimatedFeesUsd * 1000) / 1000,
         totalEstimatedExitFeesMad: Math.round(totalEstimatedExitFeesUsd * rates.USD_TO_MAD * 100) / 100,
         totalEstimatedExitFeesUsd: Math.round(totalEstimatedExitFeesUsd * 1000) / 1000,
         balances: enrichedBalances,
         fundingBalances: enrichedBalances.filter((b) => b.fundingTotal > 0),
         walletBreakdown,
+        unitemizedBalances,
+        unsettledBalances: unsettledRes.data,
+        openEquityOrders: openEquityOrdersRes.data,
+        equityOrders: equityOrdersRes.data.slice(0, 120),
+        corporateActions,
+        feedStatuses,
         assetDividends,
-        recentTrades: allRecentTrades.slice(0, 120),
+        recentTrades: allRecentTrades.slice(0, 150),
         symbolSummaries,
         availableSymbols,
         linkedWalletId,
@@ -2538,6 +2753,8 @@ export class BinanceService {
       this.accountOverviewCache = {
         data: overview,
         fetchedAt: now,
+        usdToMad: rates.USD_TO_MAD,
+        initialCapitalMad: requestedInitialCap,
       };
 
       return overview;
@@ -2602,6 +2819,221 @@ export class BinanceService {
         walletSyncDiscrepancyMad: 0,
       };
     }
+  }
+
+  /**
+   * Unified read-only Binance trade, order, open-order, unsettled cash, and corporate-action history.
+   * Strictly gated on `allowServerCredentials` and cached for 20s per (days, symbol, side).
+   */
+  public async getUnifiedTradeHistory(
+    rates: { USD_TO_MAD: number; EUR_TO_MAD: number; USD_TO_EUR: number },
+    options?: {
+      days?: number;
+      symbol?: string;
+      side?: 'BUY' | 'SELL';
+      limit?: number;
+      forceRefresh?: boolean;
+      externalStockQuotes?: ExternalStockQuoteMap;
+      allowServerCredentials?: boolean;
+    }
+  ): Promise<BinanceTradeHistoryPayload> {
+    const days = Math.min(365, Math.max(1, Math.floor(Number(options?.days) || 90)));
+    const limit = Math.min(500, Math.max(1, Math.floor(Number(options?.limit) || 200)));
+    const rawSym = options?.symbol ? options.symbol.trim().toUpperCase() : '';
+    const symbolFilter = rawSym ? normalizeStockTicker(rawSym) || rawSym : null;
+    const sideFilter = options?.side === 'BUY' || options?.side === 'SELL' ? options.side : undefined;
+    const allow = Boolean(options?.allowServerCredentials) && this.isConfigured();
+    const now = Date.now();
+
+    if (!allow) {
+      return {
+        isConfigured: false,
+        connected: false,
+        statusMessage: options?.allowServerCredentials
+          ? 'Binance API credentials are not configured on the server.'
+          : 'Binance integration is not connected for this account.',
+        days,
+        symbolFilter,
+        fetchedAt: new Date(now).toISOString(),
+        trades: [],
+        equityOrders: [],
+        openEquityOrders: [],
+        corporateActions: [],
+        unsettledBalances: [],
+        symbolSummaries: [],
+        feedStatuses: [],
+      };
+    }
+
+    const cacheKey = `${days}:${symbolFilter || ''}:${sideFilter || ''}`;
+    if (!options?.forceRefresh) {
+      const cached = this.historyCache.get(cacheKey);
+      if (cached && now - cached.fetchedAt < 20 * 1000) {
+        return {
+          ...cached.data,
+          trades: cached.data.trades.slice(0, limit),
+        };
+      }
+    }
+
+    const startMs = now - days * 24 * 60 * 60 * 1000;
+    const maxEquityChunks = Math.min(13, Math.ceil(days / 29));
+    const maxConvertChunks = Math.min(6, Math.ceil(days / 29));
+    const tickers = await this.fetchPublicTickers(options?.forceRefresh);
+    const eurToUsd = rates.USD_TO_EUR > 0 ? 1 / rates.USD_TO_EUR : rates.EUR_TO_MAD / (rates.USD_TO_MAD || 9.95);
+
+    const resolveAnyPriceUsd = (asset: string): number => {
+      if (isUsdStablecoin(asset)) return 1;
+      if (isEurStablecoin(asset)) return eurToUsd;
+      return this.resolveAssetValuation(asset, tickers, rates, options?.externalStockQuotes).priceUsd;
+    };
+
+    // Determine Spot candidate pairs
+    const spotPairs: string[] = [];
+    if (symbolFilter) {
+      const { baseAsset } = this.splitSymbol(this.validateSymbol(rawSym || symbolFilter));
+      for (const q of ['USDT', 'USDC', 'FDUSD']) {
+        const pair = `${baseAsset}${q}`;
+        if (tickers.has(pair)) spotPairs.push(pair);
+      }
+      if (spotPairs.length === 0 && !rawSym.includes('/')) {
+        spotPairs.push(`${baseAsset}USDT`);
+      }
+    } else if (this.accountOverviewCache.data) {
+      for (const b of this.accountOverviewCache.data.balances) {
+        if (b.isStablecoinOrFiat || b.isStock) continue;
+        const clean = normalizeBinanceAssetSymbol(b.asset).baseAsset || b.asset;
+        for (const q of ['USDT', 'USDC', 'FDUSD']) {
+          const pair = `${clean}${q}`;
+          if (tickers.has(pair) && !spotPairs.includes(pair)) spotPairs.push(pair);
+        }
+        if (spotPairs.length >= 16) break;
+      }
+    }
+
+    const [
+      equityTradesRes,
+      equityOrdersRes,
+      openEquityOrdersRes,
+      unsettledRes,
+      corpActionsRes,
+      convertRes,
+      spotRes,
+    ] = await Promise.all([
+      this.getEquityTradeHistory(startMs, now, resolveAnyPriceUsd, symbolFilter || undefined, maxEquityChunks),
+      this.getEquityOrderHistory(startMs, now, rates.USD_TO_MAD, symbolFilter || undefined, maxEquityChunks),
+      this.getOpenEquityOrders(rates.USD_TO_MAD, symbolFilter || undefined),
+      this.getUnsettledEquityBalances(rates.USD_TO_MAD),
+      this.getEquityCorporateActions(rates.USD_TO_MAD, resolveAnyPriceUsd, 6),
+      this.getConvertTradeFlow(startMs, now, resolveAnyPriceUsd, eurToUsd, maxConvertChunks),
+      spotPairs.length > 0
+        ? this.fetchSpotTradesForPairs(spotPairs, tickers, rates, {
+            limit: 300,
+            startTime: startMs,
+            endTime: now,
+            externalStockQuotes: options?.externalStockQuotes,
+          })
+        : Promise.resolve({ fills: [] as RawNormalizedFill[], ok: true }),
+    ]);
+
+    const feedStatuses: BinanceFeedStatus[] = [
+      equityTradesRes.feedStatus,
+      equityOrdersRes.feedStatus,
+      openEquityOrdersRes.feedStatus,
+      unsettledRes.feedStatus,
+      corpActionsRes.feedStatus,
+      { feed: 'spot_trades', label: 'Spot trades', status: 'ok', count: spotRes.fills.length },
+      convertRes.feedStatus,
+    ];
+
+    const equityFillsWithFees = allocateOrderFeesToExecutions(
+      equityTradesRes.data,
+      equityOrdersRes.data,
+      resolveAnyPriceUsd
+    );
+
+    const allFills = dedupeNormalizedFills([
+      ...equityFillsWithFees,
+      ...spotRes.fills,
+      ...convertRes.data,
+    ]).filter((f) => {
+      if (f.time < startMs || f.time > now) return false;
+      if (symbolFilter) {
+        const normBase = normalizeBinanceAssetSymbol(f.rawSymbol || f.baseAsset).normalizedTicker;
+        if (normBase !== symbolFilter && f.baseAsset !== symbolFilter && f.symbol.toUpperCase() !== rawSym) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    const fillsByTicker = new Map<string, RawNormalizedFill[]>();
+    for (const f of allFills) {
+      const key = normalizeBinanceAssetSymbol(f.rawSymbol || f.baseAsset).normalizedTicker || f.baseAsset;
+      const list = fillsByTicker.get(key) || [];
+      list.push(f);
+      fillsByTicker.set(key, list);
+    }
+
+    const trades: BinancePersonalTrade[] = [];
+    const symbolSummaries: BinanceSymbolTradeSummary[] = [];
+
+    for (const [ticker, fills] of fillsByTicker.entries()) {
+      const isStock =
+        fills.some((f) => f.tradeSource === 'EQUITY') || classifyAssetClass({ ticker }) === 'STOCK';
+      const livePx = resolveAnyPriceUsd(ticker);
+      const acc = computeSymbolTradeAccounting(fills, livePx, rates.USD_TO_MAD, {
+        symbol: fills[0]?.symbol || ticker,
+        baseAsset: ticker,
+        quoteAsset: fills[0]?.quoteAsset || 'USD',
+        estimatedExitFeeRate: isStock ? 0 : DEFAULT_TAKER_FEE_RATE,
+        nowMs: now,
+      });
+      symbolSummaries.push(acc.summary);
+      for (const t of acc.trades) {
+        if (sideFilter && t.side !== sideFilter) continue;
+        trades.push(t);
+      }
+    }
+
+    trades.sort((a, b) => b.time - a.time || b.id - a.id);
+
+    const filteredOrders = equityOrdersRes.data.filter((o) => {
+      if (o.createdTimeMs < startMs) return false;
+      if (sideFilter && o.side !== sideFilter) return false;
+      if (symbolFilter && o.symbol !== symbolFilter) return false;
+      return true;
+    });
+
+    const filteredCorp = corpActionsRes.data.filter((ca) => {
+      if (symbolFilter && ca.normalizedTicker !== symbolFilter) return false;
+      return true;
+    });
+
+    const payload: BinanceTradeHistoryPayload = {
+      isConfigured: true,
+      connected: true,
+      statusMessage:
+        equityTradesRes.feedStatus.status === 'ok'
+          ? `Loaded ${trades.length} execution${trades.length === 1 ? '' : 's'} over the last ${days} days.`
+          : 'Loaded available Binance history. Some stock endpoints may be restricted on this account or region.',
+      days,
+      symbolFilter,
+      fetchedAt: new Date(now).toISOString(),
+      trades,
+      equityOrders: filteredOrders,
+      openEquityOrders: openEquityOrdersRes.data,
+      corporateActions: filteredCorp,
+      unsettledBalances: unsettledRes.data,
+      symbolSummaries,
+      feedStatuses,
+    };
+
+    this.historyCache.set(cacheKey, { data: payload, fetchedAt: now });
+    return {
+      ...payload,
+      trades: payload.trades.slice(0, limit),
+    };
   }
 }
 

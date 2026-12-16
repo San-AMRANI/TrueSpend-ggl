@@ -1,4 +1,5 @@
 import type {
+  BinancePriceSource,
   PriceFreshnessState,
   StockMarketType,
   StockOrderAction,
@@ -7,7 +8,7 @@ import type {
 
 export type DisplayCurrency = 'MAD' | 'USD';
 
-export type StocksSubView = 'overview' | 'watchlist' | 'capital' | 'helpers' | 'analytics';
+export type StocksSubView = 'overview' | 'history' | 'watchlist' | 'capital' | 'helpers' | 'analytics';
 
 export type HelperToolId = 'sizer' | 'average_down' | 'trim' | 'rebalancer' | 'projections';
 
@@ -140,6 +141,19 @@ export function formatShortDate(value: string | Date | undefined | null): string
   return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
 }
 
+export function formatShortDateTime(value: string | Date | number | undefined | null): string {
+  if (value === null || value === undefined || value === '') return '—';
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
 export function formatCompactAxis(
   value: number,
   displayCurrency: DisplayCurrency,
@@ -169,6 +183,44 @@ export function freshnessLabel(state?: PriceFreshnessState): string {
       return 'Ref';
     case 'MANUAL':
       return 'Manual';
+    default:
+      return '';
+  }
+}
+
+export function priceSourceLabel(source?: BinancePriceSource): string {
+  switch (source) {
+    case 'stablecoin_peg':
+      return 'Peg';
+    case 'binance_equity_quote':
+      return 'Binance quote';
+    case 'external_stock_quote':
+      return 'Market quote';
+    case 'binance_spot_ticker':
+      return 'Spot';
+    case 'binance_spot_cross':
+      return 'Spot cross';
+    case 'binance_btc_valuation':
+      return 'BTC val.';
+    case 'unpriced':
+      return 'Unpriced';
+    default:
+      return '';
+  }
+}
+
+export function costBasisSourceLabel(source?: string): string {
+  switch (source) {
+    case 'equity_trades':
+      return 'equity fills';
+    case 'trades':
+      return 'spot fills';
+    case 'convert':
+      return 'convert';
+    case 'capital_allocated':
+      return 'est.';
+    case 'spot_mark':
+      return 'mark';
     default:
       return '';
   }
