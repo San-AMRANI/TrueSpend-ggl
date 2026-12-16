@@ -677,6 +677,17 @@ export function buildAiContextSnapshot({
               ? {
                   initialCapitalMad: reconciliation.initialCapitalMad,
                   initialCapitalUsd: reconciliation.initialCapitalUsd,
+                  openingCapitalMad: reconciliation.openingCapitalMad ?? 0,
+                  externalDepositsMad: reconciliation.externalDepositsMad ?? 0,
+                  externalWithdrawalsMad: reconciliation.externalWithdrawalsMad ?? 0,
+                  netCapitalContributedMad: reconciliation.netCapitalContributedMad ?? reconciliation.initialCapitalMad,
+                  liveUninvestedCashMad: reconciliation.liveUninvestedCashMad ?? 0,
+                  liveInvestedEquitiesMad: reconciliation.liveInvestedEquitiesMad ?? 0,
+                  liveCryptoAndOtherMad: reconciliation.liveCryptoAndOtherMad ?? 0,
+                  unrealizedPnlMad: reconciliation.unrealizedPnlMad ?? 0,
+                  realizedPnlMad: reconciliation.realizedPnlMad ?? 0,
+                  reconciliationAdjustmentsMad: reconciliation.reconciliationAdjustmentsMad ?? 0,
+                  hasDriftWarning: Boolean(reconciliation.hasDriftWarning),
                   currentLiveValueMad: reconciliation.currentLiveValueMad,
                   currentLiveValueUsd: reconciliation.currentLiveValueUsd,
                   grossMarketPnlMad: reconciliation.grossMarketPnlMad,
@@ -699,8 +710,8 @@ export function buildAiContextSnapshot({
                   recoveryNeededPercent: reconciliation.recoveryNeededPercent,
                   isProfitable: reconciliation.isGain,
                   verdict: reconciliation.isGain
-                    ? `Net Gain of +${reconciliation.netCapitalPnlMad.toFixed(2)} MAD (+$${reconciliation.netCapitalPnlUsd.toFixed(2)})`
-                    : `Net Drawdown of ${reconciliation.netCapitalPnlMad.toFixed(2)} MAD ($${reconciliation.netCapitalPnlUsd.toFixed(2)}) vs ${reconciliation.initialCapitalMad.toFixed(2)} MAD initial capital`,
+                    ? `Net Gain of +${reconciliation.netCapitalPnlMad.toFixed(2)} MAD (+$${reconciliation.netCapitalPnlUsd.toFixed(2)}) vs ${reconciliation.initialCapitalMad.toFixed(2)} MAD net capital contributed`
+                    : `Net Drawdown of ${reconciliation.netCapitalPnlMad.toFixed(2)} MAD ($${reconciliation.netCapitalPnlUsd.toFixed(2)}) vs ${reconciliation.initialCapitalMad.toFixed(2)} MAD net capital contributed`,
                 }
               : null,
 

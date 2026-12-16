@@ -553,6 +553,9 @@ export const dashboardService = {
       currency?: string;
       annualDividendPerShare?: number;
       targetWeightPercent?: number;
+      targetPrice?: number | null;
+      alertAbove?: number | null;
+      alertBelow?: number | null;
       convictionThesis?: string;
       isWatchlistOnly?: boolean;
       walletId?: string | null;
@@ -572,6 +575,9 @@ export const dashboardService = {
       currency?: string;
       annualDividendPerShare?: number;
       targetWeightPercent?: number;
+      targetPrice?: number | null;
+      alertAbove?: number | null;
+      alertBelow?: number | null;
       convictionThesis?: string | null;
       walletId?: string | null;
       isWatchlistOnly?: boolean;
@@ -588,6 +594,9 @@ export const dashboardService = {
       shares?: number;
       pricePerShare?: number;
       totalNativeAmount?: number;
+      feeNative?: number;
+      taxNative?: number;
+      executedAt?: string;
       walletId?: string | null;
       syncWithWallet?: boolean;
       notes?: string;
@@ -613,6 +622,45 @@ export const dashboardService = {
     },
     token: string | null
   ) => apiClient.post<{ success: boolean; transaction: Transaction; destinationWallet: Wallet }>('/api/investments/fund-wallet', payload, token),
+  reconcileInvestmentWallet: (
+    payload: {
+      walletId: string;
+      targetBalanceMad: number;
+      notes?: string;
+    },
+    token?: string | null
+  ) =>
+    apiClient.post<{
+      success: boolean;
+      walletId: string;
+      walletName: string;
+      previousBalanceMad: number;
+      targetBalanceMad: number;
+      deltaMad: number;
+      transaction: Transaction | null;
+      message: string;
+    }>('/api/investments/reconcile-wallet', payload, token ?? null),
+  getInstrumentDetail: (symbol: string, forceRefresh = false, token?: string | null) =>
+    apiClient.get<import('../../types').InstrumentDetailPayload>(
+      `/api/investments/instrument/${encodeURIComponent(symbol.trim().toUpperCase())}${forceRefresh ? '?refresh=true' : ''}`,
+      token ?? null
+    ),
+  createDividendEvent: (
+    payload: Partial<import('../../types').DividendEventRecord>,
+    token?: string | null
+  ) => apiClient.post<import('../../types').DividendEventRecord>('/api/investments/dividends', payload, token ?? null),
+  deleteDividendEvent: (id: string, token?: string | null) =>
+    apiClient.delete<{ success: boolean }>(`/api/investments/dividends/${id}`, token ?? null),
+  updateInvestmentSettings: (
+    payload: Partial<import('../../types').InvestmentSettingsConfig>,
+    token?: string | null
+  ) => apiClient.put<import('../../types').InvestmentSettingsConfig>('/api/investments/settings', payload, token ?? null),
+  refreshMarketData: (symbols?: string[], token?: string | null) =>
+    apiClient.post<{ status: import('../../types').TwelveDataBudgetStatus }>(
+      '/api/investments/market-data/refresh',
+      { symbols },
+      token ?? null
+    ),
 
   // AI Cycle Wrap-Up & Payday Retrospective (Report Card)
   getCycles: (token: string | null) =>

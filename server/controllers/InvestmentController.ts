@@ -10,6 +10,13 @@ function applyPrivateNoCacheHeaders(res: Response) {
   res.setHeader('Vary', 'Authorization');
 }
 
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SYMBOL_REGEX = /^[A-Z0-9._-]{1,20}$/;
+
+function isValidUuid(value: unknown): value is string {
+  return typeof value === 'string' && UUID_REGEX.test(value.trim());
+}
+
 export class InvestmentController {
   async getData(req: AuthRequest, res: Response) {
     applyPrivateNoCacheHeaders(res);
@@ -19,7 +26,7 @@ export class InvestmentController {
       res.json(data);
     } catch (e: any) {
       console.error('InvestmentController.getData error:', e?.message || 'Unknown error');
-      res.status(500).json({ error: e?.message || 'Internal Server Error' });
+      res.status(500).json({ error: 'Unable to load portfolio data right now. Please try again.' });
     }
   }
 
@@ -31,7 +38,7 @@ export class InvestmentController {
       res.json(overview);
     } catch (e: any) {
       console.error('InvestmentController.getBinanceAccount error:', e?.message || 'Unknown error');
-      res.status(500).json({ error: e?.message || 'Failed to fetch Binance Spot account overview' });
+      res.status(500).json({ error: 'Failed to fetch Binance account overview.' });
     }
   }
 
@@ -112,15 +119,39 @@ export class InvestmentController {
     }
   }
 
+  async reconcileWallet(req: AuthRequest, res: Response) {
+    applyPrivateNoCacheHeaders(res);
+    try {
+      const walletId = typeof req.body?.walletId === 'string' ? req.body.walletId.trim() : '';
+      const targetBalanceMad = Number(req.body?.targetBalanceMad);
+      const notes = typeof req.body?.notes === 'string' ? req.body.notes.slice(0, 300) : undefined;
+      if (!isValidUuid(walletId)) {
+        return res.status(400).json({ error: 'A valid investment wallet ID is required.' });
+      }
+      if (!Number.isFinite(targetBalanceMad) || targetBalanceMad < 0 || targetBalanceMad > 1_000_000_000) {
+        return res.status(400).json({ error: 'Target balance must be a valid non-negative amount.' });
+      }
+      const result = await investmentService.reconcileWalletBalance(req.dbUser.id, {
+        walletId,
+        targetBalanceMad,
+        notes,
+      });
+      return res.json(result);
+    } catch (e: any) {
+      console.error('InvestmentController.reconcileWallet error:', e?.message || 'Unknown error');
+      return res.status(400).json({ error: e?.message || 'Failed to reconcile wallet balance' });
+    }
+  }
+
   async searchStocks(req: AuthRequest, res: Response) {
     applyPrivateNoCacheHeaders(res);
     try {
-      const q = (req.query.q as string) || '';
+      const q = (typeof req.query.q === 'string' ? req.query.q : '').slice(0, 60);
       const results = await investmentService.searchStocks(q);
       res.json(results);
     } catch (e: any) {
       console.error('InvestmentController.searchStocks error:', e?.message || 'Unknown error');
-      res.status(500).json({ error: e?.message || 'Failed to search stocks' });
+      res.status(500).json({ error: 'Failed to search stocks.' });
     }
   }
 
@@ -138,29 +169,35 @@ export class InvestmentController {
   async updatePosition(req: AuthRequest, res: Response) {
     applyPrivateNoCacheHeaders(res);
     try {
-      const position = await investmentService.updateStockPosition(req.dbUser.id, req.params.id, req.body);
-      res.json(position);
+      if (!isValidUuid(req.params.id)) {
+        return res.status(400).json({ error: 'Invalid position ID.' });
+      }
+      const position = await investmentService.updateStockPosition(req.dbUser.id, req.params.id, req.body || {});
+      return res.json(position);
     } catch (e: any) {
       console.error('InvestmentController.updatePosition error:', e?.message || 'Unknown error');
-      res.status(400).json({ error: e?.message || 'Failed to update stock position' });
+      return res.status(400).json({ error: e?.message || 'Failed to update stock position' });
     }
   }
 
   async deletePosition(req: AuthRequest, res: Response) {
     applyPrivateNoCacheHeaders(res);
     try {
+      if (!isValidUuid(req.params.id)) {
+        return res.status(400).json({ error: 'Invalid position ID.' });
+      }
       const result = await investmentService.deleteStockPosition(req.dbUser.id, req.params.id);
-      res.json(result);
+      return res.json(result);
     } catch (e: any) {
       console.error('InvestmentController.deletePosition error:', e?.message || 'Unknown error');
-      res.status(400).json({ error: e?.message || 'Failed to delete stock position' });
+      return res.status(400).json({ error: e?.message || 'Failed to delete stock position' });
     }
   }
 
   async executeOrder(req: AuthRequest, res: Response) {
     applyPrivateNoCacheHeaders(res);
     try {
-      const result = await investmentService.executeOrder(req.dbUser.id, req.body);
+      const result = await investmentService.executeOrder(req.dbUser.id, req.body || {});
       res.status(201).json(result);
     } catch (e: any) {
       console.error('InvestmentController.executeOrder error:', e?.message || 'Unknown error');
@@ -171,11 +208,14 @@ export class InvestmentController {
   async deleteOrder(req: AuthRequest, res: Response) {
     applyPrivateNoCacheHeaders(res);
     try {
+      if (!isValidUuid(req.params.id)) {
+        return res.status(400).json({ error: 'Invalid order ID.' });
+      }
       const result = await investmentService.deleteOrder(req.dbUser.id, req.params.id);
-      res.json(result);
+      return res.json(result);
     } catch (e: any) {
       console.error('InvestmentController.deleteOrder error:', e?.message || 'Unknown error');
-      res.status(400).json({ error: e?.message || 'Failed to delete stock order' });
+      return res.status(400).json({ error: e?.message || 'Failed to delete stock order' });
     }
   }
 
@@ -205,8 +245,8 @@ export class InvestmentController {
     applyPrivateNoCacheHeaders(res);
     try {
       const symbol = String(req.params.symbol || '').trim().toUpperCase();
-      if (!symbol) {
-        return res.status(400).json({ error: 'Symbol is required' });
+      if (!symbol || !SYMBOL_REGEX.test(symbol)) {
+        return res.status(400).json({ error: 'Please provide a valid stock symbol (e.g. AAPL, VOO, ATW).' });
       }
       const forceRefresh = req.query.refresh === 'true';
       const detail = await investmentService.getInstrumentDetail(req.dbUser.id, symbol, forceRefresh);
@@ -231,6 +271,9 @@ export class InvestmentController {
   async deleteDividendEvent(req: AuthRequest, res: Response) {
     applyPrivateNoCacheHeaders(res);
     try {
+      if (!isValidUuid(req.params.id)) {
+        return res.status(400).json({ error: 'Invalid dividend event ID.' });
+      }
       const result = await investmentService.deleteDividendEvent(req.dbUser.id, req.params.id);
       return res.json(result);
     } catch (e: any) {

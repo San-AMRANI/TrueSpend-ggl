@@ -841,7 +841,9 @@ export interface WalletCapitalFlowEntry {
     | 'DEPOSIT_TO_INVESTMENT'
     | 'WITHDRAWAL_TO_BANK'
     | 'DIRECT_ASSET_PURCHASE'
-    | 'DIVIDEND_OR_YIELD';
+    | 'DIVIDEND_OR_YIELD'
+    | 'RECONCILIATION_ADJUSTMENT'
+    | 'INTERNAL_INVESTMENT_TRANSFER';
   amountMad: number;
   amountUsd: number;
   sourceWalletId: string | null;
@@ -866,7 +868,7 @@ export type HeldInstrumentType =
   | 'Spot Cryptocurrency'
   | 'Unclassified';
 
-export type PriceFreshnessState = 'LIVE' | 'EOD_CACHED' | 'DELAYED' | 'STALE' | 'ESTIMATED';
+export type PriceFreshnessState = 'LIVE' | 'EOD_CACHED' | 'DELAYED' | 'STALE' | 'ESTIMATED' | 'MANUAL';
 
 export interface DailyOhlcvBar {
   date: string; // YYYY-MM-DD
@@ -1181,11 +1183,22 @@ export interface InvestmentWalletSummary {
   walletId: string;
   name: string;
   type: 'Investment';
+  currency?: string;
+  institutionName?: string | null;
+  openingCapitalMad?: number;
+  depositsInMad?: number;
+  withdrawalsOutMad?: number;
+  reconciliationAdjustmentMad?: number;
+  ledgerBalanceMad?: number;
+  reconciliationGapMad?: number;
   uninvestedCashMad: number;
   investedStockValueMad: number;
+  investedEquitiesMad?: number;
+  investedCryptoMad?: number;
   totalAccountValueMad: number;
   positionsCount: number;
   isBinanceLinked?: boolean;
+  isBinanceConnected?: boolean;
   binanceSpotCryptoMad?: number;
   binanceStablecoinCashMad?: number;
   binanceFundingStocksMad?: number;
@@ -1201,6 +1214,26 @@ export interface InvestmentWalletSummary {
 export interface CapitalReconciliationSnapshot {
   initialCapitalMad: number;
   initialCapitalUsd: number;
+  openingCapitalMad?: number;
+  externalDepositsMad?: number;
+  externalWithdrawalsMad?: number;
+  directExternalPurchasesMad?: number;
+  netCapitalContributedMad?: number;
+  netCapitalContributedUsd?: number;
+  reconciliationAdjustmentsMad?: number;
+  liveUninvestedCashMad?: number;
+  liveUninvestedCashUsd?: number;
+  liveInvestedEquitiesMad?: number;
+  liveInvestedEquitiesUsd?: number;
+  liveCryptoAndOtherMad?: number;
+  liveCryptoAndOtherUsd?: number;
+  unrealizedPnlMad?: number;
+  unrealizedPnlUsd?: number;
+  realizedPnlMad?: number;
+  realizedPnlUsd?: number;
+  totalWalletLedgerBalanceMad?: number;
+  reconciliationGapMad?: number;
+  hasDriftWarning?: boolean;
   currentLiveValueMad: number;
   currentLiveValueUsd: number;
   netCapitalPnlMad: number;
@@ -1218,6 +1251,8 @@ export interface CapitalReconciliationSnapshot {
   feeDragPercentOfCapital: number;
   fxAndFundingSpreadMad: number;
   fxAndFundingSpreadUsd: number;
+  realizedSellFeesMad?: number;
+  unexplainedDriftMad?: number;
   dividendsEarnedMad: number;
   dividendsEarnedUsd: number;
   accruedDividendsMad: number;
@@ -1230,6 +1265,66 @@ export interface CapitalReconciliationSnapshot {
   recoveryNeededMad: number;
   recoveryNeededUsd: number;
   recoveryNeededPercent: number;
+}
+
+export interface AssetClassSummary {
+  equitiesMad: number;
+  equitiesWeightPct: number;
+  tokenizedStocksMad: number;
+  tokenizedStocksWeightPct: number;
+  totalStocksMad: number;
+  totalStocksWeightPct: number;
+  investableCashMad: number;
+  investableCashWeightPct: number;
+  cryptoAndOtherMad: number;
+  cryptoAndOtherWeightPct: number;
+  totalValueMad: number;
+}
+
+export interface BankFundingSummaryItem {
+  walletId: string | null;
+  walletName: string;
+  depositedMad: number;
+  withdrawnMad: number;
+  directBuysMad: number;
+  netContributedMad: number;
+}
+
+export interface TradeJournalStats {
+  totalOrders: number;
+  buyCount: number;
+  sellCount: number;
+  dividendCount: number;
+  winningSells: number;
+  losingSells: number;
+  winRatePercent: number | null;
+  profitFactor: number | null;
+  avgWinMad: number;
+  avgLossMad: number;
+  totalRealizedPnlMad: number;
+  totalFeesPaidMad: number;
+  totalBuyVolumeMad: number;
+  totalSellVolumeMad: number;
+  totalDividendsMad: number;
+}
+
+export interface TradePlanSignal {
+  status:
+    | 'AT_BUY_TARGET'
+    | 'NEAR_BUY_TARGET'
+    | 'WATCHING'
+    | 'STOP_TRIGGERED'
+    | 'NEAR_STOP'
+    | 'TAKE_PROFIT_HIT'
+    | 'NEAR_TAKE_PROFIT'
+    | 'IN_RANGE'
+    | 'NO_PLAN';
+  label: string;
+  tone: 'positive' | 'warning' | 'critical' | 'neutral';
+  detail: string;
+  distanceToBuyTargetPct: number | null;
+  distanceToTakeProfitPct: number | null;
+  distanceToStopLossPct: number | null;
 }
 
 export interface PortfolioHistoryPoint {
@@ -1271,6 +1366,16 @@ export interface InvestmentsData {
   walletCapitalFlows?: WalletCapitalFlowEntry[];
   netCapitalContributedMad?: number;
   capitalReconciliation?: CapitalReconciliationSnapshot;
+  assetClassSummary?: AssetClassSummary;
+  bankFundingBreakdown?: BankFundingSummaryItem[];
+  journalStats?: TradeJournalStats;
+  liveUninvestedCashMad?: number;
+  openUnrealizedPnlMad?: number;
+  openUnrealizedPnlPercent?: number;
+  openCostBasisMad?: number;
+  netTotalReturnMad?: number;
+  netTotalReturnPercent?: number;
+  portfolioHistoryIsEstimated?: boolean;
   portfolioHistory?: PortfolioHistoryPoint[];
   smartInsights?: SmartInvestmentInsight[];
   marketDataStatus?: TwelveDataBudgetStatus;

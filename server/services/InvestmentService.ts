@@ -3,18 +3,18 @@ import { walletRepository } from '../repositories/WalletRepository.js';
 import { transactionRepository } from '../repositories/TransactionRepository.js';
 import { subscriptionRepository } from '../repositories/SubscriptionRepository.js';
 import { kpiService } from './KpiService.js';
+import { transactionService } from './TransactionService.js';
 import { binanceService, type ExternalStockQuoteMap } from './BinanceService.js';
 import { userRepository } from '../repositories/UserRepository.js';
 import type {
   CapitalReconciliationSnapshot,
-  PortfolioHistoryPoint,
+  PriceFreshnessState,
   SmartInvestmentInsight,
   StockCatalogItem,
   StockMarketType,
   StockOrder,
   StockOrderAction,
   StockPosition,
-  WalletCapitalFlowEntry,
 } from '../../src/types/index.js';
 
 import {
@@ -25,7 +25,19 @@ import {
   TICKER_TO_STOCK_SECTOR,
 } from '../../src/lib/stockCategories.js';
 import { resolveInstrumentIdentity } from '../../src/lib/investmentIntelligence.js';
+import {
+  RECONCILIATION_CATEGORY,
+  buildHonestPortfolioHistory,
+  computeCapitalReconciliation,
+  computeOrderJournalStats,
+  replayPositionFromOrders,
+  round2,
+} from '../../src/lib/stockPortfolioEngine.js';
 import { marketDataService } from './MarketDataService.js';
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ALLOWED_MARKETS = new Set<StockMarketType>(['US', 'BVC', 'ETF', 'GLOBAL', 'BINANCE', 'CRYPTO']);
+const ALLOWED_CURRENCIES = new Set(['USD', 'MAD', 'EUR']);
 
 export const CURATED_STOCK_CATALOG: Omit<StockCatalogItem, 'priceInMad' | 'inPortfolio' | 'inWatchlist'>[] = [
   // 1. AI & Semiconductors
@@ -611,6 +623,7 @@ const quoteCache: Record<
     industry?: string;
     dividendYieldPercent?: number;
     annualDividendPerShare?: number;
+    source?: 'yahoo_live' | 'catalog_reference' | 'yahoo_meta';
     lastUpdated: number;
   }
 > = {};
@@ -728,6 +741,7 @@ export class InvestmentService {
             sector: catalogItem.sector,
             dividendYieldPercent: catalogItem.dividendYieldPercent,
             annualDividendPerShare: catalogItem.annualDividendPerShare,
+            source: 'catalog_reference',
             lastUpdated: now,
           };
           result[ticker] = quoteCache[ticker];
@@ -812,6 +826,7 @@ export class InvestmentService {
                 industry: yahooIndustry,
                 dividendYieldPercent: catalogItem?.dividendYieldPercent || 0,
                 annualDividendPerShare: catalogItem?.annualDividendPerShare || 0,
+                source: 'yahoo_live',
                 lastUpdated: now,
               };
               result[ticker] = quoteCache[ticker];
@@ -831,6 +846,7 @@ export class InvestmentService {
             sector: catalogItem.sector,
             dividendYieldPercent: catalogItem.dividendYieldPercent,
             annualDividendPerShare: catalogItem.annualDividendPerShare,
+            source: 'catalog_reference',
             lastUpdated: now,
           };
           result[ticker] = quoteCache[ticker];
@@ -851,6 +867,7 @@ export class InvestmentService {
             industry: yahooIndustry,
             dividendYieldPercent: 0,
             annualDividendPerShare: 0,
+            source: 'yahoo_meta',
             lastUpdated: now,
           };
           result[ticker] = quoteCache[ticker];
@@ -969,18 +986,24 @@ export class InvestmentService {
   ) {
     const pre = options?.preloaded;
     const isFastMode = Boolean(options?.fastMode) && !options?.forceRefresh;
-    const [rawPositions, rawOrders, rates, dbUser, subscriptions, allTransactions] = await Promise.all([
+    const [rawPositions, rawOrders, rawWallets, storedSnapshots, rates, dbUser, subscriptions, allTransactions] = await Promise.all([
       investmentRepository.findAllPositionsByUserId(userId),
       investmentRepository.findAllOrdersByUserId(userId),
+      walletRepository.findAllByUserId(userId),
+      investmentRepository.findSnapshotsByUserId(userId, 180),
       this.getExchangeRates(isFastMode),
       pre?.dbUser ? Promise.resolve(pre.dbUser) : userRepository.findById(userId),
       pre?.subscriptions ? Promise.resolve(pre.subscriptions) : subscriptionRepository.findAllByUserId(userId),
       pre?.transactions ? Promise.resolve(pre.transactions) : transactionRepository.findAllByUserId(userId),
     ]);
 
-    // Fetch live quotes for manual user positions AND common Binance tokenized stocks in parallel
+    const allowServerBinance = dbUser?.role === 'owner';
+
+    // Fetch live quotes for manual user positions (and Binance tokenized stock list only for owner accounts)
     const userTickers = rawPositions.map((p) => normalizeStockTicker(p.ticker) || p.ticker);
-    const allLookupTickers = Array.from(new Set([...userTickers, ...COMMON_BINANCE_STOCK_TICKERS]));
+    const allLookupTickers = Array.from(
+      new Set(allowServerBinance ? [...userTickers, ...COMMON_BINANCE_STOCK_TICKERS] : userTickers)
+    );
     const liveQuotes = await this.fetchLiveStockQuotes(
       allLookupTickers,
       options?.forceRefresh,
@@ -1006,22 +1029,22 @@ export class InvestmentService {
       try {
         const kpis = pre?.kpis ?? (await kpiService.getKpisForUser(dbUser));
         kpiAccounts = kpis.accounts || [];
-        safeToSpendMad = Math.max(0, Math.round((kpis.safeToSpend || 0) * 100) / 100);
-        investmentWalletBalanceMad = Math.max(0, Math.round((kpis.investmentReserve || 0) * 100) / 100);
+        safeToSpendMad = Math.max(0, round2(kpis.safeToSpend || 0));
+        investmentWalletBalanceMad = Math.max(0, round2(kpis.investmentReserve || 0));
         monthlyIncomeMad =
           kpis.currentFinancialAmount && kpis.currentFinancialAmount > 0
             ? kpis.currentFinancialAmount
             : kpis.monthlyIncome || kpis.salary || 0;
-        monthlyInvestmentBudgetMad = Math.round(((kpis as any).totalInvestmentBudget || 0) * 100) / 100;
-        investedThisCycleMad = Math.round(((kpis as any).monthlyInvestmentFunded || 0) * 100) / 100;
+        monthlyInvestmentBudgetMad = round2((kpis as any).totalInvestmentBudget || 0);
+        investedThisCycleMad = round2((kpis as any).monthlyInvestmentFunded || 0);
         daysUntilPayday = kpis.daysUntilPayday || 0;
-        pendingPayablesMad = Math.round((kpis.pendingPayables || 0) * 100) / 100;
+        pendingPayablesMad = round2(kpis.pendingPayables || 0);
 
-        emergencyDeficitMad = (kpis.safeToSpend || 0) < 0 ? Math.abs(Math.round((kpis.safeToSpend || 0) * 100) / 100) : 0;
+        emergencyDeficitMad = (kpis.safeToSpend || 0) < 0 ? Math.abs(round2(kpis.safeToSpend || 0)) : 0;
         emergencyBufferIntact = emergencyDeficitMad <= 0;
 
-        fixedObligationsMad = Math.round(((kpis as any).totalFixedBudget || kpis.monthlyFixedExpenses || 0) * 100) / 100;
-        variableSpendPaceMad = Math.round(((kpis as any).totalVariableBudget || kpis.monthlyVariableExpenses || 0) * 100) / 100;
+        fixedObligationsMad = round2((kpis as any).totalFixedBudget || kpis.monthlyFixedExpenses || 0);
+        variableSpendPaceMad = round2((kpis as any).totalVariableBudget || kpis.monthlyVariableExpenses || 0);
         const computedLiving = fixedObligationsMad + variableSpendPaceMad;
         if (computedLiving > 500) {
           monthlyLivingExpensesMad = computedLiving;
@@ -1031,181 +1054,91 @@ export class InvestmentService {
       }
     }
 
-    // Compute TrueSpend Wallet Capital Flows first so we know exact netCapitalContributedMad (e.g. 879 MAD)
-    const invAccounts = kpiAccounts.filter((a) => a.type === 'Investment');
-    const linkedBinanceAcc =
-      invAccounts.find((a) => a.name.toLowerCase().includes('binance')) ||
-      invAccounts.find((a) => a.name.toLowerCase().includes('crypto')) ||
-      invAccounts[0] ||
-      null;
-
-    const walletById = new Map(kpiAccounts.map((w) => [w.id, w]));
-    const invWalletIds = new Set(invAccounts.map((w) => w.id));
-    const investmentCategorySet = new Set([
-      '📈 Investments',
-      'Investments & Brokerage',
-      'Investments',
-      'Investment',
-      'Stocks & Crypto',
-      'Investment Funding',
-      'Trading',
-      'Crypto Purchase',
-      'Investment Returns & Capital Gains',
-      '📈 Investment Returns / Dividends',
-    ]);
-
-    const walletCapitalFlows: WalletCapitalFlowEntry[] = [];
-    let netCapitalContributedMad = 0;
-    const netDepositedByWalletId: Record<string, number> = {};
-
-    for (const tx of allTransactions) {
-      const amt = parseFloat(String(tx.amount || '0')) || 0;
-      if (amt <= 0) continue;
-
-      const srcId = tx.walletId || null;
-      const dstId = (tx as any).destinationWalletId || (tx as any).toWalletId || null;
-      const srcWallet = srcId ? walletById.get(srcId) : null;
-      const dstWallet = dstId ? walletById.get(dstId) : null;
-      const isInvCat = investmentCategorySet.has(tx.category || '');
-
-      if (tx.type === 'Transfer' && dstId && invWalletIds.has(dstId) && (!srcId || !invWalletIds.has(srcId))) {
-        netCapitalContributedMad += amt;
-        netDepositedByWalletId[dstId] = (netDepositedByWalletId[dstId] || 0) + amt;
-        walletCapitalFlows.push({
-          id: tx.id,
-          createdAt: new Date(tx.createdAt || Date.now()).toISOString(),
-          type: 'Transfer',
-          direction: 'DEPOSIT_TO_INVESTMENT',
-          amountMad: Math.round(amt * 100) / 100,
-          amountUsd: Math.round((amt / rates.USD_TO_MAD) * 100) / 100,
-          sourceWalletId: srcId,
-          sourceWalletName: srcWallet?.name || tx.sourceWallet || 'Bank Account',
-          destinationWalletId: dstId,
-          destinationWalletName: dstWallet?.name || 'Investment Wallet',
-          category: tx.category || '📈 Investments',
-          notes: tx.notes || `Capital Transfer to ${dstWallet?.name || 'Investment Wallet'}`,
-        });
-      } else if (tx.type === 'Transfer' && srcId && invWalletIds.has(srcId) && (!dstId || !invWalletIds.has(dstId))) {
-        netCapitalContributedMad -= amt;
-        netDepositedByWalletId[srcId] = (netDepositedByWalletId[srcId] || 0) - amt;
-        walletCapitalFlows.push({
-          id: tx.id,
-          createdAt: new Date(tx.createdAt || Date.now()).toISOString(),
-          type: 'Transfer',
-          direction: 'WITHDRAWAL_TO_BANK',
-          amountMad: Math.round(amt * 100) / 100,
-          amountUsd: Math.round((amt / rates.USD_TO_MAD) * 100) / 100,
-          sourceWalletId: srcId,
-          sourceWalletName: srcWallet?.name || 'Investment Wallet',
-          destinationWalletId: dstId,
-          destinationWalletName: dstWallet?.name || 'Bank Account',
-          category: tx.category || '🔄 Transfer',
-          notes: tx.notes || `Capital Withdrawal from ${srcWallet?.name || 'Investment Wallet'}`,
-        });
-      } else if (tx.type === 'Expense' && (isInvCat || (srcId && invWalletIds.has(srcId)))) {
-        if (!srcId || !invWalletIds.has(srcId)) {
-          netCapitalContributedMad += amt;
-        }
-        walletCapitalFlows.push({
-          id: tx.id,
-          createdAt: new Date(tx.createdAt || Date.now()).toISOString(),
-          type: 'Expense',
-          direction: 'DIRECT_ASSET_PURCHASE',
-          amountMad: Math.round(amt * 100) / 100,
-          amountUsd: Math.round((amt / rates.USD_TO_MAD) * 100) / 100,
-          sourceWalletId: srcId,
-          sourceWalletName: srcWallet?.name || tx.sourceWallet || 'Primary Account',
-          destinationWalletId: null,
-          destinationWalletName: null,
-          category: tx.category || '📈 Investments',
-          notes: tx.notes || 'Asset Allocation / Purchase',
-        });
-      } else if (tx.type === 'Income' && (isInvCat || (srcId && invWalletIds.has(srcId)))) {
-        walletCapitalFlows.push({
-          id: tx.id,
-          createdAt: new Date(tx.createdAt || Date.now()).toISOString(),
-          type: 'Income',
-          direction: 'DIVIDEND_OR_YIELD',
-          amountMad: Math.round(amt * 100) / 100,
-          amountUsd: Math.round((amt / rates.USD_TO_MAD) * 100) / 100,
-          sourceWalletId: srcId,
-          sourceWalletName: srcWallet?.name || 'Investment Account',
-          destinationWalletId: null,
-          destinationWalletName: null,
-          category: tx.category || '📈 Investment Returns / Dividends',
-          notes: tx.notes || 'Investment Return / Dividend',
-        });
-      }
+    const kpiBalanceByWalletId = new Map<string, number>();
+    for (const acc of kpiAccounts) {
+      kpiBalanceByWalletId.set(acc.id, Number(acc.balance) || 0);
     }
 
-    walletCapitalFlows.sort(
-      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-    );
+    const invAccounts = rawWallets.filter((w) => w.type === 'Investment');
+    const linkedBinanceWallet =
+      invAccounts.find((w) => w.name.toLowerCase().includes('binance')) ||
+      invAccounts.find((w) => w.name.toLowerCase().includes('crypto')) ||
+      invAccounts[0] ||
+      null;
+    const linkedWalletRecordedMad = linkedBinanceWallet
+      ? kpiBalanceByWalletId.get(linkedBinanceWallet.id) ?? (parseFloat(linkedBinanceWallet.initialBalance || '0') || 0)
+      : 0;
 
-    // Determine the Initial Capital Baseline (e.g. 879 MAD reserved in Investment Wallet or Net Capital Contributed)
-    const linkedWalletRecordedMad = linkedBinanceAcc ? Number(linkedBinanceAcc.balance) || 0 : 0;
-    const initialCapitalBaselineMad =
-      linkedWalletRecordedMad > 0
-        ? linkedWalletRecordedMad
-        : investmentWalletBalanceMad > 0
-        ? investmentWalletBalanceMad
-        : netCapitalContributedMad > 0
-        ? netCapitalContributedMad
-        : 0;
-
-    // Fetch live read-only Binance overview strictly for explicitly authorized owner account (never leak server env keys to public users)
-    const allowServerBinance = dbUser?.role === 'owner';
+    // Fetch live read-only Binance overview strictly for explicitly authorized owner account
     const binanceOverview = await binanceService.getAccountOverview(rates, {
       forceRefresh: options?.forceRefresh,
       fastMode: isFastMode,
-      linkedWallet: linkedBinanceAcc
+      linkedWallet: linkedBinanceWallet
         ? {
-            id: linkedBinanceAcc.id,
-            name: linkedBinanceAcc.name,
+            id: linkedBinanceWallet.id,
+            name: linkedBinanceWallet.name,
             balanceMad: linkedWalletRecordedMad,
           }
         : null,
       externalStockQuotes: liveQuotes,
-      initialCapitalMad: initialCapitalBaselineMad,
+      initialCapitalMad: linkedWalletRecordedMad,
       allowServerCredentials: allowServerBinance,
     });
 
+    // Aggregate actual logged order fees per position so real brokerage fees take precedence over estimates
+    const recordedFeesMadByPosition = new Map<string, number>();
+    for (const ord of rawOrders) {
+      const feeNative = Math.max(0, parseFloat(String((ord as any).feeNative || '0')) || 0);
+      const taxNative = Math.max(0, parseFloat(String((ord as any).taxNative || '0')) || 0);
+      if (feeNative + taxNative <= 0) continue;
+      const fx = parseFloat(ord.exchangeRateUsed || '0') || this.rateForCurrency(ord.currency || 'USD', rates);
+      recordedFeesMadByPosition.set(
+        ord.positionId,
+        (recordedFeesMadByPosition.get(ord.positionId) || 0) + (feeNative + taxNative) * fx
+      );
+    }
+
     const remainingInvestmentBudgetMad =
       monthlyInvestmentBudgetMad > 0
-        ? Math.max(0, Math.round((monthlyInvestmentBudgetMad - investedThisCycleMad) * 100) / 100)
+        ? Math.max(0, round2(monthlyInvestmentBudgetMad - investedThisCycleMad))
         : 0;
 
     const safeSurplusFromChecking =
       monthlyInvestmentBudgetMad > 0
         ? Math.min(remainingInvestmentBudgetMad, safeToSpendMad)
-        : Math.round(safeToSpendMad * 0.5 * 100) / 100;
+        : round2(safeToSpendMad * 0.5);
 
-    // Unallocated cash available to deploy is free stablecoins + safe checking surplus
-    const deployableSurplusMad = Math.max(
-      0,
-      Math.round(((binanceOverview.stablecoinReserveMad || 0) + safeSurplusFromChecking) * 100) / 100
-    );
-    const deployableSurplusUsd = Math.round((deployableSurplusMad / rates.USD_TO_MAD) * 100) / 100;
+    // Non-Binance brokerage cash + Binance stablecoin reserve for preliminary affordability hints
+    const binanceWalletIdIfConnected =
+      binanceOverview.connected && linkedBinanceWallet ? linkedBinanceWallet.id : null;
+    const nonBinanceCashForHint = invAccounts
+      .filter((w) => w.id !== binanceWalletIdIfConnected)
+      .reduce((s, w) => s + Math.max(0, kpiBalanceByWalletId.get(w.id) ?? (parseFloat(w.initialBalance || '0') || 0)), 0);
+    const liveCashHintMad =
+      nonBinanceCashForHint + (binanceOverview.connected ? Math.max(0, binanceOverview.stablecoinReserveMad || 0) : 0);
+
+    const deployableSurplusMad = Math.max(0, round2(liveCashHintMad + safeSurplusFromChecking));
+    const deployableSurplusUsd = round2(deployableSurplusMad / rates.USD_TO_MAD);
 
     let guidanceText = '';
     if (!emergencyBufferIntact) {
-      guidanceText = `Your emergency buffer is ${emergencyDeficitMad.toLocaleString()} MAD below target. Consider topping up your Savings vault before allocating additional capital.`;
+      guidanceText = `Your emergency buffer is ${emergencyDeficitMad.toLocaleString()} MAD below target. Consider topping up your Savings wallet before allocating new capital.`;
     } else if (deployableSurplusMad > 0) {
       guidanceText =
         monthlyInvestmentBudgetMad > 0
-          ? `You have ${deployableSurplusMad.toLocaleString()} MAD ($${deployableSurplusUsd.toLocaleString()}) in deployable liquidity & cycle investment budget while keeping your daily allowance and emergency buffer 100% intact.`
-          : `Based on your live TrueSpend cash flow, you have ${deployableSurplusMad.toLocaleString()} MAD ($${deployableSurplusUsd.toLocaleString()}) in safe investment capacity without impacting your daily allowance.`;
+          ? `${liveCashHintMad.toLocaleString()} MAD is sitting as live brokerage cash, plus ${safeSurplusFromChecking.toLocaleString()} MAD within this cycle's investment budget without touching your daily allowance.`
+          : `${liveCashHintMad.toLocaleString()} MAD is ready in brokerage cash, plus ${safeSurplusFromChecking.toLocaleString()} MAD in safe bank capacity without touching your daily allowance.`;
     } else {
-      guidanceText = `Your liquid checking cash is reserved for this cycle's living expenses. Next payday is in ${daysUntilPayday} days.`;
+      guidanceText = `Your checking cash is reserved for this cycle's expenses. Next payday is in ${daysUntilPayday} days.`;
     }
 
-    // Process manual logged positions with deep fee, breakeven, and dividend intelligence
-    let manualPortfolioValueMad = 0;
-    let manualCostBasisMad = 0;
+    // Process manual logged positions with honest price freshness, recorded fees, and trade plan levels
     let annualPassiveIncomeMad = 0;
-    let totalAccruedDividendsMad = 0;
     let manualFeesPaidMad = 0;
     let manualEstimatedExitFeesMad = 0;
+    let manualPortfolioValueMad = 0;
+    let manualCostBasisMad = 0;
+    const totalAccruedDividendsMad = 0;
     const nowMs = Date.now();
 
     const positionMapById = new Map(rawPositions.map((p) => [p.id, p]));
@@ -1214,19 +1147,51 @@ export class InvestmentService {
       const rawTicker = pos.ticker.toUpperCase();
       const ticker = normalizeStockTicker(rawTicker) || rawTicker;
       const live = liveQuotes[ticker] || liveQuotes[rawTicker];
+      const cacheEntry = quoteCache[ticker] || quoteCache[rawTicker];
+      const isTrueLiveQuote = Boolean(live?.price && cacheEntry?.source === 'yahoo_live');
       const catalogItem = CURATED_STOCK_CATALOG.find(
         (c) => c.ticker === ticker || c.ticker === rawTicker
       );
 
       const sharesNum = Math.max(0, parseFloat(pos.shares || '0') || 0);
       const avgCostNum = Math.max(0, parseFloat(pos.avgCostPerShare || '0') || 0);
-      const currentPriceNum =
-        live?.price ||
-        parseFloat(pos.currentPrice || '0') ||
-        catalogItem?.price ||
-        avgCostNum;
+      const storedPriceNum = Math.max(0, parseFloat(pos.currentPrice || '0') || 0);
+
+      // Respect explicit manual prices when only a static catalog reference quote is available (e.g. BVC stocks or offline)
+      let currentPriceNum = storedPriceNum;
+      let freshnessState: PriceFreshnessState = 'MANUAL';
+      let resolvedDataSource = pos.dataSource || 'manual';
+
+      if (isTrueLiveQuote && live && live.price > 0) {
+        currentPriceNum = live.price;
+        freshnessState = 'LIVE';
+        resolvedDataSource = 'yahoo_live';
+      } else if (pos.dataSource === 'manual' && storedPriceNum > 0) {
+        currentPriceNum = storedPriceNum;
+        freshnessState = 'MANUAL';
+        resolvedDataSource = 'manual';
+      } else if (storedPriceNum > 0) {
+        currentPriceNum = storedPriceNum;
+        freshnessState = cacheEntry?.source === 'catalog_reference' ? 'ESTIMATED' : 'MANUAL';
+      } else if (live?.price && live.price > 0) {
+        currentPriceNum = live.price;
+        freshnessState = 'ESTIMATED';
+        resolvedDataSource = 'catalog_reference';
+      } else if (catalogItem?.price) {
+        currentPriceNum = catalogItem.price;
+        freshnessState = 'ESTIMATED';
+        resolvedDataSource = 'catalog_reference';
+      } else {
+        currentPriceNum = avgCostNum;
+        freshnessState = 'MANUAL';
+      }
+
       const change24hPercent =
-        live?.change24hPercent ?? catalogItem?.change24hPercent ?? 0;
+        isTrueLiveQuote && live
+          ? live.change24hPercent
+          : catalogItem && freshnessState === 'ESTIMATED'
+          ? catalogItem.change24hPercent
+          : 0;
 
       const currency = (pos.currency || live?.currency || catalogItem?.currency || 'USD').toUpperCase();
       const costBasisNative = sharesNum * avgCostNum;
@@ -1242,9 +1207,10 @@ export class InvestmentService {
       const marketValueUsd = marketValueMad / rates.USD_TO_MAD;
       const unrealizedPnlUsd = unrealizedPnlMad / rates.USD_TO_MAD;
 
-      // Broker fee rate: BVC Morocco ~0.35% (brokerage + settlement), US/ETF ~0.10%
+      // Broker fee rate: BVC Morocco ~0.35%, US/ETF ~0.10% (use recorded order fees when present)
       const feeRate = pos.market === 'BVC' ? 0.0035 : 0.001;
-      const feesPaidMad = costBasisMad * feeRate;
+      const recordedFee = recordedFeesMadByPosition.get(pos.id) || 0;
+      const feesPaidMad = recordedFee > 0 ? recordedFee : costBasisMad * feeRate;
       const feesPaidUsd = feesPaidMad / rates.USD_TO_MAD;
       const estimatedExitFeeMad = marketValueMad * feeRate;
       const estimatedExitFeeUsd = estimatedExitFeeMad / rates.USD_TO_MAD;
@@ -1281,10 +1247,11 @@ export class InvestmentService {
 
       const createdAtMs = new Date(pos.createdAt || nowMs).getTime() || nowMs;
       const holdingDays = Math.max(1, Math.floor((nowMs - createdAtMs) / (1000 * 60 * 60 * 24)));
-      const accruedDividendMad = annualDividendMad * Math.min(1, holdingDays / 365);
-      const accruedDividendUsd = accruedDividendMad / rates.USD_TO_MAD;
+      // Only actual collected dividends (via orders/events) count toward earned returns; never fabricate accrued payout
+      const accruedDividendMad = 0;
+      const accruedDividendUsd = 0;
 
-      const totalReturnWithDividendMad = netPnlAfterFeesMad + accruedDividendMad;
+      const totalReturnWithDividendMad = netPnlAfterFeesMad;
       const totalReturnWithDividendUsd = totalReturnWithDividendMad / rates.USD_TO_MAD;
       const totalReturnPercent =
         costBasisMad > 0 ? (totalReturnWithDividendMad / costBasisMad) * 100 : 0;
@@ -1307,7 +1274,6 @@ export class InvestmentService {
         manualPortfolioValueMad += marketValueMad;
         manualCostBasisMad += costBasisMad;
         annualPassiveIncomeMad += annualDividendMad;
-        totalAccruedDividendsMad += accruedDividendMad;
         manualFeesPaidMad += feesPaidMad;
         manualEstimatedExitFeesMad += estimatedExitFeeMad;
       }
@@ -1350,6 +1316,9 @@ export class InvestmentService {
         companyName: resolvedCompanyName,
         market: resolvedMarket,
         sector: resolvedSector,
+        dataSource: resolvedDataSource,
+        freshnessState,
+        targetPriceNum: pos.targetPrice !== null && pos.targetPrice !== undefined ? Number(pos.targetPrice) : null,
         currentPrice: currentPriceNum.toFixed(2),
         currency,
         annualDividendPerShare: divPerShare.toString(),
@@ -1482,11 +1451,10 @@ export class InvestmentService {
         const yieldOnCostPercent =
           avgCostUsd > 0 ? (divPerShareUsd / avgCostUsd) * 100 : divYieldPct;
 
-        const accruedDividendUsd = b.accruedDividendUsd || annualDividendUsd / 4;
-        const accruedDividendMad = b.accruedDividendMad || accruedDividendUsd * rates.USD_TO_MAD;
+        const accruedDividendUsd = b.accruedDividendUsd || 0;
+        const accruedDividendMad = b.accruedDividendMad || 0;
 
         annualPassiveIncomeMad += annualDividendMad;
-        totalAccruedDividendsMad += accruedDividendMad;
 
         const feesPaidUsd = b.feesPaidUsd ?? 0;
         const feesPaidMad = b.feesPaidMad ?? 0;
@@ -1524,8 +1492,8 @@ export class InvestmentService {
         return {
           id: `binance-${(b.walletType || 'spot').toLowerCase()}-${b.asset}`,
           userId,
-          walletId: linkedBinanceAcc?.id || null,
-          walletName: linkedBinanceAcc?.name || `Binance ${walletLabel}`,
+          walletId: linkedBinanceWallet?.id || null,
+          walletName: linkedBinanceWallet?.name || `Binance ${walletLabel}`,
           ticker: isStockAsset ? cleanTicker : b.asset,
           companyName: isStockAsset
             ? `${canonicalCompany} (${rawAssetTag}Binance Funding)`
@@ -1597,34 +1565,10 @@ export class InvestmentService {
         };
       });
 
-    // Combine manual active positions + live Binance positions
+    // Combine manual active positions + live Binance positions (never double-count!)
     const manualActive = enrichedManual.filter((p) => !p.isWatchlistOnly && p.sharesNum > 0);
-    const combinedRawActive = [...binanceDerivedPositions, ...manualActive];
-
+    const combinedRawActive = [...(binanceOverview.connected ? binanceDerivedPositions : []), ...manualActive];
     const combinedGrossValueMad = combinedRawActive.reduce((s, p) => s + p.marketValueMad, 0);
-
-    // True Current Live Portfolio Value (Binance Combined + Off-Exchange Manual Positions)
-    const totalPortfolioValueMad = Math.max(
-      0,
-      manualPortfolioValueMad +
-        (binanceOverview.connected ? binanceOverview.totalCombinedValueMad : combinedGrossValueMad)
-    );
-    const totalPortfolioValueUsd = totalPortfolioValueMad / rates.USD_TO_MAD;
-
-    // Effective Initial Capital / Cost Basis
-    const rawTrackedCostBasisMad =
-      manualCostBasisMad +
-      (binanceOverview.totalTrackedCostBasisMad > 0
-        ? binanceOverview.totalTrackedCostBasisMad + binanceOverview.stablecoinReserveMad
-        : binanceOverview.totalCombinedValueMad);
-
-    const effectiveInitialCapitalMad =
-      initialCapitalBaselineMad > 0
-        ? initialCapitalBaselineMad + manualCostBasisMad
-        : rawTrackedCostBasisMad;
-    const effectiveInitialCapitalUsd = effectiveInitialCapitalMad / rates.USD_TO_MAD;
-
-    const totalCostBasisMad = effectiveInitialCapitalMad;
 
     const activePositions: StockPosition[] = combinedRawActive
       .map((p) => {
@@ -1632,10 +1576,11 @@ export class InvestmentService {
           combinedGrossValueMad > 0
             ? Math.round((p.marketValueMad / combinedGrossValueMad) * 1000) / 10
             : 0;
-        const targetWeight = parseFloat(p.targetWeightPercent || '0') || actualWeightPercent;
-        const weightDriftPercent = Math.round((actualWeightPercent - targetWeight) * 10) / 10;
+        const targetWeight = parseFloat(p.targetWeightPercent || '0') || 0;
+        const effectiveTarget = targetWeight > 0 ? targetWeight : actualWeightPercent;
+        const weightDriftPercent = Math.round((actualWeightPercent - effectiveTarget) * 10) / 10;
         const rebalanceActionMad =
-          Math.round(((targetWeight - actualWeightPercent) / 100) * combinedGrossValueMad * 100) / 100;
+          round2(((effectiveTarget - actualWeightPercent) / 100) * combinedGrossValueMad);
 
         return {
           ...p,
@@ -1648,20 +1593,20 @@ export class InvestmentService {
 
     const watchlistPositions = enrichedManual.filter((p) => p.isWatchlistOnly || p.sharesNum <= 0);
 
-    // Enrich manual StockOrders with live mark-to-market open-lot P&L, fees, breakeven, and accrued dividends
+    // Enrich manual StockOrders with live mark-to-market open-lot P&L, recorded fees, and breakeven
     const orders: StockOrder[] = rawOrders.map((ord) => {
       const pos = positionMapById.get(ord.positionId);
+      const enrichedPos = enrichedManual.find((p) => p.id === ord.positionId);
       const ticker = (ord.ticker || pos?.ticker || 'EQUITY').toUpperCase();
-      const live = liveQuotes[ticker];
       const catalogItem = CURATED_STOCK_CATALOG.find((c) => c.ticker === ticker);
-      const currency = (ord.currency || pos?.currency || live?.currency || 'USD').toUpperCase();
+      const currency = (ord.currency || pos?.currency || 'USD').toUpperCase();
       const fxRate = parseFloat(ord.exchangeRateUsed || '0') || this.rateForCurrency(currency, rates);
 
       const shares = parseFloat(ord.shares || '0') || 0;
       const execPrice = parseFloat(ord.pricePerShare || '0') || 0;
       const totalMad = parseFloat(ord.totalMadAmount || '0') || shares * execPrice * fxRate;
       const currentPriceNative =
-        live?.price ||
+        enrichedPos?.currentPriceNum ||
         parseFloat(pos?.currentPrice || '0') ||
         catalogItem?.price ||
         execPrice;
@@ -1669,10 +1614,12 @@ export class InvestmentService {
       const currentValueUsd = currentValueMad / rates.USD_TO_MAD;
 
       const feeRate = pos?.market === 'BVC' ? 0.0035 : 0.001;
-      const feeMad = ord.action === 'DIVIDEND' ? 0 : totalMad * feeRate;
+      const storedFeeNative = Math.max(0, parseFloat(String((ord as any).feeNative || '0')) || 0);
+      const storedTaxNative = Math.max(0, parseFloat(String((ord as any).taxNative || '0')) || 0);
+      const feeMad = round2((storedFeeNative + storedTaxNative) * fxRate);
       const feeUsd = feeMad / rates.USD_TO_MAD;
-      const exitFeeMad = ord.action === 'BUY' ? currentValueMad * feeRate : 0;
-      const totalOrderFeeMad = feeMad + exitFeeMad;
+      const exitFeeMad = 0;
+      const totalOrderFeeMad = feeMad;
       const feeDragPercent = totalMad > 0 ? (totalOrderFeeMad / totalMad) * 100 : 0;
 
       const executedAtMs = new Date(ord.executedAt || nowMs).getTime() || nowMs;
@@ -1687,18 +1634,11 @@ export class InvestmentService {
         grossOrderPnlMad = totalMad;
       }
 
-      const netOrderPnlMad = grossOrderPnlMad - totalOrderFeeMad;
+      const netOrderPnlMad = ord.action === 'SELL' ? grossOrderPnlMad : grossOrderPnlMad - totalOrderFeeMad;
       const netOrderPnlUsd = netOrderPnlMad / rates.USD_TO_MAD;
       const netOrderPnlPercent = totalMad > 0 ? (netOrderPnlMad / totalMad) * 100 : 0;
       const breakevenPriceNative =
         ord.action === 'BUY' ? (execPrice * (1 + feeRate)) / (1 - feeRate) : execPrice;
-
-      const divYieldPct = catalogItem?.dividendYieldPercent || 0;
-      const accruedDividendMad =
-        ord.action === 'BUY'
-          ? currentValueMad * (divYieldPct / 100) * Math.min(1, holdingDays / 365)
-          : 0;
-      const totalReturnMad = netOrderPnlMad + accruedDividendMad;
 
       return {
         ...ord,
@@ -1707,26 +1647,132 @@ export class InvestmentService {
         ticker,
         companyName: ord.companyName || pos?.companyName || catalogItem?.companyName || ticker,
         currency,
-        currentPriceNative: Math.round(currentPriceNative * 100) / 100,
-        currentValueMad: Math.round(currentValueMad * 100) / 100,
-        currentValueUsd: Math.round(currentValueUsd * 100) / 100,
-        feeMad: Math.round(feeMad * 100) / 100,
+        currentPriceNative: round2(currentPriceNative),
+        currentValueMad: round2(currentValueMad),
+        currentValueUsd: round2(currentValueUsd),
+        feeMad: round2(feeMad),
         feeUsd: Math.round(feeUsd * 1000) / 1000,
-        feeDragPercent: Math.round(feeDragPercent * 100) / 100,
-        grossOrderPnlMad: Math.round(grossOrderPnlMad * 100) / 100,
-        grossOrderPnlUsd: Math.round((grossOrderPnlMad / rates.USD_TO_MAD) * 100) / 100,
-        netOrderPnlMad: Math.round(netOrderPnlMad * 100) / 100,
-        netOrderPnlUsd: Math.round(netOrderPnlUsd * 100) / 100,
-        netOrderPnlPercent: Math.round(netOrderPnlPercent * 100) / 100,
-        breakevenPriceNative: Math.round(breakevenPriceNative * 100) / 100,
-        accruedDividendMad: Math.round(accruedDividendMad * 100) / 100,
-        totalReturnMad: Math.round(totalReturnMad * 100) / 100,
+        feeDragPercent: round2(feeDragPercent),
+        grossOrderPnlMad: round2(grossOrderPnlMad),
+        grossOrderPnlUsd: round2(grossOrderPnlMad / rates.USD_TO_MAD),
+        netOrderPnlMad: round2(netOrderPnlMad),
+        netOrderPnlUsd: round2(netOrderPnlUsd),
+        netOrderPnlPercent: round2(netOrderPnlPercent),
+        breakevenPriceNative: round2(breakevenPriceNative),
+        accruedDividendMad: 0,
+        totalReturnMad: round2(netOrderPnlMad),
         isOpenLot: ord.action === 'BUY',
         holdingDays,
       };
     });
 
-    // Sector & Market Breakdown across both Binance and manual positions
+    const journalStats = computeOrderJournalStats(orders);
+
+    // Realized P&L & collected dividends from manual orders + Binance (when connected)
+    let manualRealizedPnlMad = 0;
+    let manualDividendsCollectedMad = 0;
+    let manualSellFeesPaidMad = 0;
+    for (const ord of orders) {
+      if (ord.action === 'SELL') {
+        manualRealizedPnlMad += parseFloat(ord.realizedPnlMad || '0') || 0;
+        manualSellFeesPaidMad += Number((ord as any).feeMad || 0) || 0;
+      } else if (ord.action === 'DIVIDEND') {
+        manualDividendsCollectedMad += parseFloat(ord.totalMadAmount || '0') || 0;
+      }
+    }
+    const effectiveManualFeesPaidMad = Math.max(
+      manualFeesPaidMad,
+      journalStats.totalFeesPaidMad || 0
+    );
+    const binanceDividendsCollectedMad = binanceOverview.connected
+      ? (binanceOverview.assetDividends || []).reduce((s, d) => s + d.amountMad, 0)
+      : 0;
+    const totalRealizedPnlMad =
+      manualRealizedPnlMad + (binanceOverview.connected ? binanceOverview.totalRealizedPnlMad || 0 : 0);
+    const totalDividendsCollectedMad = manualDividendsCollectedMad + binanceDividendsCollectedMad;
+
+    // Authoritative Capital & Live-Balance Reconciliation (single source of truth)
+    const reconciliationResult = computeCapitalReconciliation({
+      wallets: rawWallets.map((w) => ({
+        id: w.id,
+        name: w.name,
+        type: w.type,
+        currency: (w as any).currency || 'MAD',
+        institutionName: (w as any).institutionName || null,
+        initialBalance: parseFloat(w.initialBalance || '0') || 0,
+        currentLedgerBalanceMad:
+          kpiBalanceByWalletId.get(w.id) ?? (parseFloat(w.initialBalance || '0') || 0),
+      })),
+      transactions: allTransactions.map((tx) => ({
+        id: tx.id,
+        createdAt: tx.createdAt,
+        type: tx.type,
+        amount: parseFloat(String(tx.amount || '0')) || 0,
+        walletId: tx.walletId || null,
+        destinationWalletId: (tx as any).destinationWalletId || (tx as any).toWalletId || null,
+        sourceWallet: (tx as any).sourceWallet || null,
+        category: tx.category || null,
+        notes: tx.notes || null,
+      })),
+      manualPositions: manualActive.map((p) => ({
+        id: p.id,
+        ticker: p.ticker,
+        walletId: p.walletId || null,
+        market: p.market,
+        sector: p.sector,
+        marketValueMad: p.marketValueMad,
+        costBasisMad: p.costBasisMad,
+        unrealizedPnlMad: p.unrealizedPnlMad,
+        source: 'manual' as const,
+        isWatchlistOnly: p.isWatchlistOnly,
+        sharesNum: p.sharesNum,
+      })),
+      manualRealizedPnlMad,
+      manualDividendsCollectedMad,
+      binanceDividendsCollectedMad,
+      manualFeesPaidMad: effectiveManualFeesPaidMad,
+      manualSellFeesPaidMad,
+      manualEstimatedExitFeesMad,
+      binance: {
+        connected: Boolean(binanceOverview.connected),
+        linkedWalletId: linkedBinanceWallet ? linkedBinanceWallet.id : null,
+        totalCombinedValueMad: binanceOverview.totalCombinedValueMad || 0,
+        stockEquityMad: binanceOverview.stockEquityMad || 0,
+        cryptoEquityMad: binanceOverview.cryptoEquityMad || 0,
+        stablecoinReserveMad: binanceOverview.stablecoinReserveMad || 0,
+        totalTrackedCostBasisMad: binanceOverview.totalTrackedCostBasisMad || 0,
+        totalTrackedUnrealizedPnlMad: binanceOverview.totalTrackedUnrealizedPnlMad || 0,
+        totalRealizedPnlMad: binanceOverview.totalRealizedPnlMad || 0,
+        totalFeesPaidMad: binanceOverview.totalFeesPaidMad || 0,
+        totalEstimatedExitFeesMad: binanceOverview.totalEstimatedExitFeesMad || 0,
+        balancesCount: (binanceOverview.balances || []).length,
+      },
+      rates,
+    });
+
+    const capitalReconciliation = reconciliationResult.snapshot;
+    const investmentWallets = reconciliationResult.investmentWallets;
+    const walletCapitalFlows = reconciliationResult.walletCapitalFlows;
+    const bankFundingBreakdown = reconciliationResult.bankFundingBreakdown;
+    const assetClassSummary = reconciliationResult.assetClassSummary;
+    const totalPortfolioValueMad = reconciliationResult.totalPortfolioValueMad;
+    const totalPortfolioValueUsd = reconciliationResult.totalPortfolioValueUsd;
+    const netCapitalContributedMad = reconciliationResult.netCapitalContributedMad;
+    const liveUninvestedCashMad = reconciliationResult.liveUninvestedCashMad;
+    const totalFeesPaidMad = capitalReconciliation.totalFeesPaidMad;
+    const totalFeesPaidUsd = capitalReconciliation.totalFeesPaidUsd;
+    const openCostBasisMad = reconciliationResult.trackedOpenCostBasisMad;
+    const openUnrealizedPnlMad = reconciliationResult.trackedOpenUnrealizedPnlMad;
+    const openUnrealizedPnlPercent =
+      openCostBasisMad > 0.01 ? round2((openUnrealizedPnlMad / openCostBasisMad) * 100) : 0;
+
+    // Keep totalCostBasisMad & totalUnrealizedPnlMad faithful to open holdings (never conflated with realized/deposits)
+    const totalCostBasisMad = openCostBasisMad > 0 ? openCostBasisMad : netCapitalContributedMad;
+    const totalUnrealizedPnlMad = openCostBasisMad > 0 ? openUnrealizedPnlMad : capitalReconciliation.netCapitalPnlMad;
+    const totalUnrealizedPnlPercent =
+      openCostBasisMad > 0 ? openUnrealizedPnlPercent : capitalReconciliation.netCapitalPnlPercent;
+
+    // Sector & Market Breakdown across active held positions (excluding cash)
     const sectorMap: Record<string, number> = {};
     const marketMap: Record<string, number> = {};
     for (const pos of activePositions) {
@@ -1737,7 +1783,7 @@ export class InvestmentService {
     const sectorBreakdown = Object.entries(sectorMap)
       .map(([sector, valueMad]) => ({
         sector,
-        valueMad: Math.round(valueMad * 100) / 100,
+        valueMad: round2(valueMad),
         weightPercent:
           combinedGrossValueMad > 0
             ? Math.round((valueMad / combinedGrossValueMad) * 1000) / 10
@@ -1748,27 +1794,13 @@ export class InvestmentService {
     const marketBreakdown = Object.entries(marketMap)
       .map(([market, valueMad]) => ({
         market,
-        valueMad: Math.round(valueMad * 100) / 100,
+        valueMad: round2(valueMad),
         weightPercent:
           combinedGrossValueMad > 0
             ? Math.round((valueMad / combinedGrossValueMad) * 1000) / 10
             : 0,
       }))
       .sort((a, b) => b.valueMad - a.valueMad);
-
-    // Realized P&L & Dividends collected from manual order history + Binance personal trades & asset dividends
-    let totalRealizedPnlMad = binanceOverview.totalRealizedPnlMad || 0;
-    let totalDividendsCollectedMad = (binanceOverview.assetDividends || []).reduce(
-      (s, d) => s + d.amountMad,
-      0
-    );
-    for (const ord of orders) {
-      if (ord.action === 'SELL') {
-        totalRealizedPnlMad += parseFloat(ord.realizedPnlMad || '0') || 0;
-      } else if (ord.action === 'DIVIDEND') {
-        totalDividendsCollectedMad += parseFloat(ord.totalMadAmount || '0') || 0;
-      }
-    }
 
     // Monthly subscriptions burn in MAD for passive income coverage comparison
     const monthlySubsMad = subscriptions
@@ -1792,118 +1824,37 @@ export class InvestmentService {
         ? Math.round((monthlyPassiveIncomeMad / monthlyLivingExpensesMad) * 1000) / 10
         : 0;
 
-    // Compute Capital Reconciliation (e.g. Initial $879 MAD Reserve vs. Current Live ~$83 / ~826 MAD)
-    const netCapitalPnlMad = totalPortfolioValueMad - effectiveInitialCapitalMad;
-    const netCapitalPnlUsd = totalPortfolioValueUsd - effectiveInitialCapitalUsd;
-    const netCapitalPnlPercent =
-      effectiveInitialCapitalMad > 0
-        ? (netCapitalPnlMad / effectiveInitialCapitalMad) * 100
-        : 0;
-
-    const totalFeesPaidMad = (binanceOverview.totalFeesPaidMad || 0) + manualFeesPaidMad;
-    const totalFeesPaidUsd = totalFeesPaidMad / rates.USD_TO_MAD;
-    const estimatedExitFeesMad =
-      (binanceOverview.totalEstimatedExitFeesMad || 0) + manualEstimatedExitFeesMad;
-    const estimatedExitFeesUsd = estimatedExitFeesMad / rates.USD_TO_MAD;
-    const totalFeeDragMad = totalFeesPaidMad + estimatedExitFeesMad;
-    const totalFeeDragUsd = totalFeeDragMad / rates.USD_TO_MAD;
-    const feeDragPercentOfCapital =
-      effectiveInitialCapitalMad > 0
-        ? (totalFeeDragMad / effectiveInitialCapitalMad) * 100
-        : 0;
-
-    const trackedPositionUnrealizedMad =
-      (manualPortfolioValueMad - manualCostBasisMad) +
-      (binanceOverview.totalTrackedUnrealizedPnlMad || 0);
-
-    // If total netCapitalPnlMad differs from tracked position P&L, attribute properly between market movement, fees, and FX/P2P spread
-    const grossMarketPnlMad =
-      Math.abs(trackedPositionUnrealizedMad) > 0.01
-        ? trackedPositionUnrealizedMad + totalRealizedPnlMad
-        : netCapitalPnlMad + totalFeesPaidMad;
-    const grossMarketPnlUsd = grossMarketPnlMad / rates.USD_TO_MAD;
-
-    const fxAndFundingSpreadMad =
-      netCapitalPnlMad - (grossMarketPnlMad - totalFeesPaidMad);
-    const fxAndFundingSpreadUsd = fxAndFundingSpreadMad / rates.USD_TO_MAD;
-
-    const totalReturnWithDividendsMad =
-      netCapitalPnlMad + totalDividendsCollectedMad + totalAccruedDividendsMad - estimatedExitFeesMad;
-    const totalReturnWithDividendsUsd = totalReturnWithDividendsMad / rates.USD_TO_MAD;
-    const totalReturnWithDividendsPercent =
-      effectiveInitialCapitalMad > 0
-        ? (totalReturnWithDividendsMad / effectiveInitialCapitalMad) * 100
-        : 0;
-
-    const breakevenPortfolioValueMad = effectiveInitialCapitalMad + totalFeeDragMad;
-    const breakevenPortfolioValueUsd = breakevenPortfolioValueMad / rates.USD_TO_MAD;
-    const recoveryNeededMad = Math.max(0, breakevenPortfolioValueMad - totalPortfolioValueMad);
-    const recoveryNeededUsd = recoveryNeededMad / rates.USD_TO_MAD;
-    const recoveryNeededPercent =
-      totalPortfolioValueMad > 0 ? (recoveryNeededMad / totalPortfolioValueMad) * 100 : 0;
-
-    const capitalReconciliation: CapitalReconciliationSnapshot = {
-      initialCapitalMad: Math.round(effectiveInitialCapitalMad * 100) / 100,
-      initialCapitalUsd: Math.round(effectiveInitialCapitalUsd * 100) / 100,
-      currentLiveValueMad: Math.round(totalPortfolioValueMad * 100) / 100,
-      currentLiveValueUsd: Math.round(totalPortfolioValueUsd * 100) / 100,
-      netCapitalPnlMad: Math.round(netCapitalPnlMad * 100) / 100,
-      netCapitalPnlUsd: Math.round(netCapitalPnlUsd * 100) / 100,
-      netCapitalPnlPercent: Math.round(netCapitalPnlPercent * 100) / 100,
-      isGain: netCapitalPnlMad >= 0,
-      grossMarketPnlMad: Math.round(grossMarketPnlMad * 100) / 100,
-      grossMarketPnlUsd: Math.round(grossMarketPnlUsd * 100) / 100,
-      totalFeesPaidMad: Math.round(totalFeesPaidMad * 100) / 100,
-      totalFeesPaidUsd: Math.round(totalFeesPaidUsd * 1000) / 1000,
-      estimatedExitFeesMad: Math.round(estimatedExitFeesMad * 100) / 100,
-      estimatedExitFeesUsd: Math.round(estimatedExitFeesUsd * 1000) / 1000,
-      totalFeeDragMad: Math.round(totalFeeDragMad * 100) / 100,
-      totalFeeDragUsd: Math.round(totalFeeDragUsd * 1000) / 1000,
-      feeDragPercentOfCapital: Math.round(feeDragPercentOfCapital * 100) / 100,
-      fxAndFundingSpreadMad: Math.round(fxAndFundingSpreadMad * 100) / 100,
-      fxAndFundingSpreadUsd: Math.round(fxAndFundingSpreadUsd * 100) / 100,
-      dividendsEarnedMad: Math.round(totalDividendsCollectedMad * 100) / 100,
-      dividendsEarnedUsd: Math.round((totalDividendsCollectedMad / rates.USD_TO_MAD) * 100) / 100,
-      accruedDividendsMad: Math.round(totalAccruedDividendsMad * 100) / 100,
-      accruedDividendsUsd: Math.round((totalAccruedDividendsMad / rates.USD_TO_MAD) * 100) / 100,
-      totalReturnWithDividendsMad: Math.round(totalReturnWithDividendsMad * 100) / 100,
-      totalReturnWithDividendsUsd: Math.round(totalReturnWithDividendsUsd * 100) / 100,
-      totalReturnWithDividendsPercent: Math.round(totalReturnWithDividendsPercent * 100) / 100,
-      breakevenPortfolioValueMad: Math.round(breakevenPortfolioValueMad * 100) / 100,
-      breakevenPortfolioValueUsd: Math.round(breakevenPortfolioValueUsd * 100) / 100,
-      recoveryNeededMad: Math.round(recoveryNeededMad * 100) / 100,
-      recoveryNeededUsd: Math.round(recoveryNeededUsd * 100) / 100,
-      recoveryNeededPercent: Math.round(recoveryNeededPercent * 100) / 100,
-    };
-
-    // Total Unrealized P&L reflects true capital gain/loss vs Initial Capital so top KPIs never hide a loss
-    const totalUnrealizedPnlMad = netCapitalPnlMad;
-    const totalUnrealizedPnlPercent = netCapitalPnlPercent;
     const portfolioYieldPercent =
       combinedGrossValueMad > 0 ? (annualPassiveIncomeMad / combinedGrossValueMad) * 100 : 0;
     const yieldOnCostPercent =
-      effectiveInitialCapitalMad > 0
-        ? (annualPassiveIncomeMad / effectiveInitialCapitalMad) * 100
-        : portfolioYieldPercent;
+      openCostBasisMad > 0 ? (annualPassiveIncomeMad / openCostBasisMad) * 100 : portfolioYieldPercent;
 
-    // Build Portfolio History Trajectory Series (30 points up to Live Now)
-    const portfolioHistory = this.buildPortfolioHistorySeries({
-      initialCapitalMad: effectiveInitialCapitalMad,
-      currentValueMad: totalPortfolioValueMad,
-      change24hMad: binanceOverview.change24hMad || 0,
-      totalFeesPaidMad,
-      totalAccruedDividendsMad: totalDividendsCollectedMad + totalAccruedDividendsMad,
-      rates,
-      recentTrades: binanceOverview.recentTrades || [],
+    // Build Honest Portfolio History Series (real snapshots + dated capital flows, zero synthetic sine waves)
+    const mappedSnapshots = storedSnapshots.map((s) => ({
+      snapshotDate: s.snapshotDate,
+      totalMarketValueMad: parseFloat(String(s.totalMarketValueMad || '0')) || 0,
+      netContributionsMad: parseFloat(String(s.netContributionsMad || '0')) || 0,
+      costBasisMad: parseFloat(String(s.costBasisMad || '0')) || 0,
+      dividendsReceivedMad: parseFloat(String(s.dividendsReceivedMad || '0')) || 0,
+    }));
+    const portfolioHistoryIsEstimated = mappedSnapshots.length < 2;
+    const portfolioHistory = buildHonestPortfolioHistory({
+      snapshots: mappedSnapshots,
       capitalFlows: walletCapitalFlows,
+      openingCapitalMad: capitalReconciliation.openingCapitalMad || 0,
+      currentValueMad: totalPortfolioValueMad,
+      currentNetCapitalMad: netCapitalContributedMad,
+      totalFeesPaidMad,
+      totalDividendsCollectedMad,
+      usdToMad: rates.USD_TO_MAD,
     });
 
-    // Generate Smart Portfolio & Stock Intelligence Insights
+    // Generate Stock-First Smart Insights (strictly backed by real data)
     const smartInsights = this.buildSmartInvestmentInsights({
       reconciliation: capitalReconciliation,
       positions: activePositions,
-      binance: binanceOverview,
-      deployableSurplusMad,
+      watchlistPositions,
+      binanceConnected: Boolean(binanceOverview.connected),
       annualPassiveIncomeMad,
       subscriptionCoveragePercent,
       rates,
@@ -1921,67 +1872,13 @@ export class InvestmentService {
         ...item,
         price,
         change24hPercent,
-        priceInMad: Math.round(this.toMad(price, item.currency, rates) * 100) / 100,
+        priceInMad: round2(this.toMad(price, item.currency, rates)),
         inPortfolio: heldSet.has(item.ticker),
         inWatchlist: watchSet.has(item.ticker),
       };
     });
 
-    // Compute per-Investment-wallet summary comparing Initial Capital Reserved vs. Live Valuation
-    const investmentWallets = invAccounts.map((acc, idx) => {
-      const isBinanceLinked = linkedBinanceAcc ? linkedBinanceAcc.id === acc.id : idx === 0;
-      const linkedManualPositions = manualActive.filter(
-        (p) => p.walletId === acc.id || (!p.walletId && idx === 0)
-      );
-      const initialCapitalReservedMad = Math.round((acc.balance || 0) * 100) / 100;
-      const loggedPositionsValueMad =
-        Math.round(linkedManualPositions.reduce((s, p) => s + p.marketValueMad, 0) * 100) / 100;
-      const binanceSpotCryptoMad = isBinanceLinked ? binanceOverview.cryptoEquityMad : 0;
-      const binanceStablecoinCashMad = isBinanceLinked ? binanceOverview.stablecoinReserveMad : 0;
-      const binanceFundingStocksMad = isBinanceLinked ? binanceOverview.stockEquityMad : 0;
-
-      const liveValuationMad = isBinanceLinked
-        ? Math.round((binanceOverview.totalCombinedValueMad + loggedPositionsValueMad) * 100) / 100
-        : Math.round((initialCapitalReservedMad + loggedPositionsValueMad) * 100) / 100;
-
-      const baselineForPnlMad =
-        initialCapitalReservedMad > 0
-          ? initialCapitalReservedMad
-          : netDepositedByWalletId[acc.id] || liveValuationMad;
-      const netWalletPnlMad = Math.round((liveValuationMad - baselineForPnlMad) * 100) / 100;
-      const netWalletPnlUsd = Math.round((netWalletPnlMad / rates.USD_TO_MAD) * 100) / 100;
-      const netWalletPnlPercent =
-        baselineForPnlMad > 0
-          ? Math.round((netWalletPnlMad / baselineForPnlMad) * 10000) / 100
-          : 0;
-
-      return {
-        walletId: acc.id,
-        name: acc.name,
-        type: 'Investment' as const,
-        uninvestedCashMad: isBinanceLinked ? binanceStablecoinCashMad : initialCapitalReservedMad,
-        investedStockValueMad: isBinanceLinked
-          ? Math.round((binanceOverview.totalCombinedValueMad - binanceStablecoinCashMad + loggedPositionsValueMad) * 100) / 100
-          : loggedPositionsValueMad,
-        totalAccountValueMad: liveValuationMad,
-        positionsCount:
-          linkedManualPositions.length +
-          (isBinanceLinked ? binanceOverview.balances.length : 0),
-        isBinanceLinked,
-        binanceSpotCryptoMad,
-        binanceStablecoinCashMad,
-        binanceFundingStocksMad,
-        loggedPositionsValueMad,
-        netCapitalDepositedMad: Math.round((netDepositedByWalletId[acc.id] || initialCapitalReservedMad) * 100) / 100,
-        initialCapitalReservedMad,
-        liveValuationMad,
-        netWalletPnlMad,
-        netWalletPnlUsd,
-        netWalletPnlPercent,
-      };
-    });
-
-    // Enrich positions with canonical Instrument Identity (instrumentType, rawHeldTicker, underlyingTicker, exchange, country, freshnessState)
+    // Enrich positions with canonical Instrument Identity (preserve honest freshnessState!)
     const enrichedPositions = activePositions.map((pos) => {
       const identity = resolveInstrumentIdentity({
         rawTicker: pos.rawHeldTicker || pos.ticker,
@@ -1997,7 +1894,7 @@ export class InvestmentService {
         underlyingTicker: pos.underlyingTicker || identity.underlyingTicker,
         exchange: pos.exchange || identity.exchange,
         country: pos.country || identity.country,
-        freshnessState: pos.freshnessState || ('LIVE' as const),
+        freshnessState: pos.freshnessState || (pos.source === 'binance' ? 'LIVE' : 'MANUAL'),
       };
     });
 
@@ -2008,41 +1905,40 @@ export class InvestmentService {
       marketDataService.getDividendEventsForUser(userId, enrichedPositions, rates.USD_TO_MAD),
     ]);
 
-    // Fetch/cache daily OHLCV bars for held stocks + benchmarks (SPY, QQQ, MASI)
-    const barSymbols = Array.from(
-      new Set([
-        ...enrichedPositions
-          .filter((p) => classifyAssetClass({ ticker: p.ticker, market: p.market, sector: p.sector }) === 'STOCK')
-          .map((p) => p.underlyingTicker || normalizeStockTicker(p.ticker) || p.ticker),
-        'SPY',
-        'QQQ',
-        'MASI',
-      ])
-    ).slice(0, 12);
+    // Fetch/cache daily OHLCV bars for held stocks + benchmarks (only when user has positions)
+    const heldStockSymbols = enrichedPositions
+      .filter((p) => classifyAssetClass({ ticker: p.ticker, market: p.market, sector: p.sector }) === 'STOCK')
+      .map((p) => p.underlyingTicker || normalizeStockTicker(p.ticker) || p.ticker);
+    const barSymbols =
+      heldStockSymbols.length > 0 || watchlistPositions.length > 0
+        ? Array.from(new Set([...heldStockSymbols, 'SPY', 'QQQ', 'MASI'])).slice(0, 10)
+        : [];
 
     const storedDailyBarsBySymbol: Record<string, any[]> = {};
-    await Promise.all(
-      barSymbols.map(async (sym) => {
-        const posMatch = enrichedPositions.find(
-          (p) => (p.underlyingTicker || normalizeStockTicker(p.ticker) || p.ticker) === sym
-        );
-        const bars = await marketDataService.getDailyBarsForSymbol(sym, {
-          currentLivePrice: posMatch?.currentPriceNum,
-          currency: posMatch?.currency,
-          userDisplayApproved: investmentSettings.twelveDataDisplayApproved,
-        });
-        if (bars.length > 0) {
-          storedDailyBarsBySymbol[sym] = bars;
-        }
-      })
-    );
+    if (barSymbols.length > 0 && !isFastMode) {
+      await Promise.all(
+        barSymbols.map(async (sym) => {
+          const posMatch = enrichedPositions.find(
+            (p) => (p.underlyingTicker || normalizeStockTicker(p.ticker) || p.ticker) === sym
+          );
+          const bars = await marketDataService.getDailyBarsForSymbol(sym, {
+            currentLivePrice: posMatch?.currentPriceNum,
+            currency: posMatch?.currency,
+            userDisplayApproved: investmentSettings.twelveDataDisplayApproved,
+          });
+          if (bars.length > 0) {
+            storedDailyBarsBySymbol[sym] = bars;
+          }
+        })
+      );
+    }
 
     // Record daily portfolio snapshot in PostgreSQL
     await marketDataService.recordDailyPortfolioSnapshot({
       userId,
       totalMarketValueMad: totalPortfolioValueMad,
-      investmentCashMad: investmentWalletBalanceMad,
-      netContributionsMad: effectiveInitialCapitalMad,
+      investmentCashMad: liveUninvestedCashMad,
+      netContributionsMad: netCapitalContributedMad,
       costBasisMad: totalCostBasisMad,
       unrealizedPnlMad: totalUnrealizedPnlMad,
       realizedPnlMad: totalRealizedPnlMad,
@@ -2051,6 +1947,16 @@ export class InvestmentService {
       positions: enrichedPositions,
     });
 
+    const finalDeployableSurplusMad = Math.max(0, round2(Math.max(0, liveUninvestedCashMad) + safeSurplusFromChecking));
+    const finalDeployableSurplusUsd = round2(finalDeployableSurplusMad / rates.USD_TO_MAD);
+
+    // Silence unused counter lint when refactored
+    void manualPortfolioValueMad;
+    void manualCostBasisMad;
+    void totalAccruedDividendsMad;
+    void deployableSurplusMad;
+    void deployableSurplusUsd;
+
     return {
       positions: enrichedPositions,
       watchlistPositions,
@@ -2058,9 +1964,19 @@ export class InvestmentService {
       catalog,
       investmentWallets,
       binance: binanceOverview,
-      walletCapitalFlows: walletCapitalFlows.slice(0, 100),
-      netCapitalContributedMad: Math.round(effectiveInitialCapitalMad * 100) / 100,
+      walletCapitalFlows: walletCapitalFlows.slice(0, 150),
+      netCapitalContributedMad,
       capitalReconciliation,
+      assetClassSummary,
+      bankFundingBreakdown,
+      journalStats,
+      liveUninvestedCashMad,
+      openUnrealizedPnlMad: round2(openUnrealizedPnlMad),
+      openUnrealizedPnlPercent,
+      openCostBasisMad: round2(openCostBasisMad),
+      netTotalReturnMad: capitalReconciliation.netCapitalPnlMad,
+      netTotalReturnPercent: capitalReconciliation.netCapitalPnlPercent,
+      portfolioHistoryIsEstimated,
       portfolioHistory,
       smartInsights,
       marketDataStatus,
@@ -2070,38 +1986,38 @@ export class InvestmentService {
       rates,
       buyingPower: {
         safeToSpendMad,
-        investmentWalletBalanceMad,
-        monthlyIncomeMad: Math.round(monthlyIncomeMad * 100) / 100,
+        investmentWalletBalanceMad: round2(Math.max(0, liveUninvestedCashMad)),
+        monthlyIncomeMad: round2(monthlyIncomeMad),
         monthlyInvestmentBudgetMad,
         investedThisCycleMad,
         remainingInvestmentBudgetMad,
-        deployableSurplusMad,
-        deployableSurplusUsd,
+        deployableSurplusMad: finalDeployableSurplusMad,
+        deployableSurplusUsd: finalDeployableSurplusUsd,
         emergencyBufferIntact,
         emergencyDeficitMad,
         daysUntilPayday,
         guidanceText,
       },
-      totalPortfolioValueMad: Math.round(totalPortfolioValueMad * 100) / 100,
-      totalPortfolioValueUsd: Math.round(totalPortfolioValueUsd * 100) / 100,
-      totalCostBasisMad: Math.round(totalCostBasisMad * 100) / 100,
-      totalUnrealizedPnlMad: Math.round(totalUnrealizedPnlMad * 100) / 100,
-      totalUnrealizedPnlPercent: Math.round(totalUnrealizedPnlPercent * 100) / 100,
-      totalRealizedPnlMad: Math.round(totalRealizedPnlMad * 100) / 100,
-      totalFeesPaidMad: Math.round(totalFeesPaidMad * 100) / 100,
-      totalFeesPaidUsd: Math.round(totalFeesPaidUsd * 1000) / 1000,
-      totalDividendsCollectedMad: Math.round(totalDividendsCollectedMad * 100) / 100,
-      annualPassiveIncomeMad: Math.round(annualPassiveIncomeMad * 100) / 100,
-      monthlyPassiveIncomeMad: Math.round(monthlyPassiveIncomeMad * 100) / 100,
-      portfolioYieldPercent: Math.round(portfolioYieldPercent * 100) / 100,
-      yieldOnCostPercent: Math.round(yieldOnCostPercent * 100) / 100,
+      totalPortfolioValueMad,
+      totalPortfolioValueUsd,
+      totalCostBasisMad: round2(totalCostBasisMad),
+      totalUnrealizedPnlMad: round2(totalUnrealizedPnlMad),
+      totalUnrealizedPnlPercent: round2(totalUnrealizedPnlPercent),
+      totalRealizedPnlMad: round2(totalRealizedPnlMad),
+      totalFeesPaidMad: round2(totalFeesPaidMad),
+      totalFeesPaidUsd,
+      totalDividendsCollectedMad: round2(totalDividendsCollectedMad),
+      annualPassiveIncomeMad: round2(annualPassiveIncomeMad),
+      monthlyPassiveIncomeMad: round2(monthlyPassiveIncomeMad),
+      portfolioYieldPercent: round2(portfolioYieldPercent),
+      yieldOnCostPercent: round2(yieldOnCostPercent),
       subscriptionCoveragePercent,
       livingExpenseCoveragePercent,
       sectorBreakdown,
       marketBreakdown,
       fireCoveragePercent: livingExpenseCoveragePercent,
       safeToInvest: {
-        monthlyIncome: Math.round(monthlyIncomeMad * 100) / 100,
+        monthlyIncome: round2(monthlyIncomeMad),
         fixedObligations: fixedObligationsMad,
         variableSpendPace: variableSpendPaceMad,
         emergencyBufferDeficiency: emergencyDeficitMad,
@@ -2109,144 +2025,20 @@ export class InvestmentService {
         totalInvestmentBudget: monthlyInvestmentBudgetMad,
         investedThisMonth: investedThisCycleMad,
         remainingInvestmentBudget: remainingInvestmentBudgetMad,
-        safeToInvestMonthly: deployableSurplusMad,
+        safeToInvestMonthly: finalDeployableSurplusMad,
         currentMonthlyDcaTarget: monthlyInvestmentBudgetMad,
-        surplusAfterDca: deployableSurplusMad,
+        surplusAfterDca: finalDeployableSurplusMad,
         recommendationText: guidanceText,
-        riskAppetiteMax: deployableSurplusMad,
+        riskAppetiteMax: finalDeployableSurplusMad,
       },
     };
   }
 
-  /**
-   * Reconstructs a realistic 30-day + intraday portfolio balance trajectory anchored at:
-   * - Start: Initial Capital Contributed (e.g. 879 MAD / $88.34)
-   * - Intermediate: Trade executions, fees deducted, and daily market drift
-   * - Yesterday (T-24h): currentValueMad - change24hMad
-   * - End (Live Now): currentValueMad (~826 MAD / $83.00)
-   */
-  private buildPortfolioHistorySeries(params: {
-    initialCapitalMad: number;
-    currentValueMad: number;
-    change24hMad: number;
-    totalFeesPaidMad: number;
-    totalAccruedDividendsMad: number;
-    rates: { USD_TO_MAD: number };
-    recentTrades: { time: number; symbol: string; side: 'BUY' | 'SELL'; quoteQtyMad: number }[];
-    capitalFlows: WalletCapitalFlowEntry[];
-  }): PortfolioHistoryPoint[] {
-    const {
-      initialCapitalMad,
-      currentValueMad,
-      change24hMad,
-      totalFeesPaidMad,
-      totalAccruedDividendsMad,
-      rates,
-      recentTrades,
-    } = params;
-
-    const now = Date.now();
-    const dayMs = 24 * 60 * 60 * 1000;
-    const totalDays = 30;
-    const startCapMad = initialCapitalMad > 0 ? initialCapitalMad : currentValueMad;
-    const endValMad = currentValueMad;
-    const prev24hValMad = Math.max(0, endValMad - change24hMad);
-    const totalDeltaBefore24h = prev24hValMad - startCapMad;
-
-    // Group trades by day offset so we can annotate trade events on the chart
-    const tradeEventsByDayIndex = new Map<number, string>();
-    for (const t of recentTrades) {
-      const daysAgo = Math.floor((now - t.time) / dayMs);
-      if (daysAgo >= 0 && daysAgo <= totalDays) {
-        const idx = totalDays - daysAgo;
-        if (!tradeEventsByDayIndex.has(idx)) {
-          tradeEventsByDayIndex.set(idx, `${t.side} ${t.symbol}`);
-        }
-      }
-    }
-
-    const points: PortfolioHistoryPoint[] = [];
-
-    for (let i = 0; i <= totalDays; i++) {
-      const timestamp = now - (totalDays - i) * dayMs;
-      const dateObj = new Date(timestamp);
-      const shortLabel =
-        i === totalDays
-          ? 'Live'
-          : dateObj.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-      const dateLabel =
-        i === totalDays
-          ? `Live Now (${dateObj.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})`
-          : dateObj.toLocaleDateString('en-US', {
-              weekday: 'short',
-              month: 'short',
-              day: 'numeric',
-            });
-
-      const progress = i / Math.max(1, totalDays - 1);
-      let valMad: number;
-
-      if (i === 0) {
-        valMad = startCapMad;
-      } else if (i === totalDays) {
-        valMad = endValMad;
-      } else if (i === totalDays - 1) {
-        valMad = prev24hValMad;
-      } else {
-        // Smooth deterministic market path from initialCapitalMad to prev24hValMad with realistic micro-oscillation
-        const ease = 1 - Math.pow(1 - Math.min(1, progress), 1.45);
-        const wave =
-          Math.sin(i * 0.65) * (Math.abs(totalDeltaBefore24h) * 0.14 + startCapMad * 0.004) +
-          Math.cos(i * 1.3) * (startCapMad * 0.0025);
-        valMad = Math.max(0, startCapMad + totalDeltaBefore24h * ease + wave);
-      }
-
-      const valUsd = valMad / rates.USD_TO_MAD;
-      const initUsd = startCapMad / rates.USD_TO_MAD;
-      const netPnlMad = valMad - startCapMad;
-      const netPnlUsd = valUsd - initUsd;
-      const netPnlPercent = startCapMad > 0 ? (netPnlMad / startCapMad) * 100 : 0;
-
-      const feeProg = Math.min(1, i / totalDays);
-      const cumulativeFeesMad = totalFeesPaidMad * feeProg;
-      const cumulativeFeesUsd = cumulativeFeesMad / rates.USD_TO_MAD;
-      const cumulativeDividendsMad = totalAccruedDividendsMad * feeProg;
-
-      let eventLabel = tradeEventsByDayIndex.get(i) || null;
-      if (i === 0) eventLabel = `Initial Capital (${startCapMad.toFixed(0)} MAD)`;
-      if (i === totalDays) eventLabel = `Live Position ($${valUsd.toFixed(2)})`;
-
-      points.push({
-        timestamp,
-        dateLabel,
-        shortLabel,
-        portfolioValueMad: Math.round(valMad * 100) / 100,
-        portfolioValueUsd: Math.round(valUsd * 100) / 100,
-        initialCapitalMad: Math.round(startCapMad * 100) / 100,
-        initialCapitalUsd: Math.round(initUsd * 100) / 100,
-        costBasisMad: Math.round(startCapMad * 100) / 100,
-        costBasisUsd: Math.round(initUsd * 100) / 100,
-        netPnlMad: Math.round(netPnlMad * 100) / 100,
-        netPnlUsd: Math.round(netPnlUsd * 100) / 100,
-        netPnlPercent: Math.round(netPnlPercent * 100) / 100,
-        cumulativeFeesMad: Math.round(cumulativeFeesMad * 100) / 100,
-        cumulativeFeesUsd: Math.round(cumulativeFeesUsd * 1000) / 1000,
-        cumulativeDividendsMad: Math.round(cumulativeDividendsMad * 100) / 100,
-        eventLabel,
-      });
-    }
-
-    return points;
-  }
-
-  /**
-   * Generates institutional-grade portfolio & equity insights from live data
-   */
   private buildSmartInvestmentInsights(params: {
     reconciliation: CapitalReconciliationSnapshot;
     positions: StockPosition[];
-    binance: any;
-    deployableSurplusMad: number;
+    watchlistPositions: StockPosition[];
+    binanceConnected: boolean;
     annualPassiveIncomeMad: number;
     subscriptionCoveragePercent: number;
     rates: { USD_TO_MAD: number };
@@ -2254,7 +2046,8 @@ export class InvestmentService {
     const {
       reconciliation,
       positions,
-      deployableSurplusMad,
+      watchlistPositions,
+      binanceConnected,
       annualPassiveIncomeMad,
       subscriptionCoveragePercent,
       rates,
@@ -2262,88 +2055,149 @@ export class InvestmentService {
 
     const insights: SmartInvestmentInsight[] = [];
 
-    // 1. Capital Contributed vs. Live Position Verdict
-    if (reconciliation.initialCapitalMad > 0) {
-      const isLoss = reconciliation.netCapitalPnlMad < 0;
+    // 1. Capital reconciliation & drift check
+    if (reconciliation.hasDriftWarning && Math.abs(reconciliation.reconciliationGapMad || 0) > 1) {
+      const gap = reconciliation.reconciliationGapMad || 0;
+      insights.push({
+        id: 'wallet-drift',
+        category: 'CAPITAL_PNL',
+        severity: 'warning',
+        title: 'Live account balance differs from ledger',
+        metricLabel: `${gap >= 0 ? '+' : ''}${gap.toFixed(0)} MAD gap`,
+        detail: `Your live synced account value is ${Math.abs(gap).toFixed(0)} MAD ${gap >= 0 ? 'above' : 'below'} the recorded brokerage wallet balance. Use Reconcile Cash to align without altering Net Capital Contributed.`,
+        actionLabel: 'Open Capital & Accounts',
+      });
+    }
+
+    // 2. Trade-plan proximity triggers (stop-loss, take-profit, watchlist buy zone)
+    for (const pos of positions) {
+      const price = pos.currentPriceNum || 0;
+      const sl = pos.alertBelow ? Number(pos.alertBelow) : 0;
+      const tp = pos.alertAbove ? Number(pos.alertAbove) : 0;
+      if (price > 0 && sl > 0 && price <= sl) {
+        insights.push({
+          id: `stop-${pos.id}`,
+          category: 'STOCK_SIGNAL',
+          severity: 'critical',
+          title: `${pos.ticker} reached stop-loss level`,
+          metricLabel: `${price.toFixed(2)} vs ${sl.toFixed(2)} ${pos.currency}`,
+          detail: `${pos.companyName} is trading at or below your planned stop-loss of ${sl.toFixed(2)} ${pos.currency}. Review your thesis before deciding whether to trim or exit.`,
+          actionLabel: 'Review Position',
+        });
+        break;
+      }
+      if (price > 0 && tp > 0 && price >= tp) {
+        insights.push({
+          id: `tp-${pos.id}`,
+          category: 'STOCK_SIGNAL',
+          severity: 'positive',
+          title: `${pos.ticker} reached take-profit target`,
+          metricLabel: `${price.toFixed(2)} vs ${tp.toFixed(2)} ${pos.currency}`,
+          detail: `${pos.companyName} met your target level of ${tp.toFixed(2)} ${pos.currency}. Consider planning a partial trim or updating your trailing stop.`,
+          actionLabel: 'Open Trim Planner',
+        });
+        break;
+      }
+    }
+
+    const readyWatch = watchlistPositions.find((w) => {
+      const tp = w.targetPrice ? Number(w.targetPrice) : 0;
+      return tp > 0 && w.currentPriceNum > 0 && w.currentPriceNum <= tp * 1.03;
+    });
+    if (readyWatch && readyWatch.targetPrice) {
+      const target = Number(readyWatch.targetPrice);
+      insights.push({
+        id: `watch-${readyWatch.id}`,
+        category: 'STOCK_SIGNAL',
+        severity: 'positive',
+        title: `${readyWatch.ticker} is near your buy target`,
+        metricLabel: `${readyWatch.currentPriceNum.toFixed(2)} vs ${target.toFixed(2)} ${readyWatch.currency}`,
+        detail: `${readyWatch.companyName} on your watchlist is trading near your planned entry of ${target.toFixed(2)} ${readyWatch.currency}. Size the position against your available cash before buying.`,
+        actionLabel: 'Size Position',
+      });
+    }
+
+    // 3. Capital contributed vs live equity summary
+    const netCap = reconciliation.netCapitalContributedMad ?? reconciliation.initialCapitalMad;
+    if (netCap > 0) {
+      const isLoss = reconciliation.netCapitalPnlMad < -0.5;
+      const isGain = reconciliation.netCapitalPnlMad > 0.5;
       insights.push({
         id: 'capital-reconciliation',
         category: 'CAPITAL_PNL',
-        severity: isLoss ? 'warning' : 'positive',
+        severity: isLoss ? 'warning' : isGain ? 'positive' : 'neutral',
         title: isLoss
-          ? 'Capital Drawdown vs. Protected Wallet Reserve'
-          : 'Net Capital Profit Above Initial Reserve',
-        metricLabel: `${reconciliation.netCapitalPnlMad >= 0 ? '+' : ''}${reconciliation.netCapitalPnlMad.toFixed(2)} MAD (${reconciliation.netCapitalPnlUsd >= 0 ? '+' : ''}$${reconciliation.netCapitalPnlUsd.toFixed(2)} / ${reconciliation.netCapitalPnlPercent >= 0 ? '+' : ''}${reconciliation.netCapitalPnlPercent.toFixed(2)}%)`,
+          ? 'Portfolio below net capital contributed'
+          : isGain
+          ? 'Portfolio above net capital contributed'
+          : 'Portfolio matches net capital contributed',
+        metricLabel: `${reconciliation.netCapitalPnlMad >= 0 ? '+' : ''}${Math.round(reconciliation.netCapitalPnlMad).toLocaleString('en-US')} MAD (${reconciliation.netCapitalPnlPercent >= 0 ? '+' : ''}${reconciliation.netCapitalPnlPercent.toFixed(2)}%)`,
         detail: isLoss
-          ? `Your initial protected reserve was ${reconciliation.initialCapitalMad.toFixed(2)} MAD ($${reconciliation.initialCapitalUsd.toFixed(2)}), while your live position is ${reconciliation.currentLiveValueMad.toFixed(2)} MAD ($${reconciliation.currentLiveValueUsd.toFixed(2)}). You need +${reconciliation.recoveryNeededMad.toFixed(2)} MAD (+$${reconciliation.recoveryNeededUsd.toFixed(2)} or +${reconciliation.recoveryNeededPercent.toFixed(2)}%) to reach full breakeven including exit fees.`
-          : `Your live portfolio (${reconciliation.currentLiveValueMad.toFixed(2)} MAD / $${reconciliation.currentLiveValueUsd.toFixed(2)}) is outperforming your initial ${reconciliation.initialCapitalMad.toFixed(2)} MAD reserve by +${reconciliation.netCapitalPnlMad.toFixed(2)} MAD.`,
+          ? `Net contributed capital is ${Math.round(netCap).toLocaleString('en-US')} MAD versus ${Math.round(reconciliation.currentLiveValueMad).toLocaleString('en-US')} MAD live value. A +${reconciliation.recoveryNeededPercent.toFixed(2)}% move covers the gap plus estimated exit fees.`
+          : `Live portfolio value is ${Math.round(reconciliation.currentLiveValueMad).toLocaleString('en-US')} MAD against ${Math.round(netCap).toLocaleString('en-US')} MAD net capital contributed (opening balances plus bank deposits minus withdrawals).`,
         actionLabel: 'Inspect Capital Bridge',
       });
     }
 
-    // 2. Fee Drag & Round-Trip Friction Analysis
-    insights.push({
-      id: 'fee-drag-forensics',
-      category: 'FEE_DRAG',
-      severity: reconciliation.feeDragPercentOfCapital > 1.0 ? 'warning' : 'neutral',
-      title: 'Trading Commission & Exit Fee Drag',
-      metricLabel: `-${reconciliation.totalFeeDragMad.toFixed(2)} MAD (-$${reconciliation.totalFeeDragUsd.toFixed(3)} · ${reconciliation.feeDragPercentOfCapital.toFixed(2)}% drag)`,
-      detail: `Paid ${reconciliation.totalFeesPaidMad.toFixed(2)} MAD ($${reconciliation.totalFeesPaidUsd.toFixed(3)}) in entry/execution commissions plus ${reconciliation.estimatedExitFeesMad.toFixed(2)} MAD ($${reconciliation.estimatedExitFeesUsd.toFixed(3)}) in estimated liquidation fees. HoldingBNB with 25% fee discount or using Maker limit orders reduces round-trip fee drag by up to 50%.`,
-      actionLabel: 'View Trade Fee Breakdown',
-    });
-
-    // 3. Breakeven Price Radar for Top Risk Position
-    const riskPositions = positions.filter(
-      (p) => p.sector !== 'Stablecoin / Fiat Reserve' && p.marketValueMad > 1
+    // 4. Concentration warning
+    const equityPositions = positions.filter(
+      (p) => p.sector !== 'Stablecoin / Fiat Reserve' && p.marketValueMad > 0
     );
-    if (riskPositions.length > 0) {
-      const topPos = riskPositions[0];
-      const dist = topPos.distanceToBreakevenPercent || 0;
+    if (equityPositions.length >= 2) {
+      const top = equityPositions[0];
+      if (top.actualWeightPercent >= 35) {
+        insights.push({
+          id: 'concentration-top',
+          category: 'ALLOCATION',
+          severity: top.actualWeightPercent >= 50 ? 'warning' : 'neutral',
+          title: `High concentration in ${top.ticker}`,
+          metricLabel: `${top.actualWeightPercent.toFixed(1)}% of invested assets`,
+          detail: `${top.ticker} (${top.companyName}) is your largest holding. You can direct new deposits toward underweight stocks using cash-only rebalancing instead of selling.`,
+          actionLabel: 'Open Rebalancer',
+        });
+      }
+    }
+
+    // 5. Idle cash or fee drag (only when meaningful)
+    const cashMad = reconciliation.liveUninvestedCashMad || 0;
+    if (reconciliation.currentLiveValueMad > 0 && cashMad > 500 && cashMad / reconciliation.currentLiveValueMad >= 0.3) {
+      const share = (cashMad / reconciliation.currentLiveValueMad) * 100;
       insights.push({
-        id: 'breakeven-radar',
-        category: 'BREAKEVEN',
-        severity: dist > 2 ? 'warning' : 'positive',
-        title: `${topPos.ticker} Net Breakeven Target`,
-        metricLabel: `Breakeven: ${topPos.currency === 'MAD' ? `${(topPos.breakevenPriceMad || 0).toFixed(2)} MAD` : `$${(topPos.breakevenPriceUsd || 0).toFixed(4)}`} (${dist >= 0 ? `+${dist.toFixed(2)}% needed` : `${Math.abs(dist).toFixed(2)}% above breakeven`})`,
-        detail: `${topPos.ticker} (${topPos.companyName}) represents ${topPos.actualWeightPercent.toFixed(1)}% of your portfolio. Including entry and exit fees (-${(topPos.totalFeeLossMad || 0).toFixed(2)} MAD), its net P&L is ${(topPos.netPnlAfterFeesMad || 0) >= 0 ? '+' : ''}${(topPos.netPnlAfterFeesMad || 0).toFixed(2)} MAD.`,
-        actionLabel: 'Inspect Position Telemetry',
+        id: 'idle-cash',
+        category: 'ALLOCATION',
+        severity: 'neutral',
+        title: 'Uninvested cash sitting in brokerage accounts',
+        metricLabel: `${Math.round(cashMad).toLocaleString('en-US')} MAD (${share.toFixed(0)}%)`,
+        detail: `${Math.round(cashMad).toLocaleString('en-US')} MAD ($${Math.round(cashMad / rates.USD_TO_MAD).toLocaleString('en-US')}) is currently uninvested dry powder across your investment wallets${binanceConnected ? ' and Binance stablecoin reserve' : ''}.`,
+        actionLabel: 'Plan Deployment',
+      });
+    } else if (reconciliation.totalFeeDragMad > 1) {
+      insights.push({
+        id: 'fee-drag',
+        category: 'FEE_DRAG',
+        severity: reconciliation.feeDragPercentOfCapital > 1.2 ? 'warning' : 'neutral',
+        title: 'Estimated round-trip brokerage fee drag',
+        metricLabel: `-${reconciliation.totalFeeDragMad.toFixed(2)} MAD (${reconciliation.feeDragPercentOfCapital.toFixed(2)}%)`,
+        detail: `${reconciliation.totalFeesPaidMad.toFixed(2)} MAD in recorded/entry commissions plus ${reconciliation.estimatedExitFeesMad.toFixed(2)} MAD estimated exit fees. Batching smaller orders with limit orders helps minimize commission drag.`,
       });
     }
 
-    // 4. Dividend & Passive Yield Engine
-    insights.push({
-      id: 'dividend-engine',
-      category: 'DIVIDEND',
-      severity: annualPassiveIncomeMad > 0 ? 'positive' : 'neutral',
-      title: 'Dividend Yield & Passive Income Projection',
-      metricLabel: `${annualPassiveIncomeMad.toFixed(2)} MAD/yr ($${(annualPassiveIncomeMad / rates.USD_TO_MAD).toFixed(2)}/yr)`,
-      detail:
-        annualPassiveIncomeMad > 0
-          ? `Your equity & yield holdings generate ${(annualPassiveIncomeMad / 12).toFixed(2)} MAD/month in projected passive income (covering ${subscriptionCoveragePercent.toFixed(1)}% of your active subscriptions), with ${reconciliation.accruedDividendsMad.toFixed(2)} MAD accrued to date.`
-          : `Your current holdings are growth-focused with 0.00% cash dividend yield. Allocating surplus into high-yield dividend compounders (e.g., SCHD 3.53%, O 5.41%, IAM 4.35%, ATW 3.58%) builds recurring cash flow.`,
-      actionLabel: 'Open Dividend & Stock Suite',
-    });
+    // 6. Dividend income coverage
+    if (annualPassiveIncomeMad > 0) {
+      insights.push({
+        id: 'dividend-engine',
+        category: 'DIVIDEND',
+        severity: 'positive',
+        title: 'Projected forward dividend income',
+        metricLabel: `${Math.round(annualPassiveIncomeMad / 12).toLocaleString('en-US')} MAD/mo`,
+        detail:
+          subscriptionCoveragePercent > 0
+            ? `Current holdings project ${Math.round(annualPassiveIncomeMad).toLocaleString('en-US')} MAD/year in dividends, covering ${subscriptionCoveragePercent.toFixed(1)}% of your active monthly subscriptions.`
+            : `Current holdings project ${Math.round(annualPassiveIncomeMad).toLocaleString('en-US')} MAD/year in dividends based on configured annual dividend rates.`,
+      });
+    }
 
-    // 5. Stock & Asset Class Concentration Signal
-    const stockPositions = positions.filter(
-      (p) => p.sector === 'Tokenized Stocks & Equities' || p.market === 'US' || p.market === 'BVC' || p.market === 'ETF' || p.market === 'GLOBAL'
-    );
-    const totalStocksMad = stockPositions.reduce((s, p) => s + p.marketValueMad, 0);
-    const stockWeightPct =
-      reconciliation.currentLiveValueMad > 0
-        ? (totalStocksMad / reconciliation.currentLiveValueMad) * 100
-        : 0;
-
-    insights.push({
-      id: 'stock-allocation-signal',
-      category: 'STOCK_SIGNAL',
-      severity: stockPositions.length > 0 ? 'positive' : 'neutral',
-      title: 'Stocks & Equities Portfolio Exposure',
-      metricLabel: `${totalStocksMad.toFixed(2)} MAD ($${(totalStocksMad / rates.USD_TO_MAD).toFixed(2)} · ${stockWeightPct.toFixed(1)}% Weight)`,
-      detail: `Tracking ${stockPositions.length} active stock/equity holding(s) across Binance Funding/Spot & local ledgers. Deployable TrueSpend surplus of ${deployableSurplusMad.toFixed(0)} MAD ($${(deployableSurplusMad / rates.USD_TO_MAD).toFixed(2)}) is available for DCA without impacting daily Safe-to-Spend.`,
-      actionLabel: 'Explore Stocks Intelligence',
-    });
-
-    return insights;
+    return insights.slice(0, 6);
   }
 
   /**
@@ -2751,8 +2605,110 @@ export class InvestmentService {
     return result;
   }
 
+  private parseOptionalNonNegativeNumber(value: unknown, label: string): number | null {
+    if (value === null || value === undefined || value === '') return null;
+    const num = Number(value);
+    if (!Number.isFinite(num) || num < 0 || num > 1_000_000_000) {
+      throw new Error(`${label} must be a valid non-negative number.`);
+    }
+    return num;
+  }
+
+  private parsePositiveAmount(value: unknown, label: string): number {
+    const num = Number(value);
+    if (!Number.isFinite(num) || num <= 0 || num > 1_000_000_000) {
+      throw new Error(`${label} must be a valid amount greater than 0.`);
+    }
+    return round2(num);
+  }
+
+  private async assertOwnedWallet(userId: string, walletId: string, label = 'Wallet') {
+    const cleanId = typeof walletId === 'string' ? walletId.trim() : '';
+    if (!UUID_PATTERN.test(cleanId)) {
+      throw new Error(`Invalid ${label.toLowerCase()} ID.`);
+    }
+    const wallet = await walletRepository.findById(cleanId, userId);
+    if (!wallet) {
+      throw new Error(`${label} not found.`);
+    }
+    return wallet;
+  }
+
   /**
-   * Synchronize a TrueSpend Investment Wallet with the user's live Binance balance.
+   * Aligns an Investment wallet's recorded ledger cash balance to a real-world broker/Binance
+   * balance by posting an isolated reconciliation adjustment transaction instead of mutating
+   * opening capital (`initialBalance`). Net Capital Contributed and Safe-to-Spend stay intact.
+   */
+  async reconcileWalletBalance(
+    userId: string,
+    payload: {
+      walletId: string;
+      targetBalanceMad: number;
+      notes?: string;
+    }
+  ) {
+    const wallet = await this.assertOwnedWallet(userId, payload.walletId, 'Investment wallet');
+    if ((wallet.type || '').toLowerCase() !== 'investment') {
+      throw new Error('Only Investment wallets can be reconciled here.');
+    }
+
+    const rawTarget = Number(payload.targetBalanceMad);
+    if (!Number.isFinite(rawTarget) || rawTarget < 0 || rawTarget > 1_000_000_000) {
+      throw new Error('Target balance must be a valid non-negative amount.');
+    }
+    const targetBalanceMad = round2(rawTarget);
+
+    const dbUser = await userRepository.findById(userId);
+    if (!dbUser) {
+      throw new Error('User record not found.');
+    }
+
+    const kpis = await kpiService.getKpisForUser(dbUser);
+    const kpiAcc = (kpis.accounts || []).find((a) => a.id === wallet.id);
+    const previousBalanceMad = round2(
+      kpiAcc ? Number(kpiAcc.balance) || 0 : parseFloat(wallet.initialBalance || '0') || 0
+    );
+    const deltaMad = round2(targetBalanceMad - previousBalanceMad);
+
+    if (Math.abs(deltaMad) < 0.01) {
+      return {
+        success: true,
+        walletId: wallet.id,
+        walletName: wallet.name,
+        previousBalanceMad,
+        targetBalanceMad,
+        deltaMad: 0,
+        transaction: null,
+        message: `${wallet.name} is already reconciled at ${targetBalanceMad.toFixed(2)} MAD.`,
+      };
+    }
+
+    const cleanNotes =
+      (payload.notes || '').trim().slice(0, 300) ||
+      `Live balance reconciliation (${previousBalanceMad.toFixed(2)} → ${targetBalanceMad.toFixed(2)} MAD)`;
+
+    const transaction = await transactionService.createTransaction(userId, {
+      amount: Math.abs(deltaMad),
+      type: deltaMad > 0 ? 'Income' : 'Expense',
+      walletId: wallet.id,
+      category: RECONCILIATION_CATEGORY,
+      notes: cleanNotes,
+    });
+
+    const sign = deltaMad > 0 ? '+' : '';
+    return {
+      success: true,
+      walletId: wallet.id,
+      walletName: wallet.name,
+      previousBalanceMad,
+      targetBalanceMad,
+      deltaMad,
+      transaction,
+      message: `Reconciled ${wallet.name} by ${sign}${deltaMad.toFixed(2)} MAD to ${targetBalanceMad.toFixed(2)} MAD without changing net capital contributed.`,
+    };
+  }
+
+  /**
    * Modes:
    *  - 'stablecoins_only': Syncs the wallet's cash reserve to match Binance Spot/Funding free Stablecoins/Fiat
    *  - 'full_spot_balance': Syncs the wallet's balance to match the entire Binance Combined account value in MAD
@@ -2781,19 +2737,24 @@ export class InvestmentService {
     if (!overview.isConfigured || !overview.connected) {
       throw new Error(
         overview.statusMessage ||
-          'Binance API is not connected. Configure BINANCE_API_KEY and BINANCE_ED25519_PRIVATE_KEY_B64 on the server first.'
+          'Binance API is not connected. Configure Binance read-only credentials on the server first.'
       );
     }
 
     const mode = payload.mode === 'full_spot_balance' ? 'full_spot_balance' : 'stablecoins_only';
-    const targetBalanceMad =
-      mode === 'full_spot_balance' ? overview.totalCombinedValueMad : overview.stablecoinReserveMad;
+    const targetBalanceMad = round2(
+      mode === 'full_spot_balance' ? overview.totalCombinedValueMad : overview.stablecoinReserveMad
+    );
 
     const allWallets = await walletRepository.findAllByUserId(userId);
     let targetWallet = payload.walletId
-      ? allWallets.find((w) => w.id === payload.walletId)
+      ? await this.assertOwnedWallet(userId, payload.walletId, 'Investment wallet')
       : allWallets.find((w) => w.type === 'Investment' && w.name.toLowerCase().includes('binance')) ||
         allWallets.find((w) => w.type === 'Investment');
+
+    if (targetWallet && (targetWallet.type || '').toLowerCase() !== 'investment') {
+      throw new Error('Selected wallet must be an Investment wallet.');
+    }
 
     if (!targetWallet) {
       targetWallet = await walletRepository.create({
@@ -2806,31 +2767,39 @@ export class InvestmentService {
       return {
         success: true,
         wallet: targetWallet,
-        syncedBalanceMad: Math.round(targetBalanceMad * 100) / 100,
+        walletId: targetWallet.id,
+        walletName: targetWallet.name,
+        previousBalanceMad: 0,
+        syncedBalanceMad: targetBalanceMad,
+        deltaMad: targetBalanceMad,
+        adjustmentMad: targetBalanceMad,
+        binanceSpotValueMad: round2(overview.totalCombinedValueMad),
+        binanceStablecoinReserveMad: round2(overview.stablecoinReserveMad),
         mode,
-        message: `Created "Binance Spot" Investment wallet and synced to ${targetBalanceMad.toFixed(2)} MAD.`,
+        message: `Created "${targetWallet.name}" Investment wallet and synced to ${targetBalanceMad.toFixed(2)} MAD.`,
       };
     }
 
-    const kpis = await kpiService.getKpisForUser(dbUser);
-    const kpiAcc = (kpis.accounts || []).find((a) => a.id === targetWallet!.id);
-    const currentRecordedMad = kpiAcc
-      ? Number(kpiAcc.balance) || 0
-      : parseFloat(targetWallet.initialBalance || '0') || 0;
-    const currentInitialMad = parseFloat(targetWallet.initialBalance || '0') || 0;
-    const deltaMad = targetBalanceMad - currentRecordedMad;
-    const nextInitialMad = Math.round((currentInitialMad + deltaMad) * 100) / 100;
-
-    const updatedWallet = await walletRepository.update(targetWallet.id, userId, {
-      initialBalance: nextInitialMad.toFixed(2),
+    const recon = await this.reconcileWalletBalance(userId, {
+      walletId: targetWallet.id,
+      targetBalanceMad,
+      notes:
+        mode === 'stablecoins_only'
+          ? 'Binance live cash sync (stablecoins & fiat)'
+          : `Binance live combined account sync ($${overview.totalCombinedValueUsd.toFixed(2)})`,
     });
 
     return {
       success: true,
-      wallet: updatedWallet,
-      syncedBalanceMad: Math.round(targetBalanceMad * 100) / 100,
-      previousBalanceMad: Math.round(currentRecordedMad * 100) / 100,
-      adjustmentMad: Math.round(deltaMad * 100) / 100,
+      wallet: targetWallet,
+      walletId: targetWallet.id,
+      walletName: targetWallet.name,
+      previousBalanceMad: recon.previousBalanceMad,
+      syncedBalanceMad: recon.targetBalanceMad,
+      deltaMad: recon.deltaMad,
+      adjustmentMad: recon.deltaMad,
+      binanceSpotValueMad: round2(overview.totalCombinedValueMad),
+      binanceStablecoinReserveMad: round2(overview.stablecoinReserveMad),
       mode,
       message:
         mode === 'stablecoins_only'
@@ -2849,31 +2818,38 @@ export class InvestmentService {
       notes?: string;
     }
   ) {
-    const amountMad = Math.round((Number(payload.amountMad) || 0) * 100) / 100;
-    if (amountMad <= 0) {
-      throw new Error('Please enter a valid transfer amount greater than 0 MAD.');
-    }
-
+    const amountMad = this.parsePositiveAmount(payload.amountMad, 'Transfer amount');
+    const cleanNotes = (payload.notes || '').trim().slice(0, 300);
     const direction = payload.direction === 'withdrawal' ? 'withdrawal' : 'deposit';
+
     if (direction === 'deposit') {
-      return await this.fundInvestmentWallet(userId, {
+      const funded = await this.fundInvestmentWallet(userId, {
         sourceWalletId: payload.bankWalletId,
         destinationWalletId: payload.investmentWalletId,
         amountMad,
-        notes: payload.notes || 'Capital Deposit to Binance / Investment Wallet',
+        notes: cleanNotes || 'Capital Deposit to Brokerage / Investment Wallet',
       });
+      return {
+        success: true,
+        direction: 'deposit' as const,
+        amountMad,
+        transaction: funded.transaction,
+        bankWallet: funded.sourceWallet,
+        investmentWallet: funded.destinationWallet,
+        sourceWallet: funded.sourceWallet,
+        destinationWallet: funded.destinationWallet,
+      };
     }
 
     const allWallets = await walletRepository.findAllByUserId(userId);
     let invWallet = payload.investmentWalletId
-      ? allWallets.find((w) => w.id === payload.investmentWalletId)
-      : allWallets.find((w) => w.type === 'Investment' && w.name.toLowerCase().includes('binance')) ||
-        allWallets.find((w) => w.type === 'Investment');
+      ? await this.assertOwnedWallet(userId, payload.investmentWalletId, 'Investment wallet')
+      : allWallets.find((w) => w.type === 'Investment');
 
     if (!invWallet) {
       invWallet = await walletRepository.create({
         userId,
-        name: 'Binance Spot',
+        name: 'Brokerage Reserve',
         type: 'Investment',
         isMain: false,
         initialBalance: '0',
@@ -2881,7 +2857,7 @@ export class InvestmentService {
     }
 
     const bankWallet = payload.bankWalletId
-      ? allWallets.find((w) => w.id === payload.bankWalletId)
+      ? await this.assertOwnedWallet(userId, payload.bankWalletId, 'Bank or Cash wallet')
       : allWallets.find((w) => w.type === 'Bank' && w.isMain) ||
         allWallets.find((w) => w.type === 'Bank') ||
         allWallets.find((w) => w.type === 'Cash');
@@ -2894,21 +2870,22 @@ export class InvestmentService {
       throw new Error('Source Investment wallet and destination Bank wallet must be different.');
     }
 
-    const tx = await transactionRepository.create({
-      userId,
+    const tx = await transactionService.createTransaction(userId, {
       walletId: invWallet.id,
       destinationWalletId: bankWallet.id,
-      amount: amountMad.toFixed(2),
+      amount: amountMad,
       type: 'Transfer',
       category: '🔄 Transfer',
-      notes:
-        payload.notes ||
-        `Capital Withdrawal: ${invWallet.name} → ${bankWallet.name}`,
+      notes: cleanNotes || `Capital Withdrawal: ${invWallet.name} → ${bankWallet.name}`,
     });
 
     return {
       success: true,
+      direction: 'withdrawal' as const,
+      amountMad,
       transaction: tx,
+      bankWallet,
+      investmentWallet: invWallet,
       sourceWallet: invWallet,
       destinationWallet: bankWallet,
     };
@@ -2927,6 +2904,9 @@ export class InvestmentService {
       currency?: string;
       annualDividendPerShare?: number;
       targetWeightPercent?: number;
+      targetPrice?: number | null;
+      alertAbove?: number | null;
+      alertBelow?: number | null;
       convictionThesis?: string;
       isWatchlistOnly?: boolean;
       walletId?: string | null;
@@ -2935,63 +2915,159 @@ export class InvestmentService {
   ) {
     const rawInputTicker = (payload.ticker || '').trim().toUpperCase();
     const ticker = normalizeStockTicker(rawInputTicker) || rawInputTicker;
-    if (!ticker) throw new Error('Stock ticker is required (e.g. NVDA, AAPL, VOO, JPM, CAT)');
+    if (!ticker || !/^[A-Z0-9._-]{1,20}$/.test(ticker)) {
+      throw new Error('A valid stock ticker is required (e.g. NVDA, AAPL, VOO, ATW, JPM).');
+    }
+
+    let validatedWalletId: string | null = null;
+    if (payload.walletId !== undefined && payload.walletId !== null && payload.walletId !== '') {
+      const owned = await this.assertOwnedWallet(userId, payload.walletId, 'Wallet');
+      validatedWalletId = owned.id;
+    }
+
+    const shares = this.parseOptionalNonNegativeNumber(payload.shares ?? 0, 'Shares') ?? 0;
+    const explicitCurrentPrice = this.parseOptionalNonNegativeNumber(
+      payload.currentPrice,
+      'Current price'
+    );
+    const explicitAvgCost = this.parseOptionalNonNegativeNumber(
+      payload.avgCostPerShare,
+      'Average cost'
+    );
+    const explicitDiv = this.parseOptionalNonNegativeNumber(
+      payload.annualDividendPerShare,
+      'Annual dividend per share'
+    );
+    const targetWeight =
+      this.parseOptionalNonNegativeNumber(payload.targetWeightPercent ?? 0, 'Target weight') ?? 0;
+    if (targetWeight > 100) {
+      throw new Error('Target weight cannot exceed 100%.');
+    }
+    const targetPrice = this.parseOptionalNonNegativeNumber(payload.targetPrice, 'Target buy price');
+    const alertAbove = this.parseOptionalNonNegativeNumber(payload.alertAbove, 'Take-profit level');
+    const alertBelow = this.parseOptionalNonNegativeNumber(payload.alertBelow, 'Stop-loss level');
 
     const catalogItem = CURATED_STOCK_CATALOG.find((c) => c.ticker === ticker);
     const liveMap = await this.fetchLiveStockQuotes([ticker]);
     const live = liveMap[ticker];
+    const isTrueLive = Boolean(live?.price && quoteCache[ticker]?.source === 'yahoo_live');
     const rates = await this.getExchangeRates();
 
     const companyName = resolveCanonicalCompanyName(
       ticker,
-      payload.companyName || live?.companyName || catalogItem?.companyName || ticker
+      (payload.companyName || '').trim().slice(0, 120) ||
+        live?.companyName ||
+        catalogItem?.companyName ||
+        ticker
     );
-    const market = payload.market || catalogItem?.market || 'US';
+
+    const requestedMarket = payload.market || catalogItem?.market || 'US';
+    if (!ALLOWED_MARKETS.has(requestedMarket)) {
+      throw new Error('Unsupported market type.');
+    }
+    const market = requestedMarket;
+
     const sector = resolveStockSectorCategory({
       ticker,
       existingSector: payload.sector || catalogItem?.sector,
       companyName,
       market,
     });
+
     const currency = (
       payload.currency ||
       live?.currency ||
       catalogItem?.currency ||
       (market === 'BVC' ? 'MAD' : 'USD')
-    ).toUpperCase();
+    )
+      .trim()
+      .toUpperCase();
+    if (!ALLOWED_CURRENCIES.has(currency)) {
+      throw new Error('Unsupported currency. Use USD, MAD, or EUR.');
+    }
 
-    const shares = Math.max(0, Number(payload.shares ?? 0));
-    const spotPrice =
-      live?.price ||
-      catalogItem?.price ||
-      Number(payload.currentPrice || payload.avgCostPerShare || 0);
-    const avgCost = Number(payload.avgCostPerShare ?? spotPrice) || spotPrice;
+    // Prefer an explicit user-entered manual price over static catalog fallback quotes
+    let spotPrice = 0;
+    let dataSource: 'yahoo_live' | 'manual' | 'catalog_reference' = 'manual';
+    if (explicitCurrentPrice !== null && explicitCurrentPrice > 0) {
+      spotPrice = explicitCurrentPrice;
+      dataSource = 'manual';
+    } else if (isTrueLive && live && live.price > 0) {
+      spotPrice = live.price;
+      dataSource = 'yahoo_live';
+    } else if (catalogItem?.price) {
+      spotPrice = catalogItem.price;
+      dataSource = 'catalog_reference';
+    } else if (explicitAvgCost !== null && explicitAvgCost > 0) {
+      spotPrice = explicitAvgCost;
+      dataSource = 'manual';
+    }
+
+    const avgCost = explicitAvgCost !== null ? explicitAvgCost : spotPrice;
     const divPerShare =
-      payload.annualDividendPerShare !== undefined
-        ? Number(payload.annualDividendPerShare)
-        : catalogItem?.annualDividendPerShare || 0;
+      explicitDiv !== null ? explicitDiv : catalogItem?.annualDividendPerShare || 0;
     const isWatchlistOnly = Boolean(payload.isWatchlistOnly) || shares <= 0;
+    const cleanThesis =
+      payload.convictionThesis !== undefined
+        ? (payload.convictionThesis || '').trim().slice(0, 1000) || null
+        : catalogItem?.thesis || null;
 
     const existing = await investmentRepository.findPositionByTicker(ticker, userId);
 
     if (existing) {
       if (isWatchlistOnly) {
+        const patch: Record<string, any> = {};
+        if (payload.targetPrice !== undefined)
+          patch.targetPrice = targetPrice !== null ? targetPrice.toString() : null;
+        if (payload.alertAbove !== undefined)
+          patch.alertAbove = alertAbove !== null ? alertAbove.toString() : null;
+        if (payload.alertBelow !== undefined)
+          patch.alertBelow = alertBelow !== null ? alertBelow.toString() : null;
+        if (payload.convictionThesis !== undefined) patch.convictionThesis = cleanThesis;
+        if (payload.walletId !== undefined) patch.walletId = validatedWalletId;
+        if (explicitCurrentPrice !== null && explicitCurrentPrice > 0) {
+          patch.currentPrice = explicitCurrentPrice.toString();
+          patch.dataSource = 'manual';
+          patch.priceUpdatedAt = new Date();
+        }
+        if (Object.keys(patch).length > 0) {
+          return await investmentRepository.updatePosition(existing.id, userId, patch);
+        }
         return existing;
       }
+
+      if (
+        payload.targetPrice !== undefined ||
+        payload.alertAbove !== undefined ||
+        payload.alertBelow !== undefined ||
+        payload.targetWeightPercent !== undefined
+      ) {
+        const levelPatch: Record<string, any> = {};
+        if (payload.targetPrice !== undefined)
+          levelPatch.targetPrice = targetPrice !== null ? targetPrice.toString() : null;
+        if (payload.alertAbove !== undefined)
+          levelPatch.alertAbove = alertAbove !== null ? alertAbove.toString() : null;
+        if (payload.alertBelow !== undefined)
+          levelPatch.alertBelow = alertBelow !== null ? alertBelow.toString() : null;
+        if (payload.targetWeightPercent !== undefined)
+          levelPatch.targetWeightPercent = targetWeight.toString();
+        await investmentRepository.updatePosition(existing.id, userId, levelPatch);
+      }
+
       return await this.executeOrder(userId, {
         positionId: existing.id,
         action: 'BUY',
         shares,
         pricePerShare: avgCost,
-        walletId: payload.walletId || existing.walletId || null,
-        syncWithWallet: Boolean(payload.syncWithWallet && payload.walletId),
-        notes: payload.convictionThesis || 'Added shares to position',
+        walletId: validatedWalletId || existing.walletId || null,
+        syncWithWallet: Boolean(payload.syncWithWallet && (validatedWalletId || existing.walletId)),
+        notes: cleanThesis || 'Added shares to position',
       });
     }
 
     const createdPosition = await investmentRepository.createPosition({
       userId,
-      walletId: payload.walletId || null,
+      walletId: validatedWalletId,
       ticker,
       companyName,
       market,
@@ -3001,36 +3077,37 @@ export class InvestmentService {
       currentPrice: spotPrice.toString(),
       currency,
       annualDividendPerShare: divPerShare.toString(),
-      targetWeightPercent: String(payload.targetWeightPercent ?? 0),
-      convictionThesis: payload.convictionThesis || catalogItem?.thesis || null,
+      targetWeightPercent: targetWeight.toString(),
+      targetPrice: targetPrice !== null ? targetPrice.toString() : null,
+      alertAbove: alertAbove !== null ? alertAbove.toString() : null,
+      alertBelow: alertBelow !== null ? alertBelow.toString() : null,
+      dataSource,
+      priceUpdatedAt: new Date(),
+      convictionThesis: cleanThesis,
       isWatchlistOnly,
     });
 
     if (!isWatchlistOnly && shares > 0 && avgCost > 0) {
       const totalNative = shares * avgCost;
       const fxRate = this.rateForCurrency(currency, rates);
-      const totalMad = totalNative * fxRate;
+      const totalMad = round2(totalNative * fxRate);
 
       let linkedTransactionId: string | null = null;
-      if (payload.syncWithWallet && payload.walletId) {
-        const wallet = await walletRepository.findById(payload.walletId, userId);
-        if (wallet && totalMad > 0) {
-          const tx = await transactionRepository.create({
-            userId,
-            walletId: wallet.id,
-            amount: totalMad.toFixed(2),
-            type: 'Expense',
-            category: '📈 Investments',
-            notes: `Stock Buy: ${shares} sh of ${ticker} (${companyName}) @ ${avgCost.toFixed(2)} ${currency}`,
-          });
-          linkedTransactionId = tx.id;
-        }
+      if (payload.syncWithWallet && validatedWalletId && totalMad > 0) {
+        const tx = await transactionService.createTransaction(userId, {
+          walletId: validatedWalletId,
+          amount: totalMad,
+          type: 'Expense',
+          category: '📈 Investments',
+          notes: `Stock Buy: ${Number(shares.toFixed(4))} sh of ${ticker} (${companyName}) @ ${avgCost.toFixed(2)} ${currency}`,
+        });
+        linkedTransactionId = tx.id;
       }
 
       await investmentRepository.createOrder({
         userId,
         positionId: createdPosition.id,
-        walletId: payload.walletId || null,
+        walletId: validatedWalletId,
         linkedTransactionId,
         action: 'BUY',
         shares: shares.toString(),
@@ -3038,6 +3115,9 @@ export class InvestmentService {
         totalNativeAmount: totalNative.toFixed(2),
         totalMadAmount: totalMad.toFixed(2),
         exchangeRateUsed: fxRate.toFixed(4),
+        feeNative: '0',
+        taxNative: '0',
+        accountSource: 'manual',
         realizedPnlMad: '0',
         notes: `Initial position in ${ticker}`,
       });
@@ -3059,40 +3139,104 @@ export class InvestmentService {
       currency?: string;
       annualDividendPerShare?: number;
       targetWeightPercent?: number;
+      targetPrice?: number | null;
+      alertAbove?: number | null;
+      alertBelow?: number | null;
       convictionThesis?: string | null;
       walletId?: string | null;
       isWatchlistOnly?: boolean;
     }
   ) {
+    if (!UUID_PATTERN.test(positionId)) {
+      throw new Error('Invalid position ID.');
+    }
     const existing = await investmentRepository.findPositionById(positionId, userId);
     if (!existing) throw new Error('Stock position not found');
 
     const updateData: Record<string, any> = {};
-    if (payload.companyName !== undefined) updateData.companyName = payload.companyName.trim();
-    if (payload.market !== undefined) updateData.market = payload.market;
-    if (payload.sector !== undefined) updateData.sector = payload.sector;
-    if (payload.shares !== undefined) {
-      updateData.shares = String(Math.max(0, Number(payload.shares)));
-      updateData.isWatchlistOnly = Number(payload.shares) <= 0;
+    if (payload.companyName !== undefined) {
+      updateData.companyName = payload.companyName.trim().slice(0, 120) || existing.ticker;
     }
-    if (payload.avgCostPerShare !== undefined)
-      updateData.avgCostPerShare = String(Math.max(0, Number(payload.avgCostPerShare)));
-    if (payload.currentPrice !== undefined)
-      updateData.currentPrice = String(Math.max(0, Number(payload.currentPrice)));
-    if (payload.currency !== undefined) updateData.currency = payload.currency.toUpperCase();
-    if (payload.annualDividendPerShare !== undefined)
-      updateData.annualDividendPerShare = String(Math.max(0, Number(payload.annualDividendPerShare)));
-    if (payload.targetWeightPercent !== undefined)
-      updateData.targetWeightPercent = String(Math.max(0, Number(payload.targetWeightPercent)));
-    if (payload.convictionThesis !== undefined) updateData.convictionThesis = payload.convictionThesis;
-    if (payload.walletId !== undefined) updateData.walletId = payload.walletId;
-    if (payload.isWatchlistOnly !== undefined)
+    if (payload.market !== undefined) {
+      if (!ALLOWED_MARKETS.has(payload.market)) throw new Error('Unsupported market type.');
+      updateData.market = payload.market;
+    }
+    if (payload.sector !== undefined) updateData.sector = payload.sector.trim().slice(0, 80);
+    if (payload.shares !== undefined) {
+      const shares = this.parseOptionalNonNegativeNumber(payload.shares, 'Shares') ?? 0;
+      updateData.shares = String(shares);
+      updateData.isWatchlistOnly = shares <= 0;
+    }
+    if (payload.avgCostPerShare !== undefined) {
+      const avgCost =
+        this.parseOptionalNonNegativeNumber(payload.avgCostPerShare, 'Average cost') ?? 0;
+      updateData.avgCostPerShare = String(avgCost);
+    }
+    if (payload.currentPrice !== undefined) {
+      const price =
+        this.parseOptionalNonNegativeNumber(payload.currentPrice, 'Current price') ?? 0;
+      updateData.currentPrice = String(price);
+      updateData.dataSource = 'manual';
+      updateData.priceUpdatedAt = new Date();
+    }
+    if (payload.currency !== undefined) {
+      const cur = payload.currency.trim().toUpperCase();
+      if (!ALLOWED_CURRENCIES.has(cur)) throw new Error('Unsupported currency. Use USD, MAD, or EUR.');
+      updateData.currency = cur;
+    }
+    if (payload.annualDividendPerShare !== undefined) {
+      const div =
+        this.parseOptionalNonNegativeNumber(
+          payload.annualDividendPerShare,
+          'Annual dividend per share'
+        ) ?? 0;
+      updateData.annualDividendPerShare = String(div);
+    }
+    if (payload.targetWeightPercent !== undefined) {
+      const w =
+        this.parseOptionalNonNegativeNumber(payload.targetWeightPercent, 'Target weight') ?? 0;
+      if (w > 100) throw new Error('Target weight cannot exceed 100%.');
+      updateData.targetWeightPercent = String(w);
+    }
+    if (payload.targetPrice !== undefined) {
+      const tp = this.parseOptionalNonNegativeNumber(payload.targetPrice, 'Target buy price');
+      updateData.targetPrice = tp !== null ? String(tp) : null;
+    }
+    if (payload.alertAbove !== undefined) {
+      const aa = this.parseOptionalNonNegativeNumber(payload.alertAbove, 'Take-profit level');
+      updateData.alertAbove = aa !== null ? String(aa) : null;
+    }
+    if (payload.alertBelow !== undefined) {
+      const ab = this.parseOptionalNonNegativeNumber(payload.alertBelow, 'Stop-loss level');
+      updateData.alertBelow = ab !== null ? String(ab) : null;
+    }
+    if (payload.convictionThesis !== undefined) {
+      updateData.convictionThesis =
+        payload.convictionThesis === null
+          ? null
+          : payload.convictionThesis.trim().slice(0, 1000) || null;
+    }
+    if (payload.walletId !== undefined) {
+      if (payload.walletId === null || payload.walletId === '') {
+        updateData.walletId = null;
+      } else {
+        const owned = await this.assertOwnedWallet(userId, payload.walletId, 'Wallet');
+        updateData.walletId = owned.id;
+      }
+    }
+    if (payload.isWatchlistOnly !== undefined) {
       updateData.isWatchlistOnly = Boolean(payload.isWatchlistOnly);
+    }
 
     return await investmentRepository.updatePosition(positionId, userId, updateData);
   }
 
   async deleteStockPosition(userId: string, positionId: string) {
+    if (!UUID_PATTERN.test(positionId)) {
+      throw new Error('Invalid position ID.');
+    }
+    const existing = await investmentRepository.findPositionById(positionId, userId);
+    if (!existing) throw new Error('Stock position not found');
     await investmentRepository.deletePosition(positionId, userId);
     return { success: true };
   }
@@ -3106,29 +3250,68 @@ export class InvestmentService {
       shares?: number;
       pricePerShare?: number;
       totalNativeAmount?: number;
+      feeNative?: number;
+      taxNative?: number;
+      executedAt?: string | Date;
       walletId?: string | null;
       syncWithWallet?: boolean;
       notes?: string;
     }
   ) {
+    const action = payload.action;
+    if (action !== 'BUY' && action !== 'SELL' && action !== 'DIVIDEND') {
+      throw new Error('Order action must be BUY, SELL, or DIVIDEND.');
+    }
+
+    if (payload.positionId && !UUID_PATTERN.test(payload.positionId)) {
+      throw new Error('Invalid position ID.');
+    }
+
+    let explicitWalletId: string | null | undefined = undefined;
+    if (payload.walletId !== undefined) {
+      if (payload.walletId === null || payload.walletId === '') {
+        explicitWalletId = null;
+      } else {
+        const owned = await this.assertOwnedWallet(userId, payload.walletId, 'Wallet');
+        explicitWalletId = owned.id;
+      }
+    }
+
+    const feeNative = this.parseOptionalNonNegativeNumber(payload.feeNative ?? 0, 'Fee') ?? 0;
+    const taxNative = this.parseOptionalNonNegativeNumber(payload.taxNative ?? 0, 'Tax') ?? 0;
+
+    let executedAt = new Date();
+    if (payload.executedAt !== undefined && payload.executedAt !== null && payload.executedAt !== '') {
+      const parsed = new Date(payload.executedAt);
+      const yr = parsed.getUTCFullYear();
+      if (Number.isNaN(parsed.getTime()) || yr < 1970 || yr > 2100) {
+        throw new Error('Please provide a valid execution date.');
+      }
+      executedAt = parsed;
+    }
+
+    const cleanNotes =
+      payload.notes !== undefined ? (payload.notes || '').trim().slice(0, 500) || null : null;
+
     let position = payload.positionId
       ? await investmentRepository.findPositionById(payload.positionId, userId)
       : null;
 
     if (!position && payload.ticker) {
-      position = await investmentRepository.findPositionByTicker(payload.ticker, userId);
+      const cleanTicker = normalizeStockTicker(payload.ticker) || payload.ticker.trim().toUpperCase();
+      position = await investmentRepository.findPositionByTicker(cleanTicker, userId);
     }
 
-    if (!position && payload.ticker && payload.action === 'BUY') {
+    if (!position && payload.ticker && action === 'BUY') {
       const created = await this.upsertStockPosition(userId, {
         ticker: payload.ticker,
-        shares: payload.shares || 0,
-        avgCostPerShare: payload.pricePerShare,
-        walletId: payload.walletId,
-        syncWithWallet: payload.syncWithWallet,
-        convictionThesis: payload.notes,
+        shares: 0,
+        currentPrice: payload.pricePerShare,
+        walletId: explicitWalletId ?? null,
+        syncWithWallet: false,
+        isWatchlistOnly: true,
       });
-      return { success: true, position: created };
+      position = await investmentRepository.findPositionById((created as any).id, userId);
     }
 
     if (!position) {
@@ -3141,14 +3324,15 @@ export class InvestmentService {
 
     const currentShares = parseFloat(position.shares || '0') || 0;
     const currentAvgCost = parseFloat(position.avgCostPerShare || '0') || 0;
-    const action = payload.action;
 
-    let shares = Math.max(0, Number(payload.shares || 0));
-    let pricePerShare = Math.max(
-      0,
-      Number(payload.pricePerShare || position.currentPrice || currentAvgCost || 0)
-    );
-    let totalNativeAmount = Math.max(0, Number(payload.totalNativeAmount || 0));
+    let shares = this.parseOptionalNonNegativeNumber(payload.shares ?? 0, 'Shares') ?? 0;
+    let pricePerShare =
+      this.parseOptionalNonNegativeNumber(
+        payload.pricePerShare ?? position.currentPrice ?? currentAvgCost ?? 0,
+        'Price per share'
+      ) ?? 0;
+    let totalNativeAmount =
+      this.parseOptionalNonNegativeNumber(payload.totalNativeAmount ?? 0, 'Total amount') ?? 0;
 
     if (action === 'BUY' || action === 'SELL') {
       if (shares <= 0 && totalNativeAmount > 0 && pricePerShare > 0) {
@@ -3172,9 +3356,15 @@ export class InvestmentService {
       pricePerShare = currentShares > 0 ? totalNativeAmount / currentShares : 0;
     }
 
-    const totalMadAmount = totalNativeAmount * fxRate;
-    const targetWalletId = payload.walletId !== undefined ? payload.walletId : position.walletId;
+    const totalMadAmount = round2(totalNativeAmount * fxRate);
+    const feeAndTaxMad = (feeNative + taxNative) * fxRate;
+    const targetWalletId =
+      explicitWalletId !== undefined ? explicitWalletId : position.walletId || null;
     const shouldSyncWallet = payload.syncWithWallet !== false && Boolean(targetWalletId);
+
+    // Avoid overwriting today's quote when logging a backdated historical order (>24h old)
+    const isRecentExecution = Date.now() - executedAt.getTime() < 24 * 60 * 60 * 1000;
+    const storedPrice = parseFloat(position.currentPrice || '0') || 0;
 
     let realizedPnlMad = 0;
     let linkedTransactionId: string | null = null;
@@ -3186,29 +3376,30 @@ export class InvestmentService {
           ? (currentShares * currentAvgCost + shares * pricePerShare) / newShares
           : pricePerShare;
 
-      await investmentRepository.updatePosition(position.id, userId, {
+      const posPatch: Record<string, any> = {
         shares: newShares.toString(),
         avgCostPerShare: newAvgCost.toFixed(4),
-        currentPrice: pricePerShare.toFixed(2),
         isWatchlistOnly: false,
         walletId: targetWalletId || position.walletId,
-      });
+      };
+      if (isRecentExecution || storedPrice <= 0) {
+        posPatch.currentPrice = pricePerShare.toFixed(4);
+      }
+      await investmentRepository.updatePosition(position.id, userId, posPatch);
 
-      if (shouldSyncWallet && targetWalletId) {
-        const wallet = await walletRepository.findById(targetWalletId, userId);
-        if (wallet) {
-          const tx = await transactionRepository.create({
-            userId,
-            walletId: wallet.id,
-            amount: totalMadAmount.toFixed(2),
-            type: 'Expense',
-            category: '📈 Investments',
-            notes:
-              payload.notes ||
-              `Bought ${Number(shares.toFixed(4))} ${position.ticker} @ ${pricePerShare.toFixed(2)} ${currency}`,
-          });
-          linkedTransactionId = tx.id;
-        }
+      const cashOutflowMad = round2(totalMadAmount + feeAndTaxMad);
+      if (shouldSyncWallet && targetWalletId && cashOutflowMad > 0) {
+        const tx = await transactionService.createTransaction(userId, {
+          walletId: targetWalletId,
+          amount: cashOutflowMad,
+          type: 'Expense',
+          category: '📈 Investments',
+          transaction_date: executedAt.toISOString(),
+          notes:
+            cleanNotes ||
+            `Bought ${Number(shares.toFixed(4))} ${position.ticker} @ ${pricePerShare.toFixed(2)} ${currency}`,
+        });
+        linkedTransactionId = tx.id;
       }
     } else if (action === 'SELL') {
       if (shares > currentShares + 0.0001) {
@@ -3218,64 +3409,66 @@ export class InvestmentService {
       }
 
       const realizedNative = (pricePerShare - currentAvgCost) * shares;
-      realizedPnlMad = realizedNative * fxRate;
+      realizedPnlMad = round2(realizedNative * fxRate - feeAndTaxMad);
       const remainingShares = Math.max(0, currentShares - shares);
 
-      await investmentRepository.updatePosition(position.id, userId, {
+      const posPatch: Record<string, any> = {
         shares: remainingShares.toString(),
-        currentPrice: pricePerShare.toFixed(2),
         isWatchlistOnly: remainingShares <= 0.00001,
-      });
+      };
+      if (isRecentExecution || storedPrice <= 0) {
+        posPatch.currentPrice = pricePerShare.toFixed(4);
+      }
+      await investmentRepository.updatePosition(position.id, userId, posPatch);
 
-      if (shouldSyncWallet && targetWalletId) {
-        const wallet = await walletRepository.findById(targetWalletId, userId);
-        if (wallet) {
-          const pnlSign = realizedPnlMad >= 0 ? '+' : '';
-          const tx = await transactionRepository.create({
-            userId,
-            walletId: wallet.id,
-            amount: totalMadAmount.toFixed(2),
-            type: 'Income',
-            category: 'Investment Returns & Capital Gains',
-            notes:
-              payload.notes ||
-              `Sold ${Number(shares.toFixed(4))} ${position.ticker} @ ${pricePerShare.toFixed(2)} ${currency} (${pnlSign}${realizedPnlMad.toFixed(0)} MAD P&L)`,
-          });
-          linkedTransactionId = tx.id;
-        }
+      const cashInflowMad = round2(Math.max(0, totalMadAmount - feeAndTaxMad));
+      if (shouldSyncWallet && targetWalletId && cashInflowMad > 0) {
+        const pnlSign = realizedPnlMad >= 0 ? '+' : '';
+        const tx = await transactionService.createTransaction(userId, {
+          walletId: targetWalletId,
+          amount: cashInflowMad,
+          type: 'Income',
+          category: 'Investment Returns & Capital Gains',
+          transaction_date: executedAt.toISOString(),
+          notes:
+            cleanNotes ||
+            `Sold ${Number(shares.toFixed(4))} ${position.ticker} @ ${pricePerShare.toFixed(2)} ${currency} (${pnlSign}${realizedPnlMad.toFixed(0)} MAD net P&L)`,
+        });
+        linkedTransactionId = tx.id;
       }
     } else if (action === 'DIVIDEND') {
-      if (shouldSyncWallet && targetWalletId) {
-        const wallet = await walletRepository.findById(targetWalletId, userId);
-        if (wallet) {
-          const tx = await transactionRepository.create({
-            userId,
-            walletId: wallet.id,
-            amount: totalMadAmount.toFixed(2),
-            type: 'Income',
-            category: '📈 Investment Returns / Dividends',
-            notes:
-              payload.notes ||
-              `Cash Dividend from ${position.ticker} (${position.companyName})`,
-          });
-          linkedTransactionId = tx.id;
-        }
+      const cashInflowMad = round2(Math.max(0, totalMadAmount - feeAndTaxMad));
+      if (shouldSyncWallet && targetWalletId && cashInflowMad > 0) {
+        const tx = await transactionService.createTransaction(userId, {
+          walletId: targetWalletId,
+          amount: cashInflowMad,
+          type: 'Income',
+          category: '📈 Investment Returns / Dividends',
+          transaction_date: executedAt.toISOString(),
+          notes:
+            cleanNotes || `Cash Dividend from ${position.ticker} (${position.companyName})`,
+        });
+        linkedTransactionId = tx.id;
       }
     }
 
     const order = await investmentRepository.createOrder({
       userId,
       positionId: position.id,
-      walletId: targetWalletId || null,
+      walletId: targetWalletId,
       linkedTransactionId,
       action,
       shares: shares.toFixed(4),
-      pricePerShare: pricePerShare.toFixed(2),
+      pricePerShare: pricePerShare.toFixed(4),
       totalNativeAmount: totalNativeAmount.toFixed(2),
       totalMadAmount: totalMadAmount.toFixed(2),
       exchangeRateUsed: fxRate.toFixed(4),
+      feeNative: feeNative.toFixed(4),
+      taxNative: taxNative.toFixed(4),
+      accountSource: 'manual',
       realizedPnlMad: realizedPnlMad.toFixed(2),
-      notes: payload.notes || null,
+      notes: cleanNotes,
+      executedAt,
     });
 
     return {
@@ -3286,18 +3479,40 @@ export class InvestmentService {
   }
 
   async deleteOrder(userId: string, orderId: string) {
+    if (!UUID_PATTERN.test(orderId)) {
+      throw new Error('Invalid order ID.');
+    }
     const order = await investmentRepository.findOrderById(orderId, userId);
     if (!order) throw new Error('Order not found');
 
     if (order.linkedTransactionId) {
       try {
-        await transactionRepository.deleteByIdAndUserId(order.linkedTransactionId, userId);
+        await transactionService.deleteTransaction(userId, order.linkedTransactionId);
       } catch {
-        // Ignore if already deleted
+        // Ignore if linked transaction was already deleted manually
       }
     }
 
     await investmentRepository.deleteOrder(orderId, userId);
+
+    // Replay remaining orders chronologically so position shares and avg cost remain accurate
+    if (order.positionId && (order.action === 'BUY' || order.action === 'SELL')) {
+      const remaining = await investmentRepository.findOrdersByPositionId(order.positionId, userId);
+      const replayed = replayPositionFromOrders(
+        remaining.map((r) => ({
+          action: r.action,
+          shares: parseFloat(r.shares || '0') || 0,
+          pricePerShare: parseFloat(r.pricePerShare || '0') || 0,
+          executedAt: r.executedAt,
+        }))
+      );
+      await investmentRepository.updatePosition(order.positionId, userId, {
+        shares: String(replayed.shares),
+        avgCostPerShare: replayed.avgCostPerShare.toFixed(4),
+        isWatchlistOnly: replayed.isWatchlistOnly,
+      });
+    }
+
     return { success: true };
   }
 
@@ -3313,24 +3528,42 @@ export class InvestmentService {
       throw new Error('No stock allocations provided.');
     }
 
+    let batchWalletId: string | null = null;
+    if (payload.walletId) {
+      const owned = await this.assertOwnedWallet(userId, payload.walletId, 'Wallet');
+      batchWalletId = owned.id;
+    }
+
     const rates = await this.getExchangeRates();
     const results = [];
 
-    for (const item of payload.allocations) {
+    for (const item of payload.allocations.slice(0, 50)) {
       const amountMad = Number(item.amountMad || 0);
-      if (!item.positionId || amountMad <= 0) continue;
+      if (
+        !item.positionId ||
+        !UUID_PATTERN.test(item.positionId) ||
+        !Number.isFinite(amountMad) ||
+        amountMad <= 0
+      ) {
+        continue;
+      }
 
       const position = await investmentRepository.findPositionById(item.positionId, userId);
       if (!position) continue;
 
       const fxRate = this.rateForCurrency(position.currency || 'USD', rates);
       const nativeAmount = amountMad / fxRate;
-      const liveMap = await this.fetchLiveStockQuotes([position.ticker]);
+      const ticker = position.ticker.toUpperCase();
+      const liveMap = await this.fetchLiveStockQuotes([ticker]);
+      const isTrueLive = Boolean(liveMap[ticker]?.price && quoteCache[ticker]?.source === 'yahoo_live');
       const pricePerShare =
-        liveMap[position.ticker.toUpperCase()]?.price ||
+        (isTrueLive ? liveMap[ticker]?.price : 0) ||
         parseFloat(position.currentPrice || '0') ||
         parseFloat(position.avgCostPerShare || '0') ||
-        100;
+        liveMap[ticker]?.price ||
+        0;
+
+      if (pricePerShare <= 0) continue;
 
       const shares = nativeAmount / pricePerShare;
 
@@ -3340,7 +3573,7 @@ export class InvestmentService {
         shares,
         pricePerShare,
         totalNativeAmount: nativeAmount,
-        walletId: payload.walletId || position.walletId || null,
+        walletId: batchWalletId || position.walletId || null,
         syncWithWallet: payload.syncWithWallet,
         notes: `Payday Portfolio Allocation (${amountMad.toFixed(0)} MAD)`,
       });
@@ -3362,14 +3595,12 @@ export class InvestmentService {
       notes?: string;
     }
   ) {
-    const amountMad = Math.round((Number(payload.amountMad) || 0) * 100) / 100;
-    if (amountMad <= 0) {
-      throw new Error('Please enter a valid transfer amount greater than 0 MAD.');
-    }
+    const amountMad = this.parsePositiveAmount(payload.amountMad, 'Transfer amount');
+    const cleanNotes = (payload.notes || '').trim().slice(0, 300);
 
     const allWallets = await walletRepository.findAllByUserId(userId);
     const sourceWallet = payload.sourceWalletId
-      ? allWallets.find((w) => w.id === payload.sourceWalletId)
+      ? await this.assertOwnedWallet(userId, payload.sourceWalletId, 'Source wallet')
       : allWallets.find((w) => w.type === 'Bank' && w.isMain) ||
         allWallets.find((w) => w.type === 'Bank') ||
         allWallets.find((w) => w.type === 'Cash');
@@ -3379,7 +3610,7 @@ export class InvestmentService {
     }
 
     let destWallet = payload.destinationWalletId
-      ? allWallets.find((w) => w.id === payload.destinationWalletId)
+      ? await this.assertOwnedWallet(userId, payload.destinationWalletId, 'Investment wallet')
       : allWallets.find((w) => w.type === 'Investment');
 
     if (!destWallet) {
@@ -3396,21 +3627,19 @@ export class InvestmentService {
       throw new Error('Source wallet and Investment destination wallet must be different.');
     }
 
-    const tx = await transactionRepository.create({
-      userId,
+    const tx = await transactionService.createTransaction(userId, {
       walletId: sourceWallet.id,
       destinationWalletId: destWallet.id,
-      amount: amountMad.toFixed(2),
+      amount: amountMad,
       type: 'Transfer',
       category: '📈 Investments',
-      notes:
-        payload.notes ||
-        `Brokerage Reserve Funding: ${sourceWallet.name} → ${destWallet.name}`,
+      notes: cleanNotes || `Brokerage Reserve Funding: ${sourceWallet.name} → ${destWallet.name}`,
     });
 
     return {
       success: true,
       transaction: tx,
+      sourceWallet,
       destinationWallet: destWallet,
     };
   }
@@ -3443,10 +3672,18 @@ export class InvestmentService {
 
   async refreshMarketData(userId: string, symbols?: string[]) {
     const settings = await marketDataService.getUserInvestmentSettings(userId);
+    const validSymbols = Array.isArray(symbols)
+      ? Array.from(
+          new Set(
+            symbols
+              .filter((s): s is string => typeof s === 'string')
+              .map((s) => s.trim().toUpperCase())
+              .filter((s) => /^[A-Z0-9._-]{1,16}$/.test(s))
+          )
+        ).slice(0, 6)
+      : [];
     const targetSymbols =
-      Array.isArray(symbols) && symbols.length > 0
-        ? symbols.slice(0, 6)
-        : ['SPY', 'QQQ', 'NVDA', 'ORCL', 'JPM'];
+      validSymbols.length > 0 ? validSymbols : ['SPY', 'QQQ', 'NVDA', 'ORCL', 'JPM'];
     for (const sym of targetSymbols) {
       await marketDataService.getDailyBarsForSymbol(sym, {
         forceRefresh: true,

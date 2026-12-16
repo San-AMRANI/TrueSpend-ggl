@@ -8,6 +8,7 @@ import {
   marketDataSymbols,
   marketDataUsage,
   portfolioDailySnapshots,
+  stockPositions,
 } from '../../src/db/schema.js';
 import type {
   DailyOhlcvBar,
@@ -888,29 +889,47 @@ export class MarketDataService {
     const fx = curr === 'MAD' ? 1 : Number(payload.fxRateUsed) || usdToMadRate;
     const netMad = Number((net * fx).toFixed(2));
 
+    const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    let verifiedPositionId: string | null = null;
+    if (payload.positionId && typeof payload.positionId === 'string' && uuidPattern.test(payload.positionId)) {
+      const owned = await db
+        .select({ id: stockPositions.id })
+        .from(stockPositions)
+        .where(and(eq(stockPositions.id, payload.positionId), eq(stockPositions.userId, userId)))
+        .limit(1);
+      if (owned.length === 0) {
+        throw new Error('Selected stock position does not belong to your account.');
+      }
+      verifiedPositionId = owned[0].id;
+    }
+
+    const allowedStatuses: DividendEventRecord['status'][] = ['paid', 'confirmed', 'estimated', 'manual'];
+    const safeStatus: DividendEventRecord['status'] =
+      payload.status && allowedStatuses.includes(payload.status) ? payload.status : 'manual';
+
     const [inserted] = await db
       .insert(investmentDividendEvents)
       .values({
         userId,
-        positionId: payload.positionId || null,
+        positionId: verifiedPositionId,
         ticker,
-        companyName,
+        companyName: String(companyName).slice(0, 120),
         declarationDate: payload.declarationDate || null,
         exDividendDate: payload.exDividendDate || null,
         recordDate: payload.recordDate || null,
         paymentDate: payload.paymentDate || new Date().toISOString().slice(0, 10),
         dividendPerShare: String(dps),
         eligibleShares: String(shares),
-        currency: curr,
+        currency: ['USD', 'MAD', 'EUR'].includes(curr) ? curr : 'USD',
         grossAmount: String(gross),
         withholdingTax: String(tax),
         feeAmount: String(fee),
         netAmount: String(net),
         netAmountMad: String(netMad),
         fxRateUsed: String(fx),
-        status: payload.status || 'manual',
+        status: safeStatus,
         source: payload.source || 'manual_entry',
-        notes: payload.notes || null,
+        notes: payload.notes ? String(payload.notes).slice(0, 400) : null,
       })
       .returning();
 
@@ -1037,25 +1056,46 @@ export class MarketDataService {
     payload: Partial<InvestmentSettingsConfig>
   ): Promise<InvestmentSettingsConfig> {
     const current = await this.getUserInvestmentSettings(userId);
+    const allowedCurrencies = new Set(['MAD', 'USD', 'EUR']);
+    const nextCurrency =
+      typeof payload.reportingCurrency === 'string' &&
+      allowedCurrencies.has(payload.reportingCurrency.toUpperCase())
+        ? (payload.reportingCurrency.toUpperCase() as 'MAD' | 'USD' | 'EUR')
+        : current.reportingCurrency;
+    const nextRiskFree = Number(payload.riskFreeRatePercent);
+    const nextManualFx =
+      payload.manualUsdMadRate === null || payload.manualUsdMadRate === undefined
+        ? payload.manualUsdMadRate === null
+          ? null
+          : current.manualUsdMadRate
+        : Number.isFinite(Number(payload.manualUsdMadRate)) &&
+          Number(payload.manualUsdMadRate) >= 0.01 &&
+          Number(payload.manualUsdMadRate) <= 1000
+        ? Number(payload.manualUsdMadRate)
+        : current.manualUsdMadRate;
+    const nextBenchmarks = Array.isArray(payload.selectedBenchmarks)
+      ? payload.selectedBenchmarks
+          .filter((b): b is string => typeof b === 'string')
+          .map((b) => b.trim().toUpperCase())
+          .filter((b) => /^[A-Z0-9._^-]{1,16}$/.test(b))
+          .slice(0, 8)
+      : current.selectedBenchmarks;
     const merged: InvestmentSettingsConfig = {
-      reportingCurrency: payload.reportingCurrency || current.reportingCurrency,
-      selectedBenchmarks: Array.isArray(payload.selectedBenchmarks)
-        ? payload.selectedBenchmarks
-        : current.selectedBenchmarks,
+      reportingCurrency: nextCurrency,
+      selectedBenchmarks: nextBenchmarks.length > 0 ? nextBenchmarks : current.selectedBenchmarks,
       riskFreeRatePercent:
-        payload.riskFreeRatePercent !== undefined
-          ? Math.max(0, Math.min(20, Number(payload.riskFreeRatePercent)))
+        payload.riskFreeRatePercent !== undefined && Number.isFinite(nextRiskFree)
+          ? Math.max(0, Math.min(20, nextRiskFree))
           : current.riskFreeRatePercent,
-      manualUsdMadRate:
-        payload.manualUsdMadRate !== undefined ? payload.manualUsdMadRate : current.manualUsdMadRate,
+      manualUsdMadRate: nextManualFx,
       twelveDataDisplayApproved:
         payload.twelveDataDisplayApproved !== undefined
           ? Boolean(payload.twelveDataDisplayApproved)
           : current.twelveDataDisplayApproved,
       targetAllocations: Array.isArray(payload.targetAllocations)
-        ? payload.targetAllocations
+        ? payload.targetAllocations.slice(0, 30)
         : current.targetAllocations,
-      goals: Array.isArray(payload.goals) ? payload.goals : current.goals,
+      goals: Array.isArray(payload.goals) ? payload.goals.slice(0, 20) : current.goals,
     };
 
     try {
