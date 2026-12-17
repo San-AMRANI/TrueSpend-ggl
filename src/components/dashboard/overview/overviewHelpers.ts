@@ -7,11 +7,14 @@ import type { KPI, Payroll, Transaction } from '../../../types';
 export interface DisciplineStreakStats {
   streakDays: number;
   daysUnderIn30d: number;
+  activeExpenseDays: number;
+  hasMinimumActivity: boolean;
 }
 
 /**
  * Lightweight 30-day discipline counter used by Frame-1 Hero Band 1.
  * Avoids running macro 50/30/20 or full-history anomaly math on Frame 1.
+ * Prevents cold-start accounts with 0 logged expenses from showing a misleading "30d streak".
  */
 export function computeDailyDisciplineStreak(
   transactions: readonly Transaction[],
@@ -30,6 +33,16 @@ export function computeDailyDisciplineStreak(
     dailySpendMap.set(dayKey, (dailySpendMap.get(dayKey) || 0) + netExpenseOf(tx));
   }
 
+  const activeExpenseDays = dailySpendMap.size;
+  if (activeExpenseDays === 0) {
+    return {
+      streakDays: 0,
+      daysUnderIn30d: 0,
+      activeExpenseDays: 0,
+      hasMinimumActivity: false,
+    };
+  }
+
   let streakDays = 0;
   let daysUnderIn30d = 0;
   for (let i = 0; i < 30; i++) {
@@ -41,7 +54,12 @@ export function computeDailyDisciplineStreak(
     }
   }
 
-  return { streakDays, daysUnderIn30d };
+  return {
+    streakDays,
+    daysUnderIn30d,
+    activeExpenseDays,
+    hasMinimumActivity: true,
+  };
 }
 
 export interface MacroBenchmarkStats {

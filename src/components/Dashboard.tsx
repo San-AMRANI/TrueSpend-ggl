@@ -12,6 +12,8 @@ import {
   getTabRequiredFeature,
   isTabAvailableForUser,
 } from '../lib/entitlements';
+import { getApiUrl } from '../lib/capacitorBridge';
+import type { ParsedQuickLog } from '../lib/quickLogParser';
 import type { DashboardTab, WalletsWorkbenchSection } from '../types';
 
 const TactileSmartCalculator = lazy(() =>
@@ -783,7 +785,56 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
             goals={goals}
             subscriptions={subscriptions}
             wishlistItems={wishlistItems}
+            contexts={contexts}
             investmentsData={investmentsData}
+            onQuickLogTransaction={async (parsed: ParsedQuickLog) => {
+              if (!token) return;
+              const targetWalletId =
+                parsed.walletId ||
+                kpis?.accounts?.find((w) => w.isMain)?.id ||
+                kpis?.accounts?.[0]?.id;
+              if (!targetWalletId) {
+                setToast({
+                  message: 'Create a wallet first to log transactions.',
+                  type: 'error',
+                });
+                return;
+              }
+              try {
+                const res = await fetch(getApiUrl('/api/transactions'), {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${token}`,
+                  },
+                  body: JSON.stringify({
+                    amount: parsed.amountMad,
+                    nativeAmount: parsed.amount,
+                    currency: parsed.currency,
+                    type: parsed.type,
+                    walletId: targetWalletId,
+                    category: parsed.category,
+                    notes: parsed.notes,
+                    transaction_date: new Date().toISOString().slice(0, 10),
+                    contextId: parsed.contextId || null,
+                  }),
+                });
+                if (!res.ok) {
+                  const errBody = await res.json().catch(() => ({}));
+                  throw new Error(errBody?.error || 'Failed to log transaction');
+                }
+                await fetchData();
+                setToast({
+                  message: `Logged ${parsed.type}: ${parsed.amount.toFixed(2)} ${parsed.currency} (${parsed.notes})`,
+                  type: 'success',
+                });
+              } catch (err: any) {
+                setToast({
+                  message: err?.message || 'Quick log failed. Please try again.',
+                  type: 'error',
+                });
+              }
+            }}
           />
         </Suspense>
       )}

@@ -1,4 +1,4 @@
-import { Capacitor } from '@capacitor/core';
+import { Capacitor, registerPlugin } from '@capacitor/core';
 import { App as CapApp } from '@capacitor/app';
 import { StatusBar, Style } from '@capacitor/status-bar';
 import { SplashScreen } from '@capacitor/splash-screen';
@@ -6,7 +6,26 @@ import { Haptics, ImpactStyle } from '@capacitor/haptics';
 import { flushOfflineOutbox } from './offlineOutbox';
 import { getApiAccessToken } from '../services/api/apiClient';
 
+interface TrueSpendSecurityPlugin {
+  getSecurityStatus(): Promise<{
+    screenPrivacyEnabled: boolean;
+    biometricLockEnabled: boolean;
+    deviceSecure: boolean;
+    apiLevel: number;
+  }>;
+  setScreenPrivacy(options: { enabled: boolean }): Promise<{ enabled: boolean }>;
+  setBiometricLockEnabled(options: { enabled: boolean }): Promise<{ enabled: boolean }>;
+  authenticateBiometric(options?: { title?: string; subtitle?: string }): Promise<{
+    authenticated: boolean;
+    reason?: string;
+  }>;
+}
+
+const TrueSpendSecurity = registerPlugin<TrueSpendSecurityPlugin>('TrueSpendSecurity');
+
 const STORAGE_KEY_API_BASE = 'truespend_capacitor_api_base_url';
+const STORAGE_KEY_SCREEN_PRIVACY = 'truespend_native_screen_privacy';
+const STORAGE_KEY_BIOMETRIC_LOCK = 'truespend_native_biometric_lock';
 const DEFAULT_CLOUD_API_URL =
   import.meta.env?.VITE_API_BASE_URL ||
   'https://true-spend-ggl.vercel.app';
@@ -116,6 +135,96 @@ export async function syncNativeStatusBar(isDark: boolean, bgColor?: string) {
   } catch {}
 }
 
+export interface NativeSecurityPrefs {
+  screenPrivacyEnabled: boolean;
+  biometricLockEnabled: boolean;
+  deviceSecure: boolean;
+  nativeSupported: boolean;
+}
+
+export async function getNativeSecurityPrefs(): Promise<NativeSecurityPrefs> {
+  const localPrivacy = (() => {
+    try {
+      return localStorage.getItem(STORAGE_KEY_SCREEN_PRIVACY) === 'true';
+    } catch {
+      return false;
+    }
+  })();
+  const localBiometric = (() => {
+    try {
+      return localStorage.getItem(STORAGE_KEY_BIOMETRIC_LOCK) === 'true';
+    } catch {
+      return false;
+    }
+  })();
+
+  if (!isNativePlatform()) {
+    return {
+      screenPrivacyEnabled: localPrivacy,
+      biometricLockEnabled: localBiometric,
+      deviceSecure: false,
+      nativeSupported: false,
+    };
+  }
+
+  try {
+    const status = await TrueSpendSecurity.getSecurityStatus();
+    return {
+      screenPrivacyEnabled: Boolean(status?.screenPrivacyEnabled),
+      biometricLockEnabled: Boolean(status?.biometricLockEnabled),
+      deviceSecure: Boolean(status?.deviceSecure),
+      nativeSupported: true,
+    };
+  } catch {
+    return {
+      screenPrivacyEnabled: localPrivacy,
+      biometricLockEnabled: localBiometric,
+      deviceSecure: false,
+      nativeSupported: true,
+    };
+  }
+}
+
+export async function setNativeScreenPrivacy(enabled: boolean): Promise<boolean> {
+  try {
+    localStorage.setItem(STORAGE_KEY_SCREEN_PRIVACY, enabled ? 'true' : 'false');
+  } catch {}
+  if (!isNativePlatform()) return enabled;
+  try {
+    const res = await TrueSpendSecurity.setScreenPrivacy({ enabled });
+    return Boolean(res?.enabled);
+  } catch {
+    return enabled;
+  }
+}
+
+export async function setNativeBiometricLockEnabled(enabled: boolean): Promise<boolean> {
+  try {
+    localStorage.setItem(STORAGE_KEY_BIOMETRIC_LOCK, enabled ? 'true' : 'false');
+  } catch {}
+  if (!isNativePlatform()) return enabled;
+  try {
+    const res = await TrueSpendSecurity.setBiometricLockEnabled({ enabled });
+    return Boolean(res?.enabled);
+  } catch {
+    return enabled;
+  }
+}
+
+export async function promptNativeBiometricUnlock(
+  title = 'Unlock TrueSpend',
+  subtitle = 'Verify your identity to access your finances'
+): Promise<{ authenticated: boolean; reason?: string }> {
+  if (!isNativePlatform()) {
+    return { authenticated: false, reason: 'WEB_ENVIRONMENT' };
+  }
+  try {
+    return await TrueSpendSecurity.authenticateBiometric({ title, subtitle });
+  } catch (err: any) {
+    return { authenticated: false, reason: err?.message || 'BIOMETRIC_ERROR' };
+  }
+}
+
 let fetchInterceptorInstalled = false;
 
 /**
@@ -219,7 +328,31 @@ export async function initCapacitorBridge(): Promise<void> {
   } catch {}
 
   try {
+    const prefs = await getNativeSecurityPrefs();
+    if (prefs.screenPrivacyEnabled) {
+      await setNativeScreenPrivacy(true);
+    }
+  } catch {}
+
+  try {
     await SplashScreen.hide();
+  } catch {}
+
+  try {
+    let lastBackgroundAt = 0;
+    CapApp.addListener('appStateChange', ({ isActive }) => {
+      if (!isActive) {
+        lastBackgroundAt = Date.now();
+        return;
+      }
+      if (lastBackgroundAt > 0 && Date.now() - lastBackgroundAt >= 15_000) {
+        void getNativeSecurityPrefs().then((prefs) => {
+          if (prefs.biometricLockEnabled && prefs.deviceSecure) {
+            void promptNativeBiometricUnlock();
+          }
+        });
+      }
+    });
   } catch {}
 
   try {

@@ -19,6 +19,7 @@ export interface CreateTransactionParams {
   destinationWalletId?: string | null;
   sourceWallet?: string | null;
   category?: string;
+  categorySplitsJson?: string | null;
   notes?: string;
   createdAt?: Date;
   payrollId?: string;

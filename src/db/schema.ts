@@ -470,6 +470,7 @@ export const transactions = pgTable('transactions', {
   counterpartyId: uuid('counterparty_id'),
   type: transactionTypeEnum('type').notNull(),
   category: text('category'),
+  categorySplitsJson: text('category_splits_json'),
   notes: text('notes'),
   /** Present only for income generated from a calendar payroll. */
   payrollId: uuid('payroll_id').references(() => payrolls.id),

@@ -314,6 +314,14 @@ export const SpexCompanionPet: React.FC<SpexCompanionPetProps> = ({
   const [isDesktopViewport, setIsDesktopViewport] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 768 : false,
   );
+  const [isDocumentHidden, setIsDocumentHidden] = useState<boolean>(() =>
+    typeof document !== 'undefined' ? document.hidden : false,
+  );
+  const [prefersReducedMotion, setPrefersReducedMotion] = useState<boolean>(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      : false,
+  );
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -321,7 +329,20 @@ export const SpexCompanionPet: React.FC<SpexCompanionPetProps> = ({
     const sync = () => setIsDesktopViewport(mq.matches);
     sync();
     mq.addEventListener('change', sync);
-    return () => mq.removeEventListener('change', sync);
+
+    const motionMq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const syncMotion = () => setPrefersReducedMotion(motionMq.matches);
+    syncMotion();
+    motionMq.addEventListener('change', syncMotion);
+
+    const handleVisibility = () => setIsDocumentHidden(document.hidden);
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    return () => {
+      mq.removeEventListener('change', sync);
+      motionMq.removeEventListener('change', syncMotion);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
   }, []);
 
   const sidebarSideOffsetPx =
@@ -624,32 +645,46 @@ export const SpexCompanionPet: React.FC<SpexCompanionPetProps> = ({
   }, [facts]);
 
   // Periodically surface a random Financial Fact / Signal from the engine every while
+  // Pauses cleanly when the tab is hidden or prefers-reduced-motion is active.
   useEffect(() => {
     if (
       mode === 'minimized' ||
       activeTab === 'chat' ||
       isMenuOpen ||
       isBubbleHovered ||
+      isDocumentHidden ||
+      prefersReducedMotion ||
       facts.length === 0
     ) {
       return;
     }
 
     const initialTimer = window.setTimeout(() => {
-      if (!speechBubbleRef.current) {
+      if (!speechBubbleRef.current && !document.hidden) {
         triggerRandomSignal(true);
       }
     }, AUTO_SIGNAL_INITIAL_DELAY_MS);
 
     const periodicInterval = window.setInterval(() => {
-      triggerRandomSignal(true);
+      if (!document.hidden) {
+        triggerRandomSignal(true);
+      }
     }, AUTO_SIGNAL_INTERVAL_MS);
 
     return () => {
       window.clearTimeout(initialTimer);
       window.clearInterval(periodicInterval);
     };
-  }, [mode, activeTab, isMenuOpen, isBubbleHovered, facts.length, triggerRandomSignal]);
+  }, [
+    mode,
+    activeTab,
+    isMenuOpen,
+    isBubbleHovered,
+    isDocumentHidden,
+    prefersReducedMotion,
+    facts.length,
+    triggerRandomSignal,
+  ]);
 
   // React to tab changes with live financial pulse on Overview & contextual hints elsewhere
   useEffect(() => {
@@ -725,17 +760,20 @@ export const SpexCompanionPet: React.FC<SpexCompanionPetProps> = ({
     };
   }, [mode, pulse.headline, triggerReaction, updateMode]);
 
-  // Roaming flight loop
+  // Roaming flight loop (pauses when tab is hidden or reduced-motion is preferred)
   useEffect(() => {
-    if (mode !== 'roaming') {
+    if (mode !== 'roaming' || isDocumentHidden || prefersReducedMotion) {
       roamPauseRef.current = false;
+      if (prefersReducedMotion && mode === 'roaming') {
+        setAnimState('idle');
+      }
       return;
     }
 
     setAnimState(roamDirRef.current === 1 ? 'running-right' : 'running-left');
 
     const stepInterval = window.setInterval(() => {
-      if (roamPauseRef.current || isMenuOpen) return;
+      if (roamPauseRef.current || isMenuOpen || document.hidden) return;
 
       setRoamX((prev) => {
         const step = roamDirRef.current * 0.45;
@@ -764,7 +802,7 @@ export const SpexCompanionPet: React.FC<SpexCompanionPetProps> = ({
     }, 50);
 
     return () => window.clearInterval(stepInterval);
-  }, [mode, isMenuOpen, roamMinVw]);
+  }, [mode, isMenuOpen, roamMinVw, isDocumentHidden, prefersReducedMotion]);
 
   // Hide completely on the AI Chat page
   if (activeTab === 'chat') {

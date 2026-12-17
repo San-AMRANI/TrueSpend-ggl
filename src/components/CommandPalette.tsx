@@ -25,6 +25,7 @@ import {
   LayoutGrid,
   PanelLeftClose,
   ShoppingBag,
+  Zap,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
@@ -37,11 +38,13 @@ import {
   InvestmentsData,
   WalletsWorkbenchSection,
   WishlistItem,
+  FinancialContext,
 } from '../types';
 import { NAV_ITEMS } from '../config/navigation';
 import { useTheme, THEME_PRESETS } from '../context/ThemeContext';
 import { useAuth } from '../context/AuthContext';
 import { hasFeatureAccess, isTabAvailableForUser } from '../lib/entitlements';
+import { parseNaturalQuickLog, type ParsedQuickLog } from '../lib/quickLogParser';
 import { format } from 'date-fns';
 
 interface CommandPaletteProps {
@@ -58,7 +61,9 @@ interface CommandPaletteProps {
   goals: Goal[];
   subscriptions: Subscription[];
   wishlistItems?: WishlistItem[];
+  contexts?: FinancialContext[];
   investmentsData: InvestmentsData | null;
+  onQuickLogTransaction?: (parsed: ParsedQuickLog) => Promise<void> | void;
 }
 
 interface CommandItem {
@@ -151,10 +156,13 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   goals,
   subscriptions,
   wishlistItems = [],
+  contexts = [],
   investmentsData,
+  onQuickLogTransaction,
 }) => {
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const [isLoggingQuickTx, setIsLoggingQuickTx] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const { user } = useAuth();
@@ -170,6 +178,15 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   } = useTheme();
 
   const mathResult = useMemo(() => evaluateSafeMathExpression(query), [query]);
+  const parsedQuickLog = useMemo(
+    () =>
+      parseNaturalQuickLog(query, {
+        wallets: kpis?.accounts || [],
+        contexts,
+        kpis,
+      }),
+    [query, kpis, contexts],
+  );
 
   useEffect(() => {
     if (isOpen) {
@@ -181,6 +198,47 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
   const allItems = useMemo<CommandItem[]>(() => {
     const items: CommandItem[] = [];
+
+    if (parsedQuickLog && onQuickLogTransaction) {
+      const sign = parsedQuickLog.type === 'Income' ? '+' : '-';
+      const curSuffix =
+        parsedQuickLog.currency !== 'MAD'
+          ? ` (${parsedQuickLog.amountMad.toFixed(0)} MAD)`
+          : '';
+      const impactParts = [
+        parsedQuickLog.category,
+        parsedQuickLog.walletName,
+        parsedQuickLog.contextName ? `#${parsedQuickLog.contextName}` : null,
+        parsedQuickLog.safeToSpendAfter !== null
+          ? `Safe-to-Spend → ${parsedQuickLog.safeToSpendAfter.toFixed(0)} MAD`
+          : null,
+      ].filter(Boolean);
+
+      items.push({
+        id: 'act-instant-quick-log',
+        group: 'Quick Actions',
+        title: `Log ${parsedQuickLog.type}: ${sign}${parsedQuickLog.amount.toFixed(2)} ${parsedQuickLog.currency}${curSuffix} · ${parsedQuickLog.notes}`,
+        subtitle: impactParts.join(' · '),
+        badge: isLoggingQuickTx ? 'Logging...' : 'Enter to Log',
+        badgeColor:
+          parsedQuickLog.type === 'Income'
+            ? 'text-emerald-600 dark:text-emerald-400'
+            : 'text-indigo-600 dark:text-indigo-400',
+        icon: Zap,
+        keywords: `${query} quick log instant ${parsedQuickLog.notes} ${parsedQuickLog.category}`,
+        onSelect: () => {
+          if (isLoggingQuickTx) return;
+          setIsLoggingQuickTx(true);
+          Promise.resolve(onQuickLogTransaction(parsedQuickLog))
+            .then(() => {
+              onClose();
+            })
+            .finally(() => {
+              setIsLoggingQuickTx(false);
+            });
+        },
+      });
+    }
 
     if (mathResult && mathResult.value > 0) {
       const sts = kpis?.safeToSpend ?? 0;
@@ -604,6 +662,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     desktopNavLayout,
     sidebarCollapsed,
     mathResult,
+    parsedQuickLog,
+    isLoggingQuickTx,
+    onQuickLogTransaction,
     query,
     tier,
     isAdvanced,
@@ -633,7 +694,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
     return allItems
       .filter((item) => {
-        if (item.id === 'act-inline-calc-copy') return true;
+        if (item.id === 'act-inline-calc-copy' || item.id === 'act-instant-quick-log') return true;
         const haystack = `${item.title} ${item.subtitle || ''} ${item.keywords || ''} ${item.group}`.toLowerCase();
         return q.split(/\s+/).every((word) => haystack.includes(word));
       })
@@ -702,7 +763,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                 type="text"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="Search transactions, wallets, stocks, calculators, or type a command..."
+                placeholder='Search or quick-log (e.g. "45 MAD coffee cash #work", "=120*3")...'
                 className="w-full bg-transparent text-sm sm:text-base text-gray-900 dark:text-gray-100 placeholder-gray-400 focus:outline-none"
               />
               {query && (

@@ -614,13 +614,35 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
                 </div>
 
                 <div className="mt-3 pt-2.5 border-t border-gray-100 dark:border-gray-800 flex items-center justify-between gap-2 text-xs">
-                  <span className="inline-flex items-center gap-1.5 font-medium text-gray-700 dark:text-gray-300">
-                    <Flame className="h-3.5 w-3.5 text-amber-500" />
-                    <span className="font-mono tabular-nums font-bold">{disciplineStats.streakDays}d</span> streak
-                  </span>
-                  <span className="text-[11px] font-mono tabular-nums text-gray-500 dark:text-gray-400">
-                    {disciplineStats.daysUnderIn30d}/30d under cap
-                  </span>
+                  {disciplineStats.hasMinimumActivity ? (
+                    <>
+                      <span className="inline-flex items-center gap-1.5 font-medium text-gray-700 dark:text-gray-300">
+                        <Flame className="h-3.5 w-3.5 text-amber-500" />
+                        <span className="font-mono tabular-nums font-bold">{disciplineStats.streakDays}d</span> streak
+                      </span>
+                      <span className="text-[11px] font-mono tabular-nums text-gray-500 dark:text-gray-400">
+                        {disciplineStats.daysUnderIn30d}/30d under cap
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="inline-flex items-center gap-1.5 font-medium text-gray-500 dark:text-gray-400">
+                        <Flame className="h-3.5 w-3.5 text-gray-400 dark:text-gray-500" />
+                        No spend logged yet
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          window.dispatchEvent(
+                            new CustomEvent('truespend:openQuickTransaction', { detail: 'Expense' }),
+                          )
+                        }
+                        className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                      >
+                        Start streak →
+                      </button>
+                    </>
+                  )}
                 </div>
               </CardContent>
             </Card>

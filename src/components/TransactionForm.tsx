@@ -6,9 +6,14 @@ import { Card, CardContent, CardHeader, CardTitle } from './ui/Card';
 import { useAuth } from '../context/AuthContext';
 import { Transaction } from '../types';
 import { expenseCategories, incomeAndTransferCategories, normalizeCategory } from '../lib/categories';
+import {
+  parseCategorySplitsJson,
+  primaryCategoryForSplits,
+  validateCategorySplits,
+} from '../lib/categorySplits';
 import { getApiUrl } from '../lib/capacitorBridge';
 import { dashboardService } from '../services/api/dashboardService';
-import { Trash2, AlertCircle, Plus, Users, Clock, Percent, Landmark } from 'lucide-react';
+import { Trash2, AlertCircle, Plus, Users, Clock, Percent, Landmark, Layers } from 'lucide-react';
 
 type FormData = {
   amount: string;
@@ -87,6 +92,15 @@ export default function TransactionForm({
     { reimbursable_amount: '', linked_contact_name: '' },
   ]);
 
+  // Multi-Category Split (Allocate 1 receipt across multiple budget categories)
+  const [isCategorySplit, setIsCategorySplit] = useState(false);
+  const [categorySplitLines, setCategorySplitLines] = useState<
+    Array<{ category: string; amount: string }>
+  >([
+    { category: '🛒 Groceries', amount: '' },
+    { category: '🏠 Household & Family', amount: '' },
+  ]);
+
   // Uncompleted / Partial Payment (Paid part now, still owe the rest -> Payable debt)
   const [isPartialPayment, setIsPartialPayment] = useState(false);
   const [totalBillInput, setTotalBillInput] = useState('');
@@ -128,6 +142,11 @@ export default function TransactionForm({
       setFormData(base);
       setIsSplit(false);
       setSplits([{ reimbursable_amount: '', linked_contact_name: '' }]);
+      setIsCategorySplit(false);
+      setCategorySplitLines([
+        { category: '🛒 Groceries', amount: '' },
+        { category: '🏠 Household & Family', amount: '' },
+      ]);
       setIsPartialPayment(false);
       setTotalBillInput('');
       setUnpaidAmountInput('');
@@ -228,6 +247,26 @@ export default function TransactionForm({
       isSourceLoanGiven ? sourceTx.linkedContactName || '' : ''
     );
     setLoanGivenDueDate('');
+
+    const existingCatSplits =
+      Array.isArray(sourceTx.categorySplits) && sourceTx.categorySplits.length >= 2
+        ? sourceTx.categorySplits
+        : parseCategorySplitsJson(sourceTx.categorySplitsJson);
+    if (sourceTx.type === 'Expense' && existingCatSplits.length >= 2) {
+      setIsCategorySplit(true);
+      setCategorySplitLines(
+        existingCatSplits.map((line) => ({
+          category: line.category,
+          amount: String(line.amount),
+        })),
+      );
+    } else {
+      setIsCategorySplit(false);
+      setCategorySplitLines([
+        { category: sourceTx.category || '🛒 Groceries', amount: '' },
+        { category: '🏠 Household & Family', amount: '' },
+      ]);
+    }
   }, [transaction, duplicateFrom, initialType]);
 
   useEffect(() => {
@@ -453,6 +492,18 @@ export default function TransactionForm({
         }
       }
 
+      let validatedCategorySplits: Array<{ category: string; amount: number }> | null = null;
+      if (formData.type === 'Expense' && isCategorySplit) {
+        const splitValidation = validateCategorySplits(categorySplitLines, amount);
+        if (!splitValidation.valid) {
+          setError(splitValidation.error || 'Please balance your category split amounts.');
+          setLoading(false);
+          return;
+        }
+        validatedCategorySplits = splitValidation.normalized;
+        assignedCategory = primaryCategoryForSplits(validatedCategorySplits, assignedCategory || '📦 Others');
+      }
+
       const payload = {
         amount,
         type:
@@ -464,6 +515,9 @@ export default function TransactionForm({
         walletId: formData.walletId,
         destinationWalletId: formData.type === 'Transfer' ? formData.toWalletId : undefined,
         category: assignedCategory,
+        ...(formData.type === 'Expense'
+          ? { categorySplits: validatedCategorySplits }
+          : {}),
         notes: formData.notes,
         transaction_date: formData.transaction_date,
         contextId: formData.contextId || null,
@@ -917,6 +971,157 @@ export default function TransactionForm({
 
               {formData.type === 'Expense' && (
                 <div className="space-y-3">
+                  {/* 0. Multi-Category Split (Allocate 1 expense across multiple budget categories) */}
+                  <div className="space-y-3 rounded-xl border border-indigo-100 dark:border-indigo-900/40 bg-indigo-50/30 dark:bg-indigo-950/20 p-4">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="flex items-center gap-2 cursor-pointer select-none">
+                        <input
+                          disabled={!isEditable}
+                          type="checkbox"
+                          checked={isCategorySplit}
+                          onChange={(event) => {
+                            const checked = event.target.checked;
+                            setIsCategorySplit(checked);
+                            if (checked) {
+                              const totalAmt = Number.parseFloat(formData.amount) || 0;
+                              const firstCat = formData.category || '🛒 Groceries';
+                              const secondCat =
+                                firstCat === '🏠 Household & Family'
+                                  ? '🛒 Groceries'
+                                  : '🏠 Household & Family';
+                              const half = totalAmt > 0 ? (totalAmt / 2).toFixed(2) : '';
+                              setCategorySplitLines((prev) =>
+                                prev.some((l) => Number.parseFloat(l.amount) > 0)
+                                  ? prev
+                                  : [
+                                      { category: firstCat, amount: half },
+                                      {
+                                        category: secondCat,
+                                        amount: totalAmt > 0 ? (totalAmt - Number(half)).toFixed(2) : '',
+                                      },
+                                    ],
+                              );
+                            }
+                          }}
+                          className="rounded border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 text-indigo-600 focus:ring-indigo-500 h-4 w-4"
+                        />
+                        <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-gray-900 dark:text-gray-100">
+                          <Layers className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                          Split across categories
+                        </span>
+                      </label>
+                      {isCategorySplit && (
+                        <span className="text-xs font-mono tabular-nums font-medium text-indigo-700 dark:text-indigo-300">
+                          {(() => {
+                            const allocated = categorySplitLines.reduce(
+                              (sum, l) => sum + (Number.parseFloat(l.amount) || 0),
+                              0,
+                            );
+                            const remaining = Number((totalExpenseAmount - allocated).toFixed(2));
+                            return Math.abs(remaining) <= 0.02
+                              ? 'Balanced'
+                              : remaining > 0
+                              ? `${remaining.toFixed(2)} MAD left`
+                              : `${Math.abs(remaining).toFixed(2)} MAD over`;
+                          })()}
+                        </span>
+                      )}
+                    </div>
+
+                    {isCategorySplit && (
+                      <div className="space-y-2.5 pt-1">
+                        <p className="text-[11px] text-gray-600 dark:text-gray-400">
+                          Allocate one receipt (e.g. Marjane) across multiple budget categories while keeping a single balanced ledger entry.
+                        </p>
+                        {categorySplitLines.map((line, index) => (
+                          <div
+                            key={index}
+                            className="flex items-center gap-2 bg-white dark:bg-gray-900 p-2 rounded-lg border border-gray-200 dark:border-gray-800"
+                          >
+                            <Select
+                              disabled={!isEditable}
+                              value={line.category}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setCategorySplitLines((prev) =>
+                                  prev.map((item, i) => (i === index ? { ...item, category: val } : item)),
+                                );
+                              }}
+                              className="flex-1 text-xs"
+                            >
+                              {expenseCategories.map((cat) => (
+                                <option key={cat} value={cat}>
+                                  {cat}
+                                </option>
+                              ))}
+                            </Select>
+                            <Input
+                              type="number"
+                              step="0.01"
+                              min="0.01"
+                              disabled={!isEditable}
+                              placeholder="MAD"
+                              value={line.amount}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setCategorySplitLines((prev) =>
+                                  prev.map((item, i) => (i === index ? { ...item, amount: val } : item)),
+                                );
+                              }}
+                              className="w-28 text-xs font-mono"
+                            />
+                            {categorySplitLines.length > 2 && (
+                              <button
+                                type="button"
+                                disabled={!isEditable}
+                                aria-label={`Remove category line ${index + 1}`}
+                                onClick={() =>
+                                  setCategorySplitLines((prev) => prev.filter((_, i) => i !== index))
+                                }
+                                className="p-1.5 rounded-md text-gray-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                        <div className="flex items-center justify-between gap-2 pt-1">
+                          <button
+                            type="button"
+                            disabled={!isEditable}
+                            onClick={() =>
+                              setCategorySplitLines((prev) => [
+                                ...prev,
+                                { category: '📦 Others', amount: '' },
+                              ])
+                            }
+                            className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                          >
+                            <Plus className="h-3.5 w-3.5" /> Add category line
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!isEditable || totalExpenseAmount <= 0}
+                            onClick={() => {
+                              const othersSum = categorySplitLines
+                                .slice(0, -1)
+                                .reduce((sum, l) => sum + (Number.parseFloat(l.amount) || 0), 0);
+                              const rem = Math.max(0, Number((totalExpenseAmount - othersSum).toFixed(2)));
+                              setCategorySplitLines((prev) =>
+                                prev.map((item, i) =>
+                                  i === prev.length - 1 ? { ...item, amount: rem.toFixed(2) } : item,
+                                ),
+                              );
+                            }}
+                            className="text-xs font-medium text-gray-600 dark:text-gray-300 hover:text-indigo-600 dark:hover:text-indigo-400 cursor-pointer"
+                          >
+                            Auto-fill remainder
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
                   {/* 1. Split / Reimbursable (Others Owe You) */}
                   <div className="space-y-4 rounded-xl border border-blue-100 dark:border-blue-900/40 bg-blue-50/30 dark:bg-blue-950/20 p-4">
                     <div className="flex items-center justify-between">

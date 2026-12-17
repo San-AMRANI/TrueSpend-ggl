@@ -43,6 +43,7 @@ import {
   getCategorySpending,
   type FinancialPillar,
 } from '../../lib/finance';
+import { computeMerchantIntelligence } from '../../lib/merchantIntelligence';
 import {
   financialPeriodLabel,
   financialMonthLabel,
@@ -798,33 +799,31 @@ export const AnalyticsTab: React.FC<AnalyticsTabProps> = ({
     return days;
   }, [filteredTransactions, analyticsMonth, availableMonthRefs, payrolls]);
 
-  // Merchant & Payee Intelligence
+  // Normalized Merchant Intelligence & 30d vs 90d Drift Alerts
+  const merchantIntelligence = useMemo(
+    () => computeMerchantIntelligence(transactions),
+    [transactions],
+  );
+
   const merchantData = useMemo(() => {
-    const expenses = filteredTransactions.filter((t) => t.type === 'Expense');
-    const merchants: Record<string, { name: string; total: number; count: number; category: string }> = {};
-
-    expenses.forEach((t) => {
-      let name = (t.notes || '').trim();
-      if (!name) name = normalizeCategory(t.category) || 'General Expense';
-      name = name.split('-')[0].split('/')[0].trim();
-      if (name.length > 28) name = name.substring(0, 28) + '...';
-
-      if (!merchants[name]) {
-        merchants[name] = {
-          name,
-          total: 0,
-          count: 0,
-          category: normalizeCategory(t.category) || 'Other',
-        };
-      }
-      merchants[name].total += netExpenseOf(t);
-      merchants[name].count += 1;
+    const periodIntel = computeMerchantIntelligence(filteredTransactions);
+    const driftByName = new Map(
+      merchantIntelligence.merchants.map((m) => [m.merchant.toLowerCase(), m]),
+    );
+    return periodIntel.merchants.slice(0, 10).map((m) => {
+      const full = driftByName.get(m.merchant.toLowerCase());
+      return {
+        name: m.merchant,
+        total: m.totalSpend,
+        count: m.txCount,
+        category: m.primaryCategory,
+        variantsCount: m.rawVariants.length,
+        rawVariants: m.rawVariants,
+        driftPct: full?.driftPct ?? null,
+        driftDeltaMad: full?.driftDeltaMad ?? 0,
+      };
     });
-
-    return Object.values(merchants)
-      .sort((a, b) => b.total - a.total)
-      .slice(0, 8);
-  }, [filteredTransactions]);
+  }, [filteredTransactions, merchantIntelligence]);
 
   // Spending Spikes & Outlier Detector
   const spendingSpikes = useMemo(() => {
@@ -2574,16 +2573,70 @@ export const AnalyticsTab: React.FC<AnalyticsTabProps> = ({
       {/* ======================= SUB-VIEW 4: MERCHANTS & SPIKES ======================= */}
       {subView === 'merchants' && (
         <div className="space-y-6">
+          {/* Merchant Drift Alerts Strip */}
+          {merchantIntelligence.driftAlerts.length > 0 && (
+            <Card className="border-rose-200/80 dark:border-rose-900/50 bg-rose-50/30 dark:bg-rose-950/15">
+              <CardHeader className="pb-2">
+                <CardTitle className="flex items-center justify-between gap-2 text-sm text-rose-700 dark:text-rose-300">
+                  <span className="flex items-center gap-2">
+                    <TrendingUp className="w-4 h-4" />
+                    Merchant Spending Drift Alerts (30d vs Prior Baseline)
+                  </span>
+                  {merchantIntelligence.mergedAliasCount > 0 && (
+                    <span className="text-[11px] font-medium text-gray-500 dark:text-gray-400">
+                      {merchantIntelligence.mergedAliasCount} raw card aliases unified
+                    </span>
+                  )}
+                </CardTitle>
+              </CardHeader>
+              <CardContent>
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                  {merchantIntelligence.driftAlerts.map((alert) => (
+                    <div
+                      key={alert.merchant}
+                      className="p-3 rounded-xl border border-rose-200/70 dark:border-rose-900/50 bg-white dark:bg-gray-900/80 flex flex-col justify-between gap-1.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-bold text-gray-900 dark:text-white truncate">
+                          {alert.merchant}
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-rose-500/10 text-rose-600 dark:text-rose-400 shrink-0">
+                          +{alert.driftPct}%
+                        </span>
+                      </div>
+                      <p className="text-xs text-gray-600 dark:text-gray-400 leading-snug">
+                        {alert.message}
+                      </p>
+                      <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-gray-500 dark:text-gray-400 pt-1 border-t border-gray-100 dark:border-gray-800">
+                        <span>{alert.primaryCategory}</span>
+                        <span className="font-semibold text-rose-600 dark:text-rose-400">
+                          +{alert.driftDeltaMad.toFixed(0)} MAD
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </CardContent>
+            </Card>
+          )}
+
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            {/* Top Merchants Leaderboard */}
+            {/* Top Normalized Merchants Leaderboard */}
             <Card>
               <CardHeader>
-                <CardTitle className="flex items-center gap-2">
-                  <Store className="w-5 h-5 text-indigo-600 dark:text-indigo-400" />
-                  Top Payees & Merchants
+                <CardTitle className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-2">
+                    <Store className="w-5 h-5 text-indigo-600 dark:text-indigo-400" />
+                    Normalized Payees &amp; Merchants
+                  </span>
+                  {merchantIntelligence.mergedAliasCount > 0 && (
+                    <span className="text-[11px] font-medium px-2 py-0.5 rounded-md bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-300">
+                      {merchantIntelligence.mergedAliasCount} aliases merged
+                    </span>
+                  )}
                 </CardTitle>
                 <p className="text-xs text-gray-500 dark:text-gray-400">
-                  Extracted from transaction memos, descriptions, and counterparty records.
+                  Card descriptors and city suffixes are automatically unified into canonical merchants with 30-day drift tracking.
                 </p>
               </CardHeader>
               <CardContent>
@@ -2591,23 +2644,44 @@ export const AnalyticsTab: React.FC<AnalyticsTabProps> = ({
                   {merchantData.map((m, idx) => (
                     <div
                       key={m.name}
-                      className="flex items-center justify-between p-3 rounded-xl border border-gray-100 dark:border-gray-800 bg-white dark:bg-gray-800/50"
+                      className="flex items-center justify-between gap-3 p-3 rounded-xl border border-gray-100 dark:border-gray-800 bg-white dark:bg-gray-800/50"
                     >
-                      <div className="flex items-center gap-3">
+                      <div className="flex items-center gap-3 min-w-0">
                         <span className="w-6 h-6 rounded-full bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 text-xs font-bold flex items-center justify-center shrink-0">
                           {idx + 1}
                         </span>
-                        <div>
-                          <p className="text-sm font-bold text-gray-900 dark:text-white">{m.name}</p>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <p className="text-sm font-bold text-gray-900 dark:text-white truncate">{m.name}</p>
+                            {m.variantsCount > 1 && (
+                              <span
+                                title={`Merged variants: ${m.rawVariants.join(', ')}`}
+                                className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-300"
+                              >
+                                {m.variantsCount} merged
+                              </span>
+                            )}
+                            {m.driftPct !== null && Math.abs(m.driftPct) >= 20 && (
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold ${
+                                  m.driftPct > 0
+                                    ? 'bg-rose-500/10 text-rose-600 dark:text-rose-400'
+                                    : 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                                }`}
+                              >
+                                {m.driftPct > 0 ? `+${m.driftPct}%` : `${m.driftPct}%`} vs avg
+                              </span>
+                            )}
+                          </div>
                           <p className="text-xs text-gray-500 dark:text-gray-400">
                             {m.category} • {m.count} {m.count === 1 ? 'visit' : 'visits'} • avg{' '}
-                            {(m.total / m.count).toFixed(0)} MAD
+                            {(m.total / Math.max(1, m.count)).toFixed(0)} MAD
                           </p>
                         </div>
                       </div>
 
-                      <div className="text-right">
-                        <p className="text-sm font-black text-gray-900 dark:text-white">
+                      <div className="text-right shrink-0">
+                        <p className="text-sm font-black font-mono tabular-nums text-gray-900 dark:text-white">
                           {m.total.toFixed(2)} MAD
                         </p>
                       </div>

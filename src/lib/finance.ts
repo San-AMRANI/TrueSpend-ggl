@@ -1,5 +1,6 @@
 import { CategoryBudget, FinancialContext, KPI, ProjectPlannedItem, Transaction } from '../types/index.js';
 import { normalizeCategory } from './categories.js';
+import { expandExpenseCategoryAllocations } from './categorySplits.js';
 import { FinancialMonthRef, PayrollLike, getFinancialMonthBounds, getFinancialMonthRef, getFinancialPeriods, getPreviousFinancialMonth, isInFinancialMonth } from './financialMonth.js';
 
 export const BUDGET_STATUS_THRESHOLDS = { warning: 80, overBudget: 100, critical: 120 } as const;
@@ -413,20 +414,21 @@ export const getCategorySpending = (
       }
     }
 
-    if (txCategory !== normCategory) continue;
     if (transaction.type === 'Expense') {
-      if (walletMap && transaction.walletId) {
-        const sourceWallet = walletMap.get(transaction.walletId);
-        const sourceType = sourceWallet?.type?.toLowerCase();
-        if (normCategory === '📈 Investments' && sourceType === 'investment') {
-          continue;
-        }
-        if (normCategory === '🛟 Emergency & goals Fund' && sourceType === 'savings') {
-          continue;
-        }
+      const sourceWallet = walletMap && transaction.walletId ? walletMap.get(transaction.walletId) : null;
+      const sourceType = sourceWallet?.type?.toLowerCase();
+      const allocations = expandExpenseCategoryAllocations(transaction, netExpenseOf(transaction));
+      for (const alloc of allocations) {
+        if (alloc.category !== normCategory) continue;
+        if (normCategory === '📈 Investments' && sourceType === 'investment') continue;
+        if (normCategory === '🛟 Emergency & goals Fund' && sourceType === 'savings') continue;
+        total += alloc.amount;
       }
-      total += netExpenseOf(transaction);
-    } else if (transaction.type === 'Debt Repayment' && normCategory === '💳 Debt & Obligations') {
+      continue;
+    }
+
+    if (txCategory !== normCategory) continue;
+    if (transaction.type === 'Debt Repayment' && normCategory === '💳 Debt & Obligations') {
       total += netExpenseOf(transaction);
     } else if (transaction.type === 'Transfer' && txCategory && txCategory !== '🔄 Transfer' && txCategory !== 'Transfer') {
       total += netExpenseOf(transaction);
@@ -647,34 +649,41 @@ export const computeFourPillarBreakdown = ({
     if (tx.type === 'Expense') {
       const sourceWallet = wallets?.find((w) => w.id === tx.walletId);
       const sourceType = sourceWallet?.type?.toLowerCase();
-      if (normCat === '📈 Investments' && sourceType === 'investment') return;
-      if (normCat === '🛟 Emergency & goals Fund' && sourceType === 'savings') return;
 
       const amt = netExpenseOf(tx);
       if (amt <= 0) return;
 
-      // If this expense is linked to a separated Project context, track it separately
-      // so routine monthly living spend stays clean while cash-retained math stays exact.
-      if (excludedContexts && tx.contextId && excludedContexts.has(tx.contextId)) {
-        const pillar = getCategoryPillar(normCat);
-        if (pillar === 'myself' || pillar === 'obligations') {
-          excludedProjectSpent += amt;
-          return;
+      const allocations = expandExpenseCategoryAllocations(tx, amt);
+      for (const alloc of allocations) {
+        const allocCat = alloc.category;
+        const allocAmt = alloc.amount;
+        if (allocAmt <= 0) continue;
+        if (allocCat === '📈 Investments' && sourceType === 'investment') continue;
+        if (allocCat === '🛟 Emergency & goals Fund' && sourceType === 'savings') continue;
+
+        // If this expense is linked to a separated Project context, track it separately
+        // so routine monthly living spend stays clean while cash-retained math stays exact.
+        if (excludedContexts && tx.contextId && excludedContexts.has(tx.contextId)) {
+          const pillar = getCategoryPillar(allocCat);
+          if (pillar === 'myself' || pillar === 'obligations') {
+            excludedProjectSpent += allocAmt;
+            continue;
+          }
         }
-      }
 
-      const cur = catSpentMap.get(normCat) || { spent: 0, count: 0 };
-      catSpentMap.set(normCat, { spent: cur.spent + amt, count: cur.count + 1 });
+        const cur = catSpentMap.get(allocCat) || { spent: 0, count: 0 };
+        catSpentMap.set(allocCat, { spent: cur.spent + allocAmt, count: cur.count + 1 });
 
-      const pillar = getCategoryPillar(normCat);
-      if (pillar === 'investments') {
-        explicitInvested += amt;
-      } else if (pillar === 'savings') {
-        explicitSavingsTx += amt;
-      } else if (pillar === 'obligations') {
-        if (normCat === '🏠 Household & Family') familyHouseholdSpent += amt;
-        else if (normCat === '💳 Debt & Obligations' || tx.category === 'Debt Repayment') debtObligationsSpent += amt;
-        else essentialNeedsSpent += amt;
+        const pillar = getCategoryPillar(allocCat);
+        if (pillar === 'investments') {
+          explicitInvested += allocAmt;
+        } else if (pillar === 'savings') {
+          explicitSavingsTx += allocAmt;
+        } else if (pillar === 'obligations') {
+          if (allocCat === '🏠 Household & Family') familyHouseholdSpent += allocAmt;
+          else if (allocCat === '💳 Debt & Obligations' || tx.category === 'Debt Repayment') debtObligationsSpent += allocAmt;
+          else essentialNeedsSpent += allocAmt;
+        }
       }
     } else if (tx.type === 'Debt Repayment') {
       const amt = Number.parseFloat(String(tx.amount)) || 0;

@@ -329,7 +329,7 @@ export const NotificationListenerCard: React.FC<NotificationListenerCardProps> =
       captureAll: captureAllAlerts,
       keywordMode: bankNotificationMode,
     });
-    if (!resolved.ok) {
+    if ('error' in resolved) {
       setRuleFormError(resolved.error);
       setStatusNotice(resolved.error);
       showToast(resolved.error);

@@ -445,6 +445,7 @@ const CORE_DDL_STATEMENTS: Array<{ sql: string; optional?: boolean; label: strin
       "counterparty_id" uuid,
       "type" "transaction_type" NOT NULL,
       "category" text,
+      "category_splits_json" text,
       "notes" text,
       "payroll_id" uuid REFERENCES "payrolls"("id"),
       "context_id" uuid REFERENCES "financial_contexts"("id")
@@ -460,6 +461,7 @@ const CORE_DDL_STATEMENTS: Array<{ sql: string; optional?: boolean; label: strin
   { label: 'transactions.fx_source', sql: `ALTER TABLE "transactions" ADD COLUMN IF NOT EXISTS "fx_source" text NOT NULL DEFAULT 'locked_at_posting'` },
   { label: 'transactions.idempotency_key', sql: `ALTER TABLE "transactions" ADD COLUMN IF NOT EXISTS "idempotency_key" text` },
   { label: 'transactions.counterparty_id', sql: `ALTER TABLE "transactions" ADD COLUMN IF NOT EXISTS "counterparty_id" uuid` },
+  { label: 'transactions.category_splits_json', sql: `ALTER TABLE "transactions" ADD COLUMN IF NOT EXISTS "category_splits_json" text` },
 
   {
     label: 'table splits',
@@ -1473,7 +1475,7 @@ const CORE_DDL_STATEMENTS: Array<{ sql: string; optional?: boolean; label: strin
   },
 ];
 
-const CURRENT_SCHEMA_VERSION = 2026121601;
+const CURRENT_SCHEMA_VERSION = 2026121701;
 
 export async function ensureDatabaseSchema(): Promise<void> {
   if (!global._schemaReadyPromise) {

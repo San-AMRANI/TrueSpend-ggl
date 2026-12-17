@@ -323,6 +323,12 @@ export interface TransactionSplit {
   status?: 'Pending' | 'Cleared' | null;
 }
 
+export interface CategorySplitAllocation {
+  category: string;
+  amount: number;
+  notes?: string;
+}
+
 export interface Transaction {
   id: string;
   userId: string;
@@ -339,6 +345,8 @@ export interface Transaction {
   destinationWalletId?: string | null;
   toWalletId?: string | null;
   category: string;
+  categorySplits?: CategorySplitAllocation[] | null;
+  categorySplitsJson?: string | null;
   notes?: string;
   payrollId?: string | null;
   reimbursableAmount?: string;
@@ -1722,6 +1730,8 @@ export interface InvestmentsData {
 export type HoldingsChartPeriod = '1M' | '3M' | '6M' | 'YTD' | '1Y' | 'ALL';
 
 export type HoldingsChartMode = 'price' | 'pct_from_cost' | 'pct_change';
+
+export type HoldingsChartStyle = 'area' | 'candles';
 
 export interface HoldingsChartOverlayConfig {
   avgCost: boolean;

@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import type {
   HoldingsChartOverlayConfig,
+  HoldingsChartStyle,
   StockOrderAction,
   StockPosition,
 } from '../../../types';
@@ -30,6 +31,13 @@ import type {
   HoldingChartPoint,
   HoldingReferenceLevel,
 } from '../../../lib/holdingsChartEngine';
+import {
+  computeCandlestickDomain,
+  enrichPointsWithCandles,
+  formatCandlePatternLabel,
+  type ComputedCandleFields,
+} from '../../../lib/candlestickEngine';
+import { CandlestickBarShape } from './CandlestickBarShape';
 import {
   DisplayCurrency,
   costBasisSourceLabel,
@@ -48,6 +56,7 @@ import { StockLogo, formatAssetPrimaryLabel } from './StockLogo';
 interface HoldingChartCardProps {
   model: HoldingChartModel;
   overlays: HoldingsChartOverlayConfig;
+  chartStyle?: HoldingsChartStyle;
   columns: 1 | 2 | 3;
   isExpanded: boolean;
   isSelectedForCompare: boolean;
@@ -119,6 +128,7 @@ function referenceStyle(lvl: HoldingReferenceLevel): {
 export const HoldingChartCard: React.FC<HoldingChartCardProps> = ({
   model,
   overlays,
+  chartStyle = 'area',
   columns,
   isExpanded,
   isSelectedForCompare,
@@ -141,6 +151,27 @@ export const HoldingChartCard: React.FC<HoldingChartCardProps> = ({
   const label = formatAssetPrimaryLabel(model.position.companyName, model.canonicalTicker);
   const isCompact = columns === 3 && !isExpanded;
   const chartHeight = isExpanded ? 360 : columns === 1 ? 300 : columns === 3 ? 205 : 235;
+
+  const chartPoints = useMemo(() => {
+    if (chartStyle !== 'candles') return model.points;
+    return enrichPointsWithCandles(model.points, {
+      mode: model.effectiveMode,
+      avgCostRef: model.avgCost,
+    });
+  }, [chartStyle, model.points, model.effectiveMode, model.avgCost]);
+
+  const effectiveYDomain = useMemo<[number, number]>(() => {
+    if (chartStyle !== 'candles') return model.yDomain;
+    const candlePts = chartPoints as Array<HoldingChartPoint & ComputedCandleFields>;
+    const inDomRefs = model.referenceLevels
+      .filter((l) => l.inDomain)
+      .map((l) => l.displayY);
+    const domain = computeCandlestickDomain(candlePts, inDomRefs, 0.05);
+    return [
+      Math.min(model.yDomain[0], domain[0]),
+      Math.max(model.yDomain[1], domain[1]),
+    ];
+  }, [chartStyle, chartPoints, model.yDomain, model.referenceLevels]);
 
   const strokeColor = model.isWatchlist
     ? '#6366f1'
@@ -349,7 +380,7 @@ export const HoldingChartCard: React.FC<HoldingChartCardProps> = ({
             <div style={{ height: chartHeight }} className="w-full min-w-0">
               <ResponsiveContainer width="100%" height="100%">
                 <ComposedChart
-                  data={model.points}
+                  data={chartPoints}
                   syncId={hasRsiData ? syncId : undefined}
                   margin={{ top: 8, right: 10, left: 0, bottom: hasRsiData ? 0 : 2 }}
                 >
@@ -376,7 +407,7 @@ export const HoldingChartCard: React.FC<HoldingChartCardProps> = ({
                   />
                   <YAxis
                     yAxisId="price"
-                    domain={model.yDomain}
+                    domain={effectiveYDomain}
                     tick={{ fontSize: 10 }}
                     className="text-slate-500 dark:text-slate-400"
                     tickLine={false}
@@ -489,17 +520,26 @@ export const HoldingChartCard: React.FC<HoldingChartCardProps> = ({
                     />
                   )}
 
-                  <Area
-                    yAxisId="price"
-                    type="monotone"
-                    dataKey="value"
-                    stroke={strokeColor}
-                    strokeWidth={1.85}
-                    fill={`url(#${gradId})`}
-                    dot={false}
-                    activeDot={{ r: 3.5, strokeWidth: 1.5, fill: strokeColor }}
-                    isAnimationActive={false}
-                  />
+                  {chartStyle === 'candles' ? (
+                    <Bar
+                      yAxisId="price"
+                      dataKey="candleRange"
+                      isAnimationActive={false}
+                      shape={<CandlestickBarShape />}
+                    />
+                  ) : (
+                    <Area
+                      yAxisId="price"
+                      type="monotone"
+                      dataKey="value"
+                      stroke={strokeColor}
+                      strokeWidth={1.85}
+                      fill={`url(#${gradId})`}
+                      dot={false}
+                      activeDot={{ r: 3.5, strokeWidth: 1.5, fill: strokeColor }}
+                      isAnimationActive={false}
+                    />
+                  )}
 
                   {visibleLevels.map(({ lvl, canLabel }) => {
                     const st = referenceStyle(lvl);
@@ -657,8 +697,9 @@ export const HoldingChartCard: React.FC<HoldingChartCardProps> = ({
                     cursor={{ stroke: '#94a3b8', strokeDasharray: '3 3', strokeWidth: 1 }}
                     content={({ active, payload }) => {
                       if (!active || !payload || payload.length === 0) return null;
-                      const pt = payload[0]?.payload as HoldingChartPoint | undefined;
+                      const pt = payload[0]?.payload as (HoldingChartPoint & Partial<ComputedCandleFields>) | undefined;
                       if (!pt) return null;
+                      const patternLabel = formatCandlePatternLabel(pt.candlePattern);
                       return (
                         <div className="max-w-[270px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white/95 dark:bg-slate-900/95 backdrop-blur px-3 py-2 text-[11px] shadow-lg tabular-nums">
                           <div className="flex items-center justify-between gap-2 font-semibold text-slate-900 dark:text-slate-100 pb-1 border-b border-slate-100 dark:border-slate-800">
@@ -667,6 +708,11 @@ export const HoldingChartCard: React.FC<HoldingChartCardProps> = ({
                               {pt.isTodayLivePoint ? 'Live mark' : model.dataQualityLabel}
                             </span>
                           </div>
+                          {patternLabel && chartStyle === 'candles' && (
+                            <div className="mt-1 inline-flex items-center rounded bg-indigo-50 dark:bg-indigo-950/60 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700 dark:text-indigo-300">
+                              Pattern: {patternLabel}
+                            </div>
+                          )}
                           <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 py-1.5 text-slate-600 dark:text-slate-300">
                             <span>
                               Close:{' '}
@@ -677,6 +723,11 @@ export const HoldingChartCard: React.FC<HoldingChartCardProps> = ({
                             <span>Open: {formatNative(pt.open, model.currency)}</span>
                             <span>High: {formatNative(pt.high, model.currency)}</span>
                             <span>Low: {formatNative(pt.low, model.currency)}</span>
+                            {typeof pt.candleChangePct === 'number' && chartStyle === 'candles' && (
+                              <span className={signedTextClass(pt.candleChangePct)}>
+                                Bar: {formatSignedPct(pt.candleChangePct)}
+                              </span>
+                            )}
                             {pt.volume > 0 && <span>Vol: {formatVolumeCompact(pt.volume)}</span>}
                             {pt.pctVsAvgCost !== null && !model.isWatchlist && (
                               <span className={signedTextClass(pt.pctVsAvgCost)}>

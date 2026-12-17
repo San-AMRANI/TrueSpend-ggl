@@ -124,10 +124,18 @@ public final class BankCaptureNotifier {
             titleBuilder.append(truncate(label, 48));
         }
 
+        JSONObject pairingSuggestion = serverResponse == null ? null : serverResponse.optJSONObject("pairingSuggestion");
+        String pairingSummary = pairingSuggestion == null
+            ? ""
+            : safeTrim(pairingSuggestion.optString("reason", pairingSuggestion.optString("recommendedAction", "")));
+
         StringBuilder bodyBuilder = new StringBuilder();
         bodyBuilder.append("Auto-logged from ").append(label);
         if (!TextUtils.isEmpty(category)) {
             bodyBuilder.append(" · ").append(category);
+        }
+        if (!TextUtils.isEmpty(pairingSummary)) {
+            bodyBuilder.append("\n⚠ ").append(truncate(pairingSummary, 96));
         }
         if (!TextUtils.isEmpty(snippet)) {
             bodyBuilder.append("\n\"").append(snippet).append("\"");
@@ -139,7 +147,8 @@ public final class BankCaptureNotifier {
             titleBuilder.toString(),
             bodyBuilder.toString(),
             0xFF4F46E5,
-            "transactions"
+            "transactions",
+            true
         );
     }
 
@@ -196,7 +205,8 @@ public final class BankCaptureNotifier {
             title,
             bodyBuilder.toString(),
             0xFFE11D48,
-            "settings"
+            "settings",
+            false
         );
     }
 
@@ -206,7 +216,8 @@ public final class BankCaptureNotifier {
         String title,
         String body,
         int accentColor,
-        String targetTab
+        String targetTab,
+        boolean attachInteractiveTriageActions
     ) {
         try {
             int notificationId = 10_000 + Math.abs(eventId.hashCode() % 900_000);
@@ -214,6 +225,7 @@ public final class BankCaptureNotifier {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
             intent.putExtra("truespend_tab", targetTab);
             intent.putExtra("truespend_bank_event_id", eventId);
+            intent.putExtra("truespend_widget_action", "open_" + targetTab);
 
             PendingIntent pendingIntent = PendingIntent.getActivity(
                 context,
@@ -233,6 +245,47 @@ public final class BankCaptureNotifier {
                 .setDefaults(NotificationCompat.DEFAULT_ALL)
                 .setAutoCancel(true)
                 .setContentIntent(pendingIntent);
+
+            if (attachInteractiveTriageActions) {
+                Intent confirmIntent = new Intent(context, BankCaptureActionReceiver.class);
+                confirmIntent.setAction(BankCaptureActionReceiver.ACTION_CONFIRM);
+                confirmIntent.putExtra(BankCaptureActionReceiver.EXTRA_EVENT_ID, eventId);
+                confirmIntent.putExtra(BankCaptureActionReceiver.EXTRA_NOTIFICATION_ID, notificationId);
+                PendingIntent confirmPi = PendingIntent.getBroadcast(
+                    context,
+                    notificationId + 1,
+                    confirmIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                );
+
+                Intent categorizeIntent = new Intent(context, MainActivity.class);
+                categorizeIntent.setAction("com.truespend.app.BANK_CATEGORIZE." + notificationId);
+                categorizeIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                categorizeIntent.putExtra("truespend_tab", "transactions");
+                categorizeIntent.putExtra("truespend_widget_action", "open_transactions");
+                categorizeIntent.putExtra("truespend_bank_event_id", eventId);
+                PendingIntent categorizePi = PendingIntent.getActivity(
+                    context,
+                    notificationId + 2,
+                    categorizeIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                );
+
+                Intent ignoreIntent = new Intent(context, BankCaptureActionReceiver.class);
+                ignoreIntent.setAction(BankCaptureActionReceiver.ACTION_IGNORE_TRANSFER);
+                ignoreIntent.putExtra(BankCaptureActionReceiver.EXTRA_EVENT_ID, eventId);
+                ignoreIntent.putExtra(BankCaptureActionReceiver.EXTRA_NOTIFICATION_ID, notificationId);
+                PendingIntent ignorePi = PendingIntent.getBroadcast(
+                    context,
+                    notificationId + 3,
+                    ignoreIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                );
+
+                builder.addAction(0, "Confirm", confirmPi);
+                builder.addAction(0, "Categorize", categorizePi);
+                builder.addAction(0, "Ignore", ignorePi);
+            }
 
             NotificationManagerCompat.from(context).notify(notificationId, builder.build());
         } catch (SecurityException ignored) {

@@ -11,6 +11,7 @@ import {
 } from 'recharts';
 import {
   ArrowUpDown,
+  CandlestickChart,
   Columns2,
   Columns3,
   Eye,
@@ -20,6 +21,7 @@ import {
   Rows3,
   Search,
   SlidersHorizontal,
+  TrendingUp,
   Wallet as WalletIcon,
   X,
 } from 'lucide-react';
@@ -35,6 +37,7 @@ import type {
   HoldingsChartMode,
   HoldingsChartOverlayConfig,
   HoldingsChartPeriod,
+  HoldingsChartStyle,
   InvestmentsData,
   SpexReportActionItem,
   SpexStockReportFocus,
@@ -155,6 +158,14 @@ export const HoldingsChartsGridView: React.FC<HoldingsChartsGridViewProps> = ({
   const [includeWatchlist, setIncludeWatchlist] = useState(false);
   const [period, setPeriod] = useState<HoldingsChartPeriod>('3M');
   const [mode, setMode] = useState<HoldingsChartMode>('price');
+  const [chartStyle, setChartStyle] = useState<HoldingsChartStyle>(() => {
+    try {
+      const saved = localStorage.getItem('truespend_holdings_chart_style');
+      return saved === 'area' || saved === 'candles' ? saved : 'candles';
+    } catch {
+      return 'candles';
+    }
+  });
   const [columns, setColumns] = useState<1 | 2 | 3>(2);
   const [sortKey, setSortKey] = useState<SortKey>('value');
   const [searchQuery, setSearchQuery] = useState('');
@@ -162,6 +173,12 @@ export const HoldingsChartsGridView: React.FC<HoldingsChartsGridViewProps> = ({
   const [overlays, setOverlays] = useState<HoldingsChartOverlayConfig>(
     DEFAULT_HOLDINGS_CHART_OVERLAYS
   );
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('truespend_holdings_chart_style', chartStyle);
+    } catch {}
+  }, [chartStyle]);
   const [expandedTicker, setExpandedTicker] = useState<string | null>(null);
   const [compareTickers, setCompareTickers] = useState<string[]>([]);
   const [compareBenchmarks, setCompareBenchmarks] = useState<string[]>(['SPY']);
@@ -759,6 +776,37 @@ export const HoldingsChartsGridView: React.FC<HoldingsChartsGridViewProps> = ({
             </div>
 
             <div
+              className="inline-flex rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-0.5 text-xs"
+              role="group"
+              aria-label="Chart render style"
+            >
+              <button
+                type="button"
+                onClick={() => setChartStyle('candles')}
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-md font-medium whitespace-nowrap shrink-0 transition-colors ${
+                  chartStyle === 'candles'
+                    ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                <CandlestickChart className="h-3.5 w-3.5" />
+                Candles
+              </button>
+              <button
+                type="button"
+                onClick={() => setChartStyle('area')}
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-md font-medium whitespace-nowrap shrink-0 transition-colors ${
+                  chartStyle === 'area'
+                    ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                <TrendingUp className="h-3.5 w-3.5" />
+                Area
+              </button>
+            </div>
+
+            <div
               className="hidden md:inline-flex rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-0.5"
               role="group"
               aria-label="Grid columns"
@@ -1138,6 +1186,7 @@ export const HoldingsChartsGridView: React.FC<HoldingsChartsGridViewProps> = ({
               key={model.position.id}
               model={model}
               overlays={overlays}
+              chartStyle={chartStyle}
               columns={columns}
               isExpanded={expandedTicker === model.canonicalTicker}
               isSelectedForCompare={compareTickers.includes(model.canonicalTicker)}

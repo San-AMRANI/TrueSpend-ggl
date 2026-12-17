@@ -1,14 +1,25 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ChevronDown,
   ChevronUp,
   Download,
+  EyeOff,
   FileText,
+  Fingerprint,
   History,
   Lock,
+  ShieldCheck,
+  Smartphone,
   Trash2,
 } from 'lucide-react';
 import { Button } from '../../ui/Button';
+import {
+  getNativeSecurityPrefs,
+  promptNativeBiometricUnlock,
+  setNativeBiometricLockEnabled,
+  setNativeScreenPrivacy,
+  type NativeSecurityPrefs,
+} from '../../../lib/capacitorBridge';
 import type { AccountSecurityEventInfo, AuthSessionInfo } from '../../../types';
 
 export interface SettingsSecuritySectionProps {
@@ -92,6 +103,52 @@ export const SettingsSecuritySection: React.FC<SettingsSecuritySectionProps> = (
 }) => {
   const [activityOpen, setActivityOpen] = useState(false);
   const [showAllSessions, setShowAllSessions] = useState(false);
+  const [mobileSec, setMobileSec] = useState<NativeSecurityPrefs>({
+    screenPrivacyEnabled: false,
+    biometricLockEnabled: false,
+    deviceSecure: false,
+    nativeSupported: false,
+  });
+  const [mobileSecFeedback, setMobileSecFeedback] = useState<string | null>(null);
+
+  useEffect(() => {
+    void getNativeSecurityPrefs().then(setMobileSec);
+  }, []);
+
+  const handleToggleScreenPrivacy = async () => {
+    const next = !mobileSec.screenPrivacyEnabled;
+    const saved = await setNativeScreenPrivacy(next);
+    setMobileSec((prev) => ({ ...prev, screenPrivacyEnabled: saved }));
+    setMobileSecFeedback(
+      saved
+        ? 'Discreet Mode enabled — Android screenshots and app-switcher previews are blocked.'
+        : 'Discreet Mode disabled — normal screenshots and previews restored.'
+    );
+  };
+
+  const handleToggleBiometricLock = async () => {
+    const next = !mobileSec.biometricLockEnabled;
+    const saved = await setNativeBiometricLockEnabled(next);
+    setMobileSec((prev) => ({ ...prev, biometricLockEnabled: saved }));
+    setMobileSecFeedback(
+      saved
+        ? 'Biometric App Lock enabled — TrueSpend will require fingerprint/PIN after backgrounding.'
+        : 'Biometric App Lock disabled.'
+    );
+  };
+
+  const handleTestBiometric = async () => {
+    const result = await promptNativeBiometricUnlock(
+      'Verify TrueSpend Lock',
+      'Test your Android biometric or device PIN unlock'
+    );
+    setMobileSecFeedback(
+      result.authenticated
+        ? 'Biometric verification succeeded.'
+        : `Verification not completed (${result.reason || 'cancelled'}).`
+    );
+  };
+
   const sortedSessions = [...sessions].sort((a, b) => Number(Boolean(b.isCurrent)) - Number(Boolean(a.isCurrent)));
   const visibleSessions = showAllSessions ? sortedSessions : sortedSessions.slice(0, 4);
 
@@ -234,6 +291,106 @@ export const SettingsSecuritySection: React.FC<SettingsSecuritySectionProps> = (
               {changingEmail ? 'Sending...' : 'Send Verification Link'}
             </Button>
           </form>
+        </div>
+      </section>
+
+      {/* 1b. Mobile Privacy & Biometric App Lock (Android Release) */}
+      <section className="rounded-xl border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900">
+        <div className="p-5 sm:p-6 border-b border-gray-100 dark:border-gray-800 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold text-gray-900 dark:text-white flex items-center gap-2">
+              <Smartphone className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+              Mobile Privacy &amp; App Lock
+            </h2>
+            <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+              Native Android protection for screenshots, app-switcher thumbnails, and biometric resume unlock.
+            </p>
+          </div>
+          <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-gray-500 dark:text-gray-400">
+            <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" />
+            {mobileSec.nativeSupported ? 'Android Native Active' : 'Synced Preference · Android APK'}
+          </span>
+        </div>
+
+        <div className="divide-y divide-gray-100 dark:divide-gray-800 px-5 sm:px-6">
+          <div className="py-4 flex items-center justify-between gap-4">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <EyeOff className="h-4 w-4 text-gray-500 dark:text-gray-400 shrink-0" />
+                <span className="text-sm font-medium text-gray-900 dark:text-white">
+                  Discreet Mode (FLAG_SECURE)
+                </span>
+              </div>
+              <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+                Blocks screenshots, screen recordings, and blurs balances in Android Recents when switching apps.
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={mobileSec.screenPrivacyEnabled}
+              aria-label="Toggle Discreet Mode FLAG_SECURE"
+              onClick={handleToggleScreenPrivacy}
+              className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors ${
+                mobileSec.screenPrivacyEnabled ? 'bg-indigo-600' : 'bg-gray-200 dark:bg-gray-700'
+              }`}
+            >
+              <span
+                className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition ${
+                  mobileSec.screenPrivacyEnabled ? 'translate-x-5' : 'translate-x-0'
+                }`}
+              />
+            </button>
+          </div>
+
+          <div className="py-4 flex flex-wrap items-center justify-between gap-4">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2">
+                <Fingerprint className="h-4 w-4 text-gray-500 dark:text-gray-400 shrink-0" />
+                <span className="text-sm font-medium text-gray-900 dark:text-white">
+                  Biometric App Lock on Resume
+                </span>
+              </div>
+              <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+                Require fingerprint, face unlock, or device PIN whenever returning to TrueSpend after 15+ seconds away.
+              </p>
+            </div>
+            <div className="flex items-center gap-2.5 shrink-0">
+              {mobileSec.nativeSupported && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={handleTestBiometric}
+                  className="text-xs whitespace-nowrap"
+                >
+                  Test Unlock
+                </Button>
+              )}
+              <button
+                type="button"
+                role="switch"
+                aria-checked={mobileSec.biometricLockEnabled}
+                aria-label="Toggle Biometric App Lock on Resume"
+                onClick={handleToggleBiometricLock}
+                className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors ${
+                  mobileSec.biometricLockEnabled ? 'bg-indigo-600' : 'bg-gray-200 dark:bg-gray-700'
+                }`}
+              >
+                <span
+                  className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition ${
+                    mobileSec.biometricLockEnabled ? 'translate-x-5' : 'translate-x-0'
+                  }`}
+                />
+              </button>
+            </div>
+          </div>
+
+          {mobileSecFeedback && (
+            <p className="py-3 text-xs text-indigo-600 dark:text-indigo-400 font-medium">
+              {mobileSecFeedback}
+            </p>
+          )}
         </div>
       </section>
 

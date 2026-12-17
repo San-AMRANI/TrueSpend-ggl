@@ -1,10 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Calculator,
+  CandlestickChart,
   Pencil,
   Plus,
   RefreshCw,
   TrendingDown,
+  TrendingUp,
   X,
 } from 'lucide-react';
 import {
@@ -46,6 +48,12 @@ import {
   toNullableNumber,
 } from './investments/formatters';
 import { StockLogo, formatAssetPrimaryLabel } from './investments/StockLogo';
+import {
+  computeCandlestickDomain,
+  enrichPointsWithCandles,
+  formatCandlePatternLabel,
+} from '../../lib/candlestickEngine';
+import { CandlestickBarShape } from './investments/CandlestickBarShape';
 
 interface InstrumentDetailModalProps {
   symbol: string | null;
@@ -101,6 +109,7 @@ export const InstrumentDetailModal: React.FC<InstrumentDetailModalProps> = ({
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [period, setPeriod] = useState<ChartPeriod>('6M');
+  const [chartStyle, setChartStyle] = useState<'candles' | 'area'>('candles');
   const [showSma20, setShowSma20] = useState(true);
   const [showSma50, setShowSma50] = useState(true);
   const [showSma200, setShowSma200] = useState(false);
@@ -174,15 +183,20 @@ export const InstrumentDetailModal: React.FC<InstrumentDetailModalProps> = ({
         macdHist: ind?.macdHistogram ?? null,
       };
     });
-    if (period === 'ALL') return full;
+    if (period === 'ALL') return enrichPointsWithCandles(full);
     if (period === 'YTD') {
       const yr = `${new Date().getFullYear()}-01-01`;
       const sliced = full.filter((b) => b.date >= yr);
-      return sliced.length >= 2 ? sliced : full;
+      return enrichPointsWithCandles(sliced.length >= 2 ? sliced : full);
     }
     const count = PERIOD_DAYS[period];
-    return full.slice(-count);
+    return enrichPointsWithCandles(full.slice(-count));
   }, [activeBars, indicators, period]);
+
+  const candleDomain = useMemo<[number, number] | ['auto', 'auto']>(() => {
+    if (chartStyle !== 'candles' || series.length === 0) return ['auto', 'auto'];
+    return computeCandlestickDomain(series, [], 0.06);
+  }, [chartStyle, series]);
 
   const symbolOrders = useMemo(
     () =>
@@ -476,21 +490,53 @@ export const InstrumentDetailModal: React.FC<InstrumentDetailModalProps> = ({
 
           {/* Chart Controls */}
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-0.5">
-              {(['1M', '3M', '6M', 'YTD', '1Y', 'ALL'] as ChartPeriod[]).map((p) => (
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-0.5">
+                {(['1M', '3M', '6M', 'YTD', '1Y', 'ALL'] as ChartPeriod[]).map((p) => (
+                  <button
+                    key={p}
+                    type="button"
+                    onClick={() => setPeriod(p)}
+                    className={`px-2.5 py-1 rounded-md font-medium ${
+                      period === p
+                        ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100'
+                        : 'text-slate-500'
+                    }`}
+                  >
+                    {p}
+                  </button>
+                ))}
+              </div>
+              <div
+                className="inline-flex rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-0.5"
+                role="group"
+                aria-label="Chart style"
+              >
                 <button
-                  key={p}
                   type="button"
-                  onClick={() => setPeriod(p)}
-                  className={`px-2.5 py-1 rounded-md font-medium ${
-                    period === p
+                  onClick={() => setChartStyle('candles')}
+                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-md font-medium ${
+                    chartStyle === 'candles'
                       ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100'
                       : 'text-slate-500'
                   }`}
                 >
-                  {p}
+                  <CandlestickChart className="h-3.5 w-3.5" />
+                  Candles
                 </button>
-              ))}
+                <button
+                  type="button"
+                  onClick={() => setChartStyle('area')}
+                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-md font-medium ${
+                    chartStyle === 'area'
+                      ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100'
+                      : 'text-slate-500'
+                  }`}
+                >
+                  <TrendingUp className="h-3.5 w-3.5" />
+                  Area
+                </button>
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
@@ -540,23 +586,42 @@ export const InstrumentDetailModal: React.FC<InstrumentDetailModalProps> = ({
                 <ComposedChart data={series} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
                   <CartesianGrid strokeDasharray="3 3" stroke="currentColor" className="text-slate-200 dark:text-slate-800" vertical={false} />
                   <XAxis dataKey="date" tick={{ fontSize: 10 }} tickLine={false} axisLine={false} />
-                  <YAxis tick={{ fontSize: 10 }} tickLine={false} axisLine={false} width={54} domain={['auto', 'auto']} />
+                  <YAxis tick={{ fontSize: 10 }} tickLine={false} axisLine={false} width={54} domain={candleDomain} />
                   <Tooltip
                     content={({ active, payload }) => {
                       if (!active || !payload?.length) return null;
                       const pt = payload[0].payload;
+                      const patternLabel = formatCandlePatternLabel(pt.candlePattern);
                       return (
                         <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs shadow-md tabular-nums">
-                          <div className="font-semibold mb-1">{pt.date}</div>
-                          <div>Close: {formatNative(pt.close, currency)}</div>
-                          <div className="text-slate-500">
-                            H {formatNative(pt.high, currency)} · L {formatNative(pt.low, currency)}
+                          <div className="flex items-center justify-between gap-3 font-semibold mb-1">
+                            <span>{pt.date}</span>
+                            {typeof pt.candleChangePct === 'number' && (
+                              <span className={signedTextClass(pt.candleChangePct)}>
+                                {formatSignedPct(pt.candleChangePct)}
+                              </span>
+                            )}
+                          </div>
+                          {patternLabel && chartStyle === 'candles' && (
+                            <div className="mb-1 inline-flex rounded bg-indigo-50 dark:bg-indigo-950/60 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700 dark:text-indigo-300">
+                              {patternLabel}
+                            </div>
+                          )}
+                          <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 text-[11px]">
+                            <span>O: {formatNative(pt.open, currency)}</span>
+                            <span>C: <strong>{formatNative(pt.close, currency)}</strong></span>
+                            <span>H: {formatNative(pt.high, currency)}</span>
+                            <span>L: {formatNative(pt.low, currency)}</span>
                           </div>
                         </div>
                       );
                     }}
                   />
-                  <Area type="monotone" dataKey="close" stroke="#4f46e5" fill="#4f46e5" fillOpacity={0.1} strokeWidth={2} dot={false} />
+                  {chartStyle === 'candles' ? (
+                    <Bar dataKey="candleRange" isAnimationActive={false} shape={<CandlestickBarShape />} />
+                  ) : (
+                    <Area type="monotone" dataKey="close" stroke="#4f46e5" fill="#4f46e5" fillOpacity={0.1} strokeWidth={2} dot={false} />
+                  )}
                   {showSma20 && <Line type="monotone" dataKey="sma20" stroke="#0284c7" strokeWidth={1.2} dot={false} connectNulls />}
                   {showSma50 && <Line type="monotone" dataKey="sma50" stroke="#f59e0b" strokeWidth={1.2} dot={false} connectNulls />}
                   {showSma200 && <Line type="monotone" dataKey="sma200" stroke="#8b5cf6" strokeWidth={1.2} dot={false} connectNulls />}

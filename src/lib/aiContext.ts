@@ -39,6 +39,7 @@ import {
   computeDataGameProfile,
   computeExecutiveKpiMatrix,
 } from './dataGameEngine.js';
+import { computeMerchantIntelligence } from './merchantIntelligence.js';
 
 export type AiDataFocusScope =
   | 'all'
@@ -1179,6 +1180,31 @@ export function buildAiContextSnapshot({
             }
           : {}),
       })),
+
+    merchantIntelligence: (() => {
+      const report = computeMerchantIntelligence(transactions);
+      return {
+        totalNormalizedMerchants: report.totalNormalizedMerchants,
+        mergedAliasCount: report.mergedAliasCount,
+        topMerchants: report.merchants.slice(0, 12).map((m) => ({
+          merchant: m.merchant,
+          primaryCategory: m.primaryCategory,
+          current30dSpendMad: m.current30dSpend,
+          priorAvg30dSpendMad: m.priorAvg30dSpend,
+          driftPct: m.driftPct,
+          txCount: m.txCount,
+          avgTicketMad: m.avgTicket,
+        })),
+        driftAlerts: report.driftAlerts.map((a) => ({
+          merchant: a.merchant,
+          primaryCategory: a.primaryCategory,
+          driftPct: a.driftPct,
+          driftDeltaMad: a.driftDeltaMad,
+          severity: a.severity,
+          message: a.message,
+        })),
+      };
+    })(),
 
     allRecentTransactions: sortedTransactions.slice(0, txLimit).map((transaction) => ({
       id: transaction.id,

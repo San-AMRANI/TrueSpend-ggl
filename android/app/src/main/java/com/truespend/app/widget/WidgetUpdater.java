@@ -25,7 +25,9 @@ public final class WidgetUpdater {
     public static final String ACTION_OPEN_ACCOUNTS = "open_accounts";
     public static final String ACTION_OPEN_TRANSACTIONS = "open_transactions";
     public static final String ACTION_OPEN_BUDGETS = "open_budgets";
+    public static final String ACTION_OPEN_INVESTMENTS = "open_investments";
     public static final String ACTION_OPEN_AI = "open_chat";
+    public static final String ACTION_OPEN_QUICK_LOG = "open_quick_log";
     public static final String ACTION_QUICK_EXPENSE = "quick_expense";
     public static final String ACTION_QUICK_INCOME = "quick_income";
 
@@ -219,9 +221,12 @@ public final class WidgetUpdater {
                 views.setTextColor(R.id.dp_status_pill, badgeColor);
                 setTriProgress(views, R.id.dp_progress_emerald, R.id.dp_progress_amber, R.id.dp_progress_rose, pct, tone);
 
+                long updatedAtMs = snap.optLong("updatedAtMs", 0);
+                boolean isStale = updatedAtMs > 0 && (System.currentTimeMillis() - updatedAtMs) > 30L * 60_000L;
                 String sub = "Spent " + WidgetSnapshotStore.formatWhole(spent)
                     + " / " + WidgetSnapshotStore.formatWhole(allowance) + " " + currency
-                    + (daysPayday > 0 ? " · " + daysPayday + "d payday" : " · Payday soon");
+                    + (daysPayday > 0 ? " · " + daysPayday + "d payday" : " · Payday soon")
+                    + (isStale ? " · " + WidgetSnapshotStore.formatUpdatedLabel(updatedAtMs) : "");
                 views.setTextViewText(R.id.dp_subline, sub);
 
                 views.setOnClickPendingIntent(R.id.btn_quick_expense, launchPendingIntent(context, ACTION_QUICK_EXPENSE, 103));
@@ -420,7 +425,12 @@ public final class WidgetUpdater {
                     footerColor = ContextCompat.getColor(context, R.color.widget_amber);
                 }
                 setTriProgress(views, R.id.qg_progress_emerald, R.id.qg_progress_amber, R.id.qg_progress_rose, pct, tone);
-                views.setTextViewText(R.id.qg_footer, health + " pts · " + (daysPayday > 0 ? daysPayday + "d payday" : "Payday"));
+                long qgUpdatedAtMs = snap.optLong("updatedAtMs", 0);
+                boolean qgStale = qgUpdatedAtMs > 0 && (System.currentTimeMillis() - qgUpdatedAtMs) > 60L * 60_000L;
+                String footerText = qgStale
+                    ? WidgetSnapshotStore.formatUpdatedLabel(qgUpdatedAtMs)
+                    : (health + " pts · " + (daysPayday > 0 ? daysPayday + "d payday" : "Payday"));
+                views.setTextViewText(R.id.qg_footer, footerText);
                 views.setTextColor(R.id.qg_footer, footerColor);
             }
             manager.updateAppWidget(id, views);

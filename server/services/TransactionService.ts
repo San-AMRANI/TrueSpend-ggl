@@ -6,6 +6,12 @@ import { debtRepository } from '../repositories/DebtRepository.js';
 import { payrollRepository } from '../repositories/PayrollRepository.js';
 import { walletService } from './WalletService.js';
 import { normalizeCategory } from '../../src/lib/categories.js';
+import {
+  parseCategorySplitsJson,
+  primaryCategoryForSplits,
+  validateCategorySplits,
+  type CategorySplitAllocation,
+} from '../../src/lib/categorySplits.js';
 import { coreAuditService } from './CoreAuditService.js';
 
 export interface SplitInput {
@@ -24,6 +30,7 @@ export interface CreateTransactionDTO {
   walletId: string; // Wallet UUID
   destinationWalletId?: string;
   category?: string;
+  categorySplits?: CategorySplitAllocation[] | null;
   notes?: string;
   transaction_date?: string;
   reimbursable_amount?: number;
@@ -130,9 +137,14 @@ export class TransactionService {
         ? parseFloat(partialPayableSplit.originalDebtAmount || partialPayableSplit.reimbursableAmount || '0') || 0
         : 0;
 
+      const parsedCategorySplits = parseCategorySplitsJson(
+        (transaction as any).categorySplitsJson,
+      );
+
       return {
         ...transaction,
         category: normalizeCategory(transaction.category),
+        categorySplits: parsedCategorySplits.length >= 2 ? parsedCategorySplits : null,
         reimbursableAmount:
           isPayableSettlementOrLoan || totalReimbursable <= 0 ? null : String(totalReimbursable),
         linkedContactId:
@@ -392,6 +404,16 @@ export class TransactionService {
         ? Number((nativeAmountNum * fxRate).toFixed(2))
         : Number(dto.amount);
 
+    let categorySplitsJson: string | null = null;
+    if (dto.type === 'Expense' && Array.isArray(dto.categorySplits) && dto.categorySplits.length > 0) {
+      const check = validateCategorySplits(dto.categorySplits, amountMadNum);
+      if (!check.valid) {
+        throw new Error(check.error || 'Invalid multi-category split allocation.');
+      }
+      categorySplitsJson = JSON.stringify(check.normalized);
+      assignedCategory = primaryCategoryForSplits(check.normalized, assignedCategory || '📦 Others');
+    }
+
     const normalizedCat = normalizeCategory(assignedCategory);
 
     let createdTx: any;
@@ -431,6 +453,7 @@ export class TransactionService {
             walletId: resolvedWalletId,
             destinationWalletId: resolvedDestWalletId,
             category: normalizedCat,
+            categorySplitsJson,
             notes: resolvedNotes,
             createdAt,
             contextId: validatedContextId,
@@ -962,10 +985,28 @@ export class TransactionService {
           ? await this.validateOptionalContextOwnership(userId, dto.contextId, txDb)
           : undefined;
 
+      let nextCategorySplitsJson: string | null | undefined = undefined;
+      if (current.type === 'Expense' && dto.categorySplits !== undefined) {
+        if (Array.isArray(dto.categorySplits) && dto.categorySplits.length > 0) {
+          const check = validateCategorySplits(dto.categorySplits, Number(dto.amount));
+          if (!check.valid) {
+            throw new Error(check.error || 'Invalid multi-category split allocation.');
+          }
+          nextCategorySplitsJson = JSON.stringify(check.normalized);
+          assignedCategory = primaryCategoryForSplits(
+            check.normalized,
+            assignedCategory || current.category || '📦 Others',
+          );
+        } else {
+          nextCategorySplitsJson = null;
+        }
+      }
+
       const updatePayload: any = {
         amount: String(dto.amount),
         category: normalizeCategory(assignedCategory),
         notes: dto.notes,
+        ...(nextCategorySplitsJson !== undefined ? { categorySplitsJson: nextCategorySplitsJson } : {}),
         ...(createdAt ? { createdAt } : {}),
         ...(validatedUpdateContextId !== undefined ? { contextId: validatedUpdateContextId } : {}),
         ...(resolvedUpdateWalletId !== undefined ? { walletId: resolvedUpdateWalletId } : {}),

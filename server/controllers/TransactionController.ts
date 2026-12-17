@@ -4,9 +4,10 @@ import { transactionService } from '../services/TransactionService.js';
 import { payrollService } from '../services/PayrollService.js';
 import { parseBankNotification } from '../services/BankNotificationParser.js';
 import { formatCleanBankNotificationNotes } from '../../src/lib/transactionNotes.js';
+import { findBankCapturePairing } from '../../src/lib/bankCapturePairing.js';
 import { db } from '../../src/db/index.js';
 import { transactions } from '../../src/db/schema.js';
-import { and, eq } from 'drizzle-orm';
+import { and, desc, eq } from 'drizzle-orm';
 
 export class TransactionController {
   async getTransactions(req: AuthRequest, res: Response) {
@@ -121,6 +122,43 @@ export class TransactionController {
         notes: proposal.notes,
       });
 
+      // Evaluate recent ledger entries for potential card refund, internal transfer, or duplicate pairing
+      const recentTxs = await db
+        .select({
+          id: transactions.id,
+          amount: transactions.amount,
+          type: transactions.type,
+          notes: transactions.notes,
+          category: transactions.category,
+          createdAt: transactions.createdAt,
+          walletId: transactions.walletId,
+        })
+        .from(transactions)
+        .where(eq(transactions.userId, req.dbUser.id))
+        .orderBy(desc(transactions.createdAt))
+        .limit(40);
+
+      const pairingSuggestion = findBankCapturePairing(
+        {
+          amount: proposal.amount,
+          type: proposal.type,
+          merchant: proposal.merchant,
+          notes: cleanNotes,
+          timestampMs: proposal.transactionDate
+            ? new Date(proposal.transactionDate).getTime()
+            : Date.now(),
+        },
+        recentTxs.map((t) => ({
+          id: t.id,
+          amount: String(t.amount),
+          type: t.type,
+          notes: t.notes || undefined,
+          category: t.category || '',
+          createdAt: t.createdAt ? new Date(t.createdAt).toISOString() : new Date().toISOString(),
+          walletId: t.walletId,
+        })),
+      );
+
       const created = await transactionService.createTransaction(req.dbUser.id, {
         amount: proposal.amount,
         nativeAmount: proposal.amount,
@@ -139,6 +177,7 @@ export class TransactionController {
         notes: cleanNotes,
         cleanNotes: true,
         proposal,
+        pairingSuggestion,
       });
     } catch (e: any) {
       console.error(e);

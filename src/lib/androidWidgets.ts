@@ -15,7 +15,10 @@ export type AndroidWidgetAction =
   | 'open_accounts'
   | 'open_transactions'
   | 'open_budgets'
+  | 'open_investments'
+  | 'open_settings'
   | 'open_chat'
+  | 'open_quick_log'
   | 'quick_expense'
   | 'quick_income';
 
@@ -281,8 +284,17 @@ export function dispatchWidgetAction(action: string | null | undefined): void {
     case 'open_budgets':
       window.dispatchEvent(new CustomEvent('truespend:setTab', { detail: 'budgets' }));
       break;
+    case 'open_investments':
+      window.dispatchEvent(new CustomEvent('truespend:setTab', { detail: 'investments' }));
+      break;
+    case 'open_settings':
+      window.dispatchEvent(new CustomEvent('truespend:setTab', { detail: 'settings' }));
+      break;
     case 'open_chat':
       window.dispatchEvent(new CustomEvent('truespend:setTab', { detail: 'chat' }));
+      break;
+    case 'open_quick_log':
+      window.dispatchEvent(new CustomEvent('truespend:openCommandPalette'));
       break;
     case 'quick_expense':
       window.dispatchEvent(new CustomEvent('truespend:openQuickTransaction', { detail: 'Expense' }));

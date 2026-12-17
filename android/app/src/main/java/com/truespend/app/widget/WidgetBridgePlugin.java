@@ -25,6 +25,13 @@ public class WidgetBridgePlugin extends Plugin {
     public static void handleLaunchIntent(Intent intent) {
         if (intent == null) return;
         String action = intent.getStringExtra(WidgetUpdater.EXTRA_WIDGET_ACTION);
+        if (TextUtils.isEmpty(action)) {
+            String tab = intent.getStringExtra("truespend_tab");
+            if (!TextUtils.isEmpty(tab)) {
+                action = "open_" + tab.trim();
+                intent.removeExtra("truespend_tab");
+            }
+        }
         if (TextUtils.isEmpty(action)) return;
         intent.removeExtra(WidgetUpdater.EXTRA_WIDGET_ACTION);
         WidgetBridgePlugin plugin = instance;

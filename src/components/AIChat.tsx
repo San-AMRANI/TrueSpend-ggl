@@ -73,6 +73,7 @@ import {
 } from '../lib/chatJsonParser';
 import type { AiActionImpactSimulation } from '../types';
 import { getApiUrl } from '../lib/capacitorBridge';
+import { generateProactiveSpexRoutines } from '../lib/spexRoutines';
 import { LiveVoiceSessionModal } from './chat/LiveVoiceSessionModal';
 
 /**
@@ -3189,6 +3190,83 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
                         })}
                       </div>
                     )}
+
+                    {/* Proactive Spex Cycle Briefings (1-tap Simulate -> Approve -> Execute routines) */}
+                    {(() => {
+                      const proactiveRoutines = generateProactiveSpexRoutines({
+                        kpis,
+                        transactions,
+                        budgets,
+                        goals,
+                        subscriptions,
+                        payrolls,
+                      });
+                      if (proactiveRoutines.length === 0) return null;
+                      return (
+                        <div className="mb-3 space-y-2">
+                          <div className="flex items-center justify-between">
+                            <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
+                              <Sparkles className="h-3.5 w-3.5" />
+                              Proactive Cycle Briefings
+                            </span>
+                            <span className="text-[10px] text-gray-400 dark:text-gray-500">
+                              1-tap Simulate &amp; Approve
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                            {proactiveRoutines.map((routine) => {
+                              const toneStyles =
+                                routine.tone === 'rose'
+                                  ? 'border-rose-200/80 dark:border-rose-900/60 bg-rose-50/40 dark:bg-rose-950/20'
+                                  : routine.tone === 'amber'
+                                  ? 'border-amber-200/80 dark:border-amber-900/60 bg-amber-50/40 dark:bg-amber-950/20'
+                                  : routine.tone === 'emerald'
+                                  ? 'border-emerald-200/80 dark:border-emerald-900/60 bg-emerald-50/40 dark:bg-emerald-950/20'
+                                  : 'border-indigo-200/80 dark:border-indigo-900/60 bg-indigo-50/40 dark:bg-indigo-950/20';
+                              const badgeStyles =
+                                routine.tone === 'rose'
+                                  ? 'text-rose-700 dark:text-rose-300 bg-rose-100/80 dark:bg-rose-900/40'
+                                  : routine.tone === 'amber'
+                                  ? 'text-amber-700 dark:text-amber-300 bg-amber-100/80 dark:bg-amber-900/40'
+                                  : routine.tone === 'emerald'
+                                  ? 'text-emerald-700 dark:text-emerald-300 bg-emerald-100/80 dark:bg-emerald-900/40'
+                                  : 'text-indigo-700 dark:text-indigo-300 bg-indigo-100/80 dark:bg-indigo-900/40';
+                              return (
+                                <button
+                                  key={routine.id}
+                                  type="button"
+                                  onClick={() => void handleSend(routine.actionPrompt)}
+                                  className={cn(
+                                    'group flex flex-col justify-between gap-2 rounded-xl border p-3 text-left transition-all hover:shadow-sm cursor-pointer',
+                                    toneStyles,
+                                  )}
+                                >
+                                  <div className="space-y-1">
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span className={cn('px-1.5 py-0.5 rounded text-[10px] font-bold', badgeStyles)}>
+                                        {routine.badge}
+                                      </span>
+                                      <span className="text-[11px] font-mono tabular-nums font-bold text-gray-800 dark:text-gray-100">
+                                        {routine.metricValue}
+                                      </span>
+                                    </div>
+                                    <p className="text-xs font-bold text-gray-900 dark:text-white leading-snug">
+                                      {routine.title}
+                                    </p>
+                                    <p className="text-[11px] text-gray-600 dark:text-gray-300 leading-snug line-clamp-2">
+                                      {routine.summary}
+                                    </p>
+                                  </div>
+                                  <span className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 group-hover:underline">
+                                    {routine.ctaLabel} →
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })()}
 
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                       {activeSuggestions.slice(0, 3).map((prompt) => {
