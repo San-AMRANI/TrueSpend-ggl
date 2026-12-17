@@ -45,6 +45,7 @@ import {
   signedTextClass,
   toneTextClass,
 } from './formatters';
+import { StockLogo, formatAssetPrimaryLabel } from './StockLogo';
 
 interface PortfolioOverviewViewProps {
   data: InvestmentsData;
@@ -85,6 +86,7 @@ export const PortfolioOverviewView: React.FC<PortfolioOverviewViewProps> = ({
   const [sortKey, setSortKey] = useState<SortKey>('value');
 
   const usdToMad = data.rates?.USD_TO_MAD || 9.95;
+  const moneyDec = displayCurrency === 'USD' ? 2 : 0;
   const fmt = (mad: number, dec = 2) =>
     maskIfPrivate(formatDisplay(mad, displayCurrency, usdToMad, dec), isPrivacyMode);
   const fmtSigned = (mad: number, dec = 2) =>
@@ -311,13 +313,13 @@ export const PortfolioOverviewView: React.FC<PortfolioOverviewViewProps> = ({
                             <div className="flex justify-between gap-4">
                               <span className="text-indigo-600 dark:text-indigo-400">Live Value</span>
                               <span className="font-medium text-slate-900 dark:text-slate-100">
-                                {fmt(pt.portfolioValueMad, 0)}
+                                {fmt(pt.portfolioValueMad, moneyDec)}
                               </span>
                             </div>
                             <div className="flex justify-between gap-4">
                               <span className="text-slate-500 dark:text-slate-400">Net Capital</span>
                               <span className="text-slate-700 dark:text-slate-300">
-                                {fmt(pt.initialCapitalMad, 0)}
+                                {fmt(pt.initialCapitalMad, moneyDec)}
                               </span>
                             </div>
                           </div>
@@ -348,7 +350,7 @@ export const PortfolioOverviewView: React.FC<PortfolioOverviewViewProps> = ({
                 <div className="h-full flex flex-col items-center justify-center text-center text-xs text-slate-500 dark:text-slate-400 px-4">
                   <BarChart3 className="h-5 w-5 mb-2 text-slate-400" />
                   <p>
-                    Today&apos;s live anchor is recorded ({fmt(data.totalPortfolioValueMad, 0)}). A
+                    Today&apos;s live anchor is recorded ({fmt(data.totalPortfolioValueMad, moneyDec)}). A
                     historical curve will plot automatically as daily snapshots accumulate.
                   </p>
                 </div>
@@ -449,7 +451,7 @@ export const PortfolioOverviewView: React.FC<PortfolioOverviewViewProps> = ({
                         return (
                           <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs shadow-md">
                             {row.label}:{' '}
-                            <span className="tabular-nums font-medium">{fmt(row.valueMad, 0)}</span>{' '}
+                            <span className="tabular-nums font-medium">{fmt(row.valueMad, moneyDec)}</span>{' '}
                             (<span className="tabular-nums">{row.pct.toFixed(1)}%</span>)
                           </div>
                         );
@@ -469,7 +471,7 @@ export const PortfolioOverviewView: React.FC<PortfolioOverviewViewProps> = ({
                   <div key={row.label} className="flex items-center justify-between gap-2 py-1.5">
                     <span className="text-slate-600 dark:text-slate-300 truncate">{row.label}</span>
                     <span className="text-slate-900 dark:text-slate-100 font-medium whitespace-nowrap tabular-nums">
-                      {fmt(row.valueMad, 0)}{' '}
+                      {fmt(row.valueMad, moneyDec)}{' '}
                       <span className="text-slate-500 dark:text-slate-400 font-normal">
                         ({row.pct.toFixed(1)}%)
                       </span>
@@ -561,7 +563,7 @@ export const PortfolioOverviewView: React.FC<PortfolioOverviewViewProps> = ({
                 <p>
                   No open stock positions yet. Your brokerage accounts hold{' '}
                   <span className="font-medium text-slate-900 dark:text-slate-100 tabular-nums">
-                    {fmt(data.liveUninvestedCashMad || 0, 0)}
+                    {fmt(data.liveUninvestedCashMad || 0, moneyDec)}
                   </span>{' '}
                   in investable cash.
                 </p>
@@ -602,6 +604,7 @@ export const PortfolioOverviewView: React.FC<PortfolioOverviewViewProps> = ({
                     const targetWt = parseFloat(pos.targetWeightPercent || '0') || 0;
                     const isManual = pos.source !== 'binance';
                     const isCash = isCashOrStablePosition(pos);
+                    const label = formatAssetPrimaryLabel(pos.companyName, pos.ticker);
 
                     return (
                       <tr
@@ -612,19 +615,25 @@ export const PortfolioOverviewView: React.FC<PortfolioOverviewViewProps> = ({
                           <button
                             type="button"
                             onClick={() => onInspectSymbol(pos.ticker)}
-                            className="text-left group"
+                            className="flex items-center gap-2.5 text-left group min-w-0"
                           >
-                            <div className="font-semibold text-slate-900 dark:text-slate-100 group-hover:text-indigo-600 dark:group-hover:text-indigo-400">
-                              {pos.ticker}
-                              {pos.source === 'binance' && (
-                                <span className="ml-1.5 text-[10px] font-normal text-slate-400">
-                                  Binance
-                                </span>
-                              )}
-                            </div>
-                            <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[210px]">
-                              {pos.companyName} · {pos.market}
-                              {pos.walletName ? ` · ${pos.walletName}` : ''}
+                            <StockLogo
+                              symbol={pos.rawHeldTicker || pos.ticker}
+                              companyName={pos.companyName}
+                              size="md"
+                            />
+                            <div className="min-w-0">
+                              <div className="font-semibold text-slate-900 dark:text-slate-100 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 truncate max-w-[200px]">
+                                {label.primary}
+                              </div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[210px]">
+                                {label.secondary ? `${label.secondary} · ` : ''}{pos.market}
+                                {pos.source === 'binance'
+                                  ? ' · Binance'
+                                  : pos.walletName
+                                  ? ` · ${pos.walletName}`
+                                  : ''}
+                              </div>
                             </div>
                           </button>
                         </td>
@@ -632,9 +641,18 @@ export const PortfolioOverviewView: React.FC<PortfolioOverviewViewProps> = ({
                           {isPrivacyMode ? '••••' : formatQty(pos.sharesNum)}
                         </td>
                         <td className="py-2.5 px-3 text-right tabular-nums text-slate-600 dark:text-slate-400">
-                          {pos.avgCostNum > 0
-                            ? formatNative(pos.avgCostNum, pos.currency)
-                            : '—'}
+                          <div>
+                            {pos.avgCostNum > 0
+                              ? formatNative(pos.avgCostNum, pos.currency)
+                              : '—'}
+                          </div>
+                          {(pos.costBasisSource === 'capital_allocated' ||
+                            pos.costBasisSource === 'spot_mark') &&
+                            pos.avgCostNum > 0 && (
+                              <div className="text-[10px] text-slate-400 dark:text-slate-500">
+                                {pos.costBasisSource === 'capital_allocated' ? 'est.' : 'mark'}
+                              </div>
+                            )}
                         </td>
                         <td className="py-2.5 px-3 text-right tabular-nums">
                           <div className="font-medium text-slate-900 dark:text-slate-100">
@@ -724,27 +742,35 @@ export const PortfolioOverviewView: React.FC<PortfolioOverviewViewProps> = ({
               {filteredHoldings.map((pos) => {
                 const signal = computeTradePlanSignal(pos);
                 const isManual = pos.source !== 'binance';
+                const label = formatAssetPrimaryLabel(pos.companyName, pos.ticker);
                 return (
                   <div key={pos.id} className="p-4 space-y-2.5">
                     <div className="flex items-start justify-between gap-2">
                       <button
                         type="button"
                         onClick={() => onInspectSymbol(pos.ticker)}
-                        className="text-left min-w-0"
+                        className="flex items-center gap-2.5 text-left min-w-0"
                       >
-                        <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                          {pos.ticker}
-                        </div>
-                        <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                          {pos.companyName} · {pos.market}
+                        <StockLogo
+                          symbol={pos.rawHeldTicker || pos.ticker}
+                          companyName={pos.companyName}
+                          size="md"
+                        />
+                        <div className="min-w-0">
+                          <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                            {label.primary}
+                          </div>
+                          <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                            {label.secondary ? `${label.secondary} · ` : ''}{pos.market}
+                          </div>
                         </div>
                       </button>
                       <div className="text-right tabular-nums shrink-0">
                         <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                          {fmt(pos.marketValueMad, 0)}
+                          {fmt(pos.marketValueMad, moneyDec)}
                         </div>
                         <div className={`text-xs font-medium ${signedTextClass(pos.unrealizedPnlMad)}`}>
-                          {fmtSigned(pos.unrealizedPnlMad, 0)} (
+                          {fmtSigned(pos.unrealizedPnlMad, moneyDec)} (
                           {isPrivacyMode ? '••%' : formatSignedPct(pos.unrealizedPnlPercent)})
                         </div>
                       </div>
@@ -753,8 +779,13 @@ export const PortfolioOverviewView: React.FC<PortfolioOverviewViewProps> = ({
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
                       <span>
                         {isPrivacyMode ? '••••' : formatQty(pos.sharesNum)} sh · Avg{' '}
-                        {formatNative(pos.avgCostNum, pos.currency)} · Now{' '}
-                        {formatNative(pos.currentPriceNum, pos.currency)}
+                        {formatNative(pos.avgCostNum, pos.currency)}
+                        {pos.costBasisSource === 'capital_allocated'
+                          ? ' est.'
+                          : pos.costBasisSource === 'spot_mark'
+                          ? ' mark'
+                          : ''}{' '}
+                        · Now {formatNative(pos.currentPriceNum, pos.currency)}
                       </span>
                       <span className={`font-medium ${toneTextClass(signal.tone)}`}>
                         {signal.label}

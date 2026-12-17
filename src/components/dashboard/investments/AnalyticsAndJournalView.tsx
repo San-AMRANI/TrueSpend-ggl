@@ -28,6 +28,7 @@ import {
   maskIfPrivate,
   signedTextClass,
 } from './formatters';
+import { StockLogo, formatAssetPrimaryLabel } from './StockLogo';
 
 interface AnalyticsAndJournalViewProps {
   data: InvestmentsData;
@@ -36,6 +37,7 @@ interface AnalyticsAndJournalViewProps {
   onDeleteOrder: (id: string) => Promise<void>;
   onOpenDividendModal: () => void;
   onDeleteDividendEvent: (id: string) => Promise<void>;
+  onOpenHistory?: () => void;
 }
 
 export const AnalyticsAndJournalView: React.FC<AnalyticsAndJournalViewProps> = ({
@@ -45,6 +47,7 @@ export const AnalyticsAndJournalView: React.FC<AnalyticsAndJournalViewProps> = (
   onDeleteOrder,
   onOpenDividendModal,
   onDeleteDividendEvent,
+  onOpenHistory,
 }) => {
   const [attrMode, setAttrMode] = useState<'holding' | 'sector'>('holding');
   const [actionFilter, setActionFilter] = useState<'ALL' | 'BUY' | 'SELL' | 'DIVIDEND'>('ALL');
@@ -52,10 +55,25 @@ export const AnalyticsAndJournalView: React.FC<AnalyticsAndJournalViewProps> = (
   const [deletingOrderId, setDeletingOrderId] = useState<string | null>(null);
 
   const usdToMad = data.rates?.USD_TO_MAD || 9.95;
+  const moneyDec = displayCurrency === 'USD' ? 2 : 0;
   const fmt = (mad: number, dec = 2) =>
     maskIfPrivate(formatDisplay(mad, displayCurrency, usdToMad, dec), isPrivacyMode);
   const fmtSigned = (mad: number, dec = 2) =>
     maskIfPrivate(formatSignedDisplay(mad, displayCurrency, usdToMad, dec), isPrivacyMode);
+
+  const companyNameByTicker = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const c of data.catalog || []) {
+      if (c.ticker && c.companyName) map.set(c.ticker.toUpperCase(), c.companyName);
+    }
+    for (const b of data.binance?.balances || []) {
+      if (b.asset && b.assetName) map.set(b.asset.toUpperCase(), b.assetName);
+    }
+    for (const p of [...(data.watchlistPositions || []), ...(data.positions || [])]) {
+      if (p.ticker && p.companyName) map.set(p.ticker.toUpperCase(), p.companyName);
+    }
+    return map;
+  }, [data.catalog, data.binance?.balances, data.watchlistPositions, data.positions]);
 
   const recon = data.capitalReconciliation;
   const positions = useMemo(
@@ -169,19 +187,25 @@ export const AnalyticsAndJournalView: React.FC<AnalyticsAndJournalViewProps> = (
   const dividendsMad = recon?.dividendsEarnedMad ?? data.totalDividendsCollectedMad ?? 0;
   const feesMad = recon?.totalFeesPaidMad ?? journal?.totalFeesPaidMad ?? 0;
   const reconAdjMad = recon?.reconciliationAdjustmentsMad ?? 0;
+  const p2pFxGapMad = recon?.p2pFxGapMad ?? 0;
+  const stableConvGapMad = recon?.stablecoinConversionGapMad ?? 0;
   const unexplainedDriftMad =
-    recon?.unexplainedDriftMad ?? (recon ? (recon.fxAndFundingSpreadMad ?? 0) - reconAdjMad : 0);
+    recon?.unexplainedDriftMad ??
+    (recon ? (recon.fxAndFundingSpreadMad ?? 0) - reconAdjMad - p2pFxGapMad - stableConvGapMad : 0);
   const netReturnMad =
     data.netTotalReturnMad ??
+    recon?.netCapitalPnlMad ??
     recon?.totalReturnWithDividendsMad ??
     unrealizedMad + realizedGrossMad + dividendsMad - feesMad + reconAdjMad;
   const netCapitalMad = recon?.netCapitalContributedMad ?? data.netCapitalContributedMad ?? 0;
   const allTimeReturnPct =
     netCapitalMad > 0.01
-      ? recon?.totalReturnWithDividendsPercent ??
-        data.netTotalReturnPercent ??
-        returnMetrics.totalReturnWithDividendsPercent
+      ? data.netTotalReturnPercent ??
+        recon?.netCapitalPnlPercent ??
+        returnMetrics.allTimeSimpleReturnPercent
       : null;
+  const estExitFeesMad = recon?.estimatedExitFeesMad ?? 0;
+  const afterExitReturnMad = netReturnMad - estExitFeesMad;
 
   return (
     <div className="space-y-5">
@@ -304,7 +328,7 @@ export const AnalyticsAndJournalView: React.FC<AnalyticsAndJournalViewProps> = (
               <div className="flex justify-between py-2">
                 <span className="text-slate-500 dark:text-slate-400">Open Unrealized P&amp;L</span>
                 <span className={`font-medium tabular-nums ${signedTextClass(unrealizedMad)}`}>
-                  {fmtSigned(unrealizedMad, 0)}
+                  {fmtSigned(unrealizedMad, moneyDec)}
                 </span>
               </div>
               <div className="flex justify-between py-2">
@@ -312,19 +336,19 @@ export const AnalyticsAndJournalView: React.FC<AnalyticsAndJournalViewProps> = (
                   Realized P&amp;L {realizedSellFeesMad > 0.005 ? '(gross)' : '(closed)'}
                 </span>
                 <span className={`font-medium tabular-nums ${signedTextClass(realizedGrossMad)}`}>
-                  {fmtSigned(realizedGrossMad, 0)}
+                  {fmtSigned(realizedGrossMad, moneyDec)}
                 </span>
               </div>
               <div className="flex justify-between py-2">
                 <span className="text-slate-500 dark:text-slate-400">Dividends Collected</span>
                 <span className="font-medium text-emerald-600 dark:text-emerald-400 tabular-nums">
-                  +{fmt(dividendsMad, 0)}
+                  +{fmt(dividendsMad, moneyDec)}
                 </span>
               </div>
               <div className="flex justify-between py-2">
                 <span className="text-slate-500 dark:text-slate-400">Recorded Fees &amp; Taxes</span>
                 <span className="font-medium text-rose-600 dark:text-rose-400 tabular-nums">
-                  −{fmt(Math.abs(feesMad), 0)}
+                  −{fmt(Math.abs(feesMad), moneyDec)}
                 </span>
               </div>
               {Math.abs(reconAdjMad) >= 0.01 && (
@@ -333,25 +357,54 @@ export const AnalyticsAndJournalView: React.FC<AnalyticsAndJournalViewProps> = (
                     Reconciliation Adjustments
                   </span>
                   <span className={`font-medium tabular-nums ${signedTextClass(reconAdjMad)}`}>
-                    {fmtSigned(reconAdjMad, 0)}
+                    {fmtSigned(reconAdjMad, moneyDec)}
+                  </span>
+                </div>
+              )}
+              {Math.abs(p2pFxGapMad) >= 0.5 && (
+                <div className="flex justify-between py-2">
+                  <span className="text-slate-500 dark:text-slate-400">P2P / FX Funding Gap</span>
+                  <span
+                    className={`font-medium tabular-nums ${
+                      p2pFxGapMad < 0
+                        ? 'text-amber-600 dark:text-amber-400'
+                        : 'text-emerald-600 dark:text-emerald-400'
+                    }`}
+                  >
+                    {fmtSigned(p2pFxGapMad, moneyDec)}
+                  </span>
+                </div>
+              )}
+              {Math.abs(stableConvGapMad) >= 0.01 && (
+                <div className="flex justify-between py-2">
+                  <span className="text-slate-500 dark:text-slate-400">
+                    USDT → USD Convert Spread
+                  </span>
+                  <span className={`font-medium tabular-nums ${signedTextClass(stableConvGapMad)}`}>
+                    {fmtSigned(stableConvGapMad, 2)}
                   </span>
                 </div>
               )}
               {Math.abs(unexplainedDriftMad) >= 0.5 && (
                 <div className="flex justify-between py-2">
-                  <span className="text-slate-500 dark:text-slate-400">FX / Funding / Drift</span>
+                  <span className="text-slate-500 dark:text-slate-400">Other FX / Drift</span>
                   <span className={`font-medium tabular-nums ${signedTextClass(unexplainedDriftMad)}`}>
-                    {fmtSigned(unexplainedDriftMad, 0)}
+                    {fmtSigned(unexplainedDriftMad, moneyDec)}
                   </span>
                 </div>
               )}
               <div className="flex justify-between py-2.5 text-sm font-semibold">
                 <span className="text-slate-900 dark:text-slate-100">True Net Return</span>
                 <span className={`tabular-nums ${signedTextClass(netReturnMad)}`}>
-                  {fmtSigned(netReturnMad, 0)}
+                  {fmtSigned(netReturnMad, moneyDec)}
                 </span>
               </div>
             </div>
+            {estExitFeesMad > 0.01 && (
+              <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                After est. exit fees ({fmt(estExitFeesMad, 2)}): {fmtSigned(afterExitReturnMad, moneyDec)}
+              </p>
+            )}
           </div>
           {returnMetrics.insufficientHistoryReason && (
             <p className="mt-2 text-[11px] text-slate-400 leading-relaxed">
@@ -370,11 +423,29 @@ export const AnalyticsAndJournalView: React.FC<AnalyticsAndJournalViewProps> = (
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs">
             <div>
               <div className="text-slate-500 dark:text-slate-400">Largest Position</div>
-              <div className="mt-0.5 font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
-                {risk.concentration.largestPositionTicker || '—'}{' '}
-                {risk.concentration.largestPositionWeightPercent > 0
-                  ? `(${risk.concentration.largestPositionWeightPercent.toFixed(1)}%)`
-                  : ''}
+              <div className="mt-0.5 flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+                {risk.concentration.largestPositionTicker && (
+                  <StockLogo
+                    symbol={risk.concentration.largestPositionTicker}
+                    companyName={companyNameByTicker.get(
+                      risk.concentration.largestPositionTicker.toUpperCase()
+                    )}
+                    size="xs"
+                  />
+                )}
+                <span className="truncate">
+                  {risk.concentration.largestPositionTicker
+                    ? formatAssetPrimaryLabel(
+                        companyNameByTicker.get(
+                          risk.concentration.largestPositionTicker.toUpperCase()
+                        ),
+                        risk.concentration.largestPositionTicker
+                      ).primary
+                    : '—'}{' '}
+                  {risk.concentration.largestPositionWeightPercent > 0
+                    ? `(${risk.concentration.largestPositionWeightPercent.toFixed(1)}%)`
+                    : ''}
+                </span>
               </div>
             </div>
             <div>
@@ -519,8 +590,26 @@ export const AnalyticsAndJournalView: React.FC<AnalyticsAndJournalViewProps> = (
                       <td className="py-2 pl-4 pr-2 text-slate-500 dark:text-slate-400 whitespace-nowrap">
                         {formatShortDate(ev.paymentDate)}
                       </td>
-                      <td className="py-2 px-2 font-semibold text-slate-900 dark:text-slate-100">
-                        {ev.ticker}
+                      <td className="py-2 px-2">
+                        {(() => {
+                          const cname = companyNameByTicker.get(ev.ticker.toUpperCase());
+                          const lbl = formatAssetPrimaryLabel(cname, ev.ticker);
+                          return (
+                            <div className="flex items-center gap-2 min-w-0">
+                              <StockLogo symbol={ev.ticker} companyName={cname} size="sm" />
+                              <div className="min-w-0">
+                                <span className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                                  {lbl.primary}
+                                </span>
+                                {lbl.secondary && (
+                                  <span className="ml-1 text-[10px] text-slate-400">
+                                    {lbl.secondary}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })()}
                       </td>
                       <td className="py-2 px-2 capitalize text-slate-600 dark:text-slate-300">
                         {ev.status}
@@ -571,6 +660,15 @@ export const AnalyticsAndJournalView: React.FC<AnalyticsAndJournalViewProps> = (
               )}
             </div>
             <div className="flex flex-wrap items-center gap-2">
+              {onOpenHistory && (
+                <button
+                  type="button"
+                  onClick={onOpenHistory}
+                  className="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+                >
+                  Open full trade history
+                </button>
+              )}
               <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-0.5 text-xs">
                 {(['ALL', 'BUY', 'SELL', 'DIVIDEND'] as const).map((act) => (
                   <button
@@ -634,8 +732,30 @@ export const AnalyticsAndJournalView: React.FC<AnalyticsAndJournalViewProps> = (
                       <td className="py-2.5 pl-4 pr-3 text-slate-500 dark:text-slate-400 whitespace-nowrap">
                         {formatShortDate(ord.executedAt)}
                       </td>
-                      <td className="py-2.5 px-3 font-semibold text-slate-900 dark:text-slate-100">
-                        {ord.ticker || '—'}
+                      <td className="py-2.5 px-3">
+                        {ord.ticker ? (
+                          (() => {
+                            const cname = companyNameByTicker.get(ord.ticker.toUpperCase());
+                            const lbl = formatAssetPrimaryLabel(cname, ord.ticker);
+                            return (
+                              <div className="flex items-center gap-2 min-w-0">
+                                <StockLogo symbol={ord.ticker} companyName={cname} size="sm" />
+                                <div className="min-w-0">
+                                  <div className="font-semibold text-slate-900 dark:text-slate-100 truncate max-w-[150px]">
+                                    {lbl.primary}
+                                  </div>
+                                  {lbl.secondary && (
+                                    <div className="text-[10px] text-slate-400 leading-tight">
+                                      {lbl.secondary}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })()
+                        ) : (
+                          '—'
+                        )}
                       </td>
                       <td
                         className={`py-2.5 px-3 font-semibold ${
@@ -655,13 +775,13 @@ export const AnalyticsAndJournalView: React.FC<AnalyticsAndJournalViewProps> = (
                         {formatNative(parseFloat(ord.pricePerShare || '0'), ord.currency || 'USD')}
                       </td>
                       <td className="py-2.5 px-3 text-right font-medium text-slate-900 dark:text-slate-100">
-                        {fmt(totalMad, 0)}
+                        {fmt(totalMad, moneyDec)}
                       </td>
                       <td className="py-2.5 px-3 text-right text-slate-500 dark:text-slate-400">
                         {feeMad > 0 ? fmt(feeMad, 2) : '—'}
                       </td>
                       <td className={`py-2.5 px-3 text-right font-medium ${signedTextClass(pnlMad)}`}>
-                        {ord.action === 'SELL' ? fmtSigned(pnlMad, 0) : '—'}
+                        {ord.action === 'SELL' ? fmtSigned(pnlMad, moneyDec) : '—'}
                       </td>
                       <td className="py-2.5 px-3 hidden lg:table-cell text-slate-500 dark:text-slate-400 max-w-[200px] truncate">
                         {ord.notes || ord.walletName || '—'}

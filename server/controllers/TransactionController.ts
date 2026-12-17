@@ -52,7 +52,6 @@ export class TransactionController {
       res.status(e.message?.includes('not found') ? 404 : 400).json({ error: e.message || 'Unable to update transaction' });
     }
   }
-
   async ingestBankNotification(req: AuthRequest, res: Response) {
     try {
       const title = typeof req.body?.title === 'string' ? req.body.title : '';

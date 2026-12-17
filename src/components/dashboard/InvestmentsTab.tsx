@@ -2,8 +2,11 @@ import React, { useCallback, useMemo, useState } from 'react';
 import type {
   BinancePersonalTrade,
   BinanceSymbolTradeSummary,
+  BinanceTradeHistoryPayload,
   DashboardTab,
   DividendEventRecord,
+  FundingChannel,
+  FundingReceivedAsset,
   InvestmentsData,
   StockCatalogItem,
   StockMarketType,
@@ -16,6 +19,7 @@ import { dashboardService } from '../../services/api/dashboardService';
 import { InstrumentDetailModal } from './InstrumentDetailModal';
 import {
   DisplayCurrency,
+  FundingReceiptModalDraft,
   HelperPrefill,
   OrderModalDraft,
   PositionModalDraft,
@@ -27,12 +31,14 @@ import {
 } from './investments/formatters';
 import { StocksHeaderAndKpis } from './investments/StocksHeaderAndKpis';
 import { PortfolioOverviewView } from './investments/PortfolioOverviewView';
+import { TradeHistoryView } from './investments/TradeHistoryView';
 import { WatchlistAndMarketsView } from './investments/WatchlistAndMarketsView';
 import { CapitalAndAccountsView } from './investments/CapitalAndAccountsView';
 import { TradingHelpersView } from './investments/TradingHelpersView';
 import { AnalyticsAndJournalView } from './investments/AnalyticsAndJournalView';
 import {
   DividendEventModal,
+  FundingReceiptModal,
   NewBrokerageModal,
   OrderModal,
   PositionModal,
@@ -107,12 +113,26 @@ interface InvestmentsTabProps {
     investmentWalletId?: string;
     amountMad: number;
     notes?: string;
+    channel?: FundingChannel;
+    receivedAmount?: number;
+    receivedAsset?: FundingReceivedAsset;
+    spotUsdToMad?: number;
+    feeAmount?: number;
+    externalOrderId?: string;
+    receiptNotes?: string;
   }) => Promise<any>;
   onFetchBinanceTrades?: (params: {
     symbol: string;
     limit?: number;
     refresh?: boolean;
   }) => Promise<{ trades: BinancePersonalTrade[]; summary: BinanceSymbolTradeSummary }>;
+  onFetchBinanceHistory?: (params: {
+    days?: number;
+    symbol?: string;
+    side?: 'BUY' | 'SELL';
+    limit?: number;
+    refresh?: boolean;
+  }) => Promise<BinanceTradeHistoryPayload>;
   onRefreshInvestments?: (forceRefresh?: boolean) => Promise<any>;
   onCreateWallet?: (payload: {
     name: string;
@@ -127,6 +147,7 @@ interface InvestmentsTabProps {
 
 const SUB_TABS: { id: StocksSubView; label: string }[] = [
   { id: 'overview', label: 'Overview' },
+  { id: 'history', label: 'Trade History' },
   { id: 'watchlist', label: 'Watchlist & Markets' },
   { id: 'capital', label: 'Capital & Accounts' },
   { id: 'helpers', label: 'Helpers' },
@@ -146,6 +167,8 @@ export const InvestmentsTab: React.FC<InvestmentsTabProps> = ({
   onFundInvestmentWallet,
   onSyncBinanceWallet,
   onLogWalletCapitalTransfer,
+  onFetchBinanceTrades,
+  onFetchBinanceHistory,
   onRefreshInvestments,
   onCreateWallet,
   onSearchStocks,
@@ -160,6 +183,7 @@ export const InvestmentsTab: React.FC<InvestmentsTabProps> = ({
   const [positionDraft, setPositionDraft] = useState<PositionModalDraft | null>(null);
   const [orderDraft, setOrderDraft] = useState<OrderModalDraft | null>(null);
   const [transferDraft, setTransferDraft] = useState<TransferModalDraft | null>(null);
+  const [receiptDraft, setReceiptDraft] = useState<FundingReceiptModalDraft | null>(null);
   const [reconcileDraft, setReconcileDraft] = useState<ReconcileModalDraft | null>(null);
   const [showNewBrokerage, setShowNewBrokerage] = useState(false);
   const [showDividendModal, setShowDividendModal] = useState(false);
@@ -258,7 +282,8 @@ export const InvestmentsTab: React.FC<InvestmentsTabProps> = ({
                   currentBalanceMad:
                     firstInvWallet.ledgerBalanceMad ?? firstInvWallet.uninvestedCashMad,
                   suggestedBalanceMad: firstInvWallet.isBinanceConnected
-                    ? firstInvWallet.binanceStablecoinCashMad
+                    ? investmentsData.binance?.totalCombinedValueMad ??
+                      firstInvWallet.binanceStablecoinCashMad
                     : undefined,
                 })
             : undefined
@@ -313,6 +338,25 @@ export const InvestmentsTab: React.FC<InvestmentsTabProps> = ({
           onOpenFund={() => setTransferDraft({ direction: 'deposit' })}
           onNavigateSubView={setSubView}
           onOpenHelper={handleOpenHelper}
+        />
+      )}
+
+      {subView === 'history' && (
+        <TradeHistoryView
+          data={investmentsData}
+          displayCurrency={displayCurrency}
+          isPrivacyMode={isPrivacyMode}
+          onFetchBinanceHistory={onFetchBinanceHistory}
+          onInspectSymbol={setInspectSymbol}
+          onDeleteOrder={async (id) => {
+            try {
+              await onDeleteOrder(id);
+              emitStocksToast('Order deleted and position recalculated.');
+            } catch (err) {
+              emitStocksToast(extractErrorMessage(err, 'Failed to delete order.'), 'error');
+            }
+          }}
+          onOpenLogTrade={() => setOrderDraft({ action: 'BUY' })}
         />
       )}
 
@@ -376,6 +420,8 @@ export const InvestmentsTab: React.FC<InvestmentsTabProps> = ({
               : undefined
           }
           onInspectSymbol={setInspectSymbol}
+          onEditFundingReceipt={(flow) => setReceiptDraft({ flow })}
+          onOpenHistory={() => setSubView('history')}
         />
       )}
 
@@ -436,6 +482,7 @@ export const InvestmentsTab: React.FC<InvestmentsTabProps> = ({
               emitStocksToast(extractErrorMessage(err, 'Failed to delete dividend event.'), 'error');
             }
           }}
+          onOpenHistory={() => setSubView('history')}
         />
       )}
 
@@ -483,6 +530,8 @@ export const InvestmentsTab: React.FC<InvestmentsTabProps> = ({
           draft={transferDraft}
           wallets={wallets}
           safeToSpendMad={safeToSpendMad}
+          usdToMad={usdToMad}
+          eurToMad={investmentsData.rates?.EUR_TO_MAD}
           onClose={() => setTransferDraft(null)}
           onSubmit={async (payload) => {
             if (onLogWalletCapitalTransfer) {
@@ -500,6 +549,26 @@ export const InvestmentsTab: React.FC<InvestmentsTabProps> = ({
                 ? 'Capital deposited to investment account.'
                 : 'Capital withdrawn to bank wallet.'
             );
+          }}
+        />
+      )}
+
+      {receiptDraft && (
+        <FundingReceiptModal
+          draft={receiptDraft}
+          usdToMad={usdToMad}
+          eurToMad={investmentsData.rates?.EUR_TO_MAD}
+          unmatchedP2pOrders={investmentsData.fundingConversion?.unmatchedP2pOrders}
+          onClose={() => setReceiptDraft(null)}
+          onSave={async (transactionId, payload) => {
+            await dashboardService.upsertFundingReceipt(transactionId, payload);
+            await refreshAfterMutation();
+            emitStocksToast('P2P conversion receipt saved.');
+          }}
+          onClear={async (transactionId) => {
+            await dashboardService.deleteFundingReceipt(transactionId);
+            await refreshAfterMutation();
+            emitStocksToast('P2P receipt cleared.');
           }}
         />
       )}
@@ -549,6 +618,10 @@ export const InvestmentsTab: React.FC<InvestmentsTabProps> = ({
         }
         orders={investmentsData.orders}
         dividendEvents={investmentsData.dividendEvents}
+        binanceTrades={investmentsData.binance?.recentTrades}
+        binanceCorpActions={investmentsData.binance?.corporateActions}
+        binanceConnected={Boolean(investmentsData.binance?.connected)}
+        onFetchBinanceTrades={onFetchBinanceTrades}
         usdToMadRate={usdToMad}
         onOpenOrderModal={(pos, action) =>
           setOrderDraft({

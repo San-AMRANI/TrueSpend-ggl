@@ -3,6 +3,8 @@ import { App as CapApp } from '@capacitor/app';
 import { StatusBar, Style } from '@capacitor/status-bar';
 import { SplashScreen } from '@capacitor/splash-screen';
 import { Haptics, ImpactStyle } from '@capacitor/haptics';
+import { flushOfflineOutbox } from './offlineOutbox';
+import { getApiAccessToken } from '../services/api/apiClient';
 
 const STORAGE_KEY_API_BASE = 'truespend_capacitor_api_base_url';
 const DEFAULT_CLOUD_API_URL =

@@ -211,6 +211,30 @@ export const investmentSettings = pgTable('investment_settings', {
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
 
+export const investmentFundingReceipts = pgTable(
+  'investment_funding_receipts',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    userId: uuid('user_id').references(() => users.id, { onDelete: 'cascade' }).notNull(),
+    transactionId: uuid('transaction_id').references(() => transactions.id, { onDelete: 'cascade' }).notNull(),
+    channel: text('channel').default('P2P').notNull(), // 'P2P' | 'CARD' | 'WIRE' | 'CRYPTO' | 'OTHER'
+    receivedAmount: decimal('received_amount').notNull(),
+    receivedAsset: text('received_asset').default('USDT').notNull(), // 'USDT' | 'USDC' | 'FDUSD' | 'USD' | 'EUR'
+    effectiveRateMad: decimal('effective_rate_mad'),
+    spotUsdToMad: decimal('spot_usd_to_mad'),
+    feeAmount: decimal('fee_amount').default('0'),
+    feeAsset: text('fee_asset'),
+    externalOrderId: text('external_order_id'),
+    notes: text('notes'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('investment_funding_receipts_user_tx_unique').on(table.userId, table.transactionId),
+    index('investment_funding_receipts_user_id_idx').on(table.userId),
+  ]
+);
+
 export const users = pgTable('users', {
   id: uuid('id').defaultRandom().primaryKey(),
   uid: text('uid').notNull().unique(),

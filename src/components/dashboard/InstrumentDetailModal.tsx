@@ -21,6 +21,9 @@ import {
 } from 'recharts';
 import { dashboardService } from '../../services/api/dashboardService';
 import type {
+  BinanceCorporateActionRecord,
+  BinancePersonalTrade,
+  BinanceSymbolTradeSummary,
   DailyOhlcvBar,
   DividendEventRecord,
   InstrumentDetailPayload,
@@ -42,6 +45,7 @@ import {
   signedTextClass,
   toNullableNumber,
 } from './investments/formatters';
+import { StockLogo, formatAssetPrimaryLabel } from './investments/StockLogo';
 
 interface InstrumentDetailModalProps {
   symbol: string | null;
@@ -50,6 +54,14 @@ interface InstrumentDetailModalProps {
   storedBars?: DailyOhlcvBar[];
   orders?: StockOrder[];
   dividendEvents?: DividendEventRecord[];
+  binanceTrades?: BinancePersonalTrade[];
+  binanceCorpActions?: BinanceCorporateActionRecord[];
+  binanceConnected?: boolean;
+  onFetchBinanceTrades?: (params: {
+    symbol: string;
+    limit?: number;
+    refresh?: boolean;
+  }) => Promise<{ trades: BinancePersonalTrade[]; summary: BinanceSymbolTradeSummary }>;
   usdToMadRate: number;
   onOpenOrderModal?: (pos: StockPosition, action: 'BUY' | 'SELL' | 'DIVIDEND') => void;
   onQuickAddStock?: (ticker: string) => void;
@@ -74,6 +86,10 @@ export const InstrumentDetailModal: React.FC<InstrumentDetailModalProps> = ({
   storedBars,
   orders = [],
   dividendEvents = [],
+  binanceTrades = [],
+  binanceCorpActions = [],
+  binanceConnected = false,
+  onFetchBinanceTrades,
   onOpenOrderModal,
   onQuickAddStock,
   onSizePosition,
@@ -90,6 +106,7 @@ export const InstrumentDetailModal: React.FC<InstrumentDetailModalProps> = ({
   const [showSma200, setShowSma200] = useState(false);
   const [showBollinger, setShowBollinger] = useState(false);
   const [oscillator, setOscillator] = useState<'none' | 'rsi' | 'macd'>('none');
+  const [fetchedBinanceTrades, setFetchedBinanceTrades] = useState<BinancePersonalTrade[]>([]);
 
   const canonicalTicker = useMemo(() => {
     if (!symbol) return '';
@@ -183,6 +200,59 @@ export const InstrumentDetailModal: React.FC<InstrumentDetailModalProps> = ({
     [dividendEvents, canonicalTicker]
   );
 
+  const cachedSymbolBinanceTrades = useMemo(() => {
+    if (!canonicalTicker) return [];
+    return binanceTrades.filter((t) => {
+      if (t.tradeSource === 'BENCHMARK') return false;
+      const base = normalizeStockTicker(t.rawSymbol || t.baseAsset || '') || (t.baseAsset || '').toUpperCase();
+      return base === canonicalTicker;
+    });
+  }, [binanceTrades, canonicalTicker]);
+
+  useEffect(() => {
+    if (!symbol || !canonicalTicker || !binanceConnected || !onFetchBinanceTrades) {
+      setFetchedBinanceTrades([]);
+      return;
+    }
+    let cancelled = false;
+    onFetchBinanceTrades({ symbol: canonicalTicker, limit: 25 })
+      .then((res) => {
+        if (!cancelled) {
+          setFetchedBinanceTrades(
+            (res?.trades || []).filter(
+              (t) => t.tradeSource !== 'BENCHMARK' && t.tradeSource !== 'MANUAL'
+            )
+          );
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setFetchedBinanceTrades([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [symbol, canonicalTicker, binanceConnected, onFetchBinanceTrades]);
+
+  const symbolBinanceTrades = useMemo(() => {
+    const map = new Map<string, BinancePersonalTrade>();
+    for (const t of [...cachedSymbolBinanceTrades, ...fetchedBinanceTrades]) {
+      const key = `${t.tradeSource || 'SPOT'}:${t.externalId || `${t.symbol}:${t.id}:${t.time}`}`;
+      if (!map.has(key)) map.set(key, t);
+    }
+    return Array.from(map.values()).sort((a, b) => b.time - a.time);
+  }, [cachedSymbolBinanceTrades, fetchedBinanceTrades]);
+
+  const symbolCorpActions = useMemo(() => {
+    if (!canonicalTicker) return [];
+    return binanceCorpActions
+      .filter(
+        (c) =>
+          (normalizeStockTicker(c.normalizedTicker || c.assetCode) || c.normalizedTicker.toUpperCase()) ===
+          canonicalTicker
+      )
+      .sort((a, b) => b.timestamp - a.timestamp);
+  }, [binanceCorpActions, canonicalTicker]);
+
   if (!symbol) return null;
 
   const identity = resolveInstrumentIdentity({
@@ -235,27 +305,42 @@ export const InstrumentDetailModal: React.FC<InstrumentDetailModalProps> = ({
       <div className="w-full max-w-4xl rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl my-auto overflow-hidden flex flex-col max-h-[90vh]">
         {/* Header */}
         <div className="flex items-start justify-between gap-3 px-5 py-4 border-b border-slate-200 dark:border-slate-800">
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-baseline gap-2">
-              <h2 className="text-lg sm:text-xl font-semibold text-slate-900 dark:text-slate-100">
-                {canonicalTicker}
-              </h2>
-              <span className="text-sm text-slate-500 dark:text-slate-400 truncate">
-                {displayName}
-              </span>
-            </div>
-            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-              {detail?.exchange || identity.exchange} · {detail?.sector || identity.sector} ·{' '}
-              {currency}
-              {position?.freshnessState === 'MANUAL' || detail?.freshnessState || position?.freshnessState
-                ? ` · ${freshnessLabel(
-                    position?.freshnessState === 'MANUAL'
-                      ? 'MANUAL'
-                      : detail?.freshnessState || position?.freshnessState
-                  )}`
-                : ''}
-            </p>
-          </div>
+          {(() => {
+            const headerLabel = formatAssetPrimaryLabel(displayName, canonicalTicker);
+            return (
+              <div className="flex items-start gap-3 min-w-0">
+                <StockLogo
+                  symbol={position?.rawHeldTicker || canonicalTicker}
+                  companyName={displayName}
+                  size="lg"
+                  className="mt-0.5"
+                />
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-baseline gap-2">
+                    <h2 className="text-lg sm:text-xl font-semibold text-slate-900 dark:text-slate-100 truncate">
+                      {headerLabel.primary}
+                    </h2>
+                    {headerLabel.secondary && (
+                      <span className="text-sm font-medium text-slate-500 dark:text-slate-400">
+                        {headerLabel.secondary}
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                    {detail?.exchange || identity.exchange} · {detail?.sector || identity.sector} ·{' '}
+                    {currency}
+                    {position?.freshnessState === 'MANUAL' || detail?.freshnessState || position?.freshnessState
+                      ? ` · ${freshnessLabel(
+                          position?.freshnessState === 'MANUAL'
+                            ? 'MANUAL'
+                            : detail?.freshnessState || position?.freshnessState
+                        )}`
+                      : ''}
+                  </p>
+                </div>
+              </div>
+            );
+          })()}
 
           <div className="flex items-center gap-2 shrink-0">
             <div className="text-right tabular-nums mr-2">
@@ -619,12 +704,20 @@ export const InstrumentDetailModal: React.FC<InstrumentDetailModalProps> = ({
             </div>
           )}
 
-          {/* Symbol Orders & Dividends */}
-          {(symbolOrders.length > 0 || symbolDividends.length > 0) && (
+          {/* Symbol Orders, Binance Executions & Dividends */}
+          {(symbolOrders.length > 0 ||
+            symbolBinanceTrades.length > 0 ||
+            symbolCorpActions.length > 0 ||
+            symbolDividends.length > 0) && (
             <div className="border-t border-slate-100 dark:border-slate-800 pt-4 text-xs">
               <h3 className="font-semibold text-slate-900 dark:text-slate-100 mb-2">
-                Your Activity ({symbolOrders.length}{' '}
-                {symbolOrders.length === 1 ? 'order' : 'orders'}
+                Your Activity ({symbolBinanceTrades.length + symbolOrders.length}{' '}
+                {symbolBinanceTrades.length + symbolOrders.length === 1 ? 'execution' : 'executions'}
+                {symbolCorpActions.length > 0
+                  ? ` · ${symbolCorpActions.length} ${
+                      symbolCorpActions.length === 1 ? 'corp. action' : 'corp. actions'
+                    }`
+                  : ''}
                 {symbolDividends.length > 0
                   ? ` · ${symbolDividends.length} ${
                       symbolDividends.length === 1 ? 'dividend event' : 'dividend events'
@@ -633,6 +726,45 @@ export const InstrumentDetailModal: React.FC<InstrumentDetailModalProps> = ({
                 )
               </h3>
               <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                {symbolBinanceTrades.slice(0, 8).map((t) => {
+                  const srcLabel =
+                    t.tradeSource === 'EQUITY'
+                      ? 'Binance Stocks'
+                      : t.tradeSource === 'CONVERT'
+                      ? 'Binance Convert'
+                      : 'Binance Spot';
+                  return (
+                    <div
+                      key={`bn-${t.externalId || `${t.symbol}-${t.id}-${t.time}`}`}
+                      className="flex items-center justify-between py-1.5 gap-2"
+                    >
+                      <span className="text-slate-500 dark:text-slate-400">
+                        {formatShortDate(t.executedAt)} ·{' '}
+                        <strong
+                          className={
+                            t.side === 'SELL'
+                              ? 'text-rose-600 dark:text-rose-400'
+                              : 'text-emerald-600 dark:text-emerald-400'
+                          }
+                        >
+                          {t.side}
+                        </strong>{' '}
+                        <span className="tabular-nums">
+                          {formatQty(t.qty)} sh @ {formatNative(t.price, t.quoteAsset || currency)}
+                        </span>
+                        <span className="ml-1.5 text-[11px] text-slate-400">· {srcLabel}</span>
+                      </span>
+                      <span className="font-medium text-slate-900 dark:text-slate-100 tabular-nums whitespace-nowrap">
+                        {formatNative(t.quoteQty, t.quoteAsset || currency)}
+                        {t.commissionUsd > 0 && t.feeSource !== 'unknown' && (
+                          <span className="ml-1.5 text-[10px] font-normal text-slate-400">
+                            fee {formatNative(t.commissionUsd, 'USD', t.commissionUsd >= 0.01 ? 2 : 4)}
+                          </span>
+                        )}
+                      </span>
+                    </div>
+                  );
+                })}
                 {symbolOrders.slice(0, 8).map((o) => (
                   <div key={o.id} className="flex items-center justify-between py-1.5 gap-2">
                     <span className="text-slate-500 dark:text-slate-400">
@@ -646,9 +778,26 @@ export const InstrumentDetailModal: React.FC<InstrumentDetailModalProps> = ({
                       ) : (
                         ''
                       )}
+                      <span className="ml-1.5 text-[11px] text-slate-400">· Manual</span>
                     </span>
                     <span className="font-medium text-slate-900 dark:text-slate-100 tabular-nums">
                       {formatNative(parseFloat(o.totalNativeAmount || '0'), o.currency || currency)}
+                    </span>
+                  </div>
+                ))}
+                {symbolCorpActions.slice(0, 5).map((c) => (
+                  <div key={`ca-${c.id}`} className="flex items-center justify-between py-1.5 gap-2">
+                    <span className="text-slate-500 dark:text-slate-400">
+                      {formatShortDate(c.eventDate)} ·{' '}
+                      <strong className="text-indigo-600 dark:text-indigo-400">
+                        {c.eventType.replace(/_/g, ' ')}
+                      </strong>
+                      <span className="ml-1.5 text-[11px] text-slate-400">· Binance Stocks</span>
+                    </span>
+                    <span className="font-medium text-emerald-600 dark:text-emerald-400 tabular-nums">
+                      {c.amountUsd !== null
+                        ? formatNative(c.amountUsd, 'USD')
+                        : `${formatQty(c.amount)} sh`}
                     </span>
                   </div>
                 ))}

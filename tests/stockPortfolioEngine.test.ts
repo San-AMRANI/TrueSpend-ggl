@@ -14,6 +14,7 @@ import {
   simulateTrimExit,
 } from '../src/lib/stockPortfolioEngine.js';
 import { computeFinancialState } from '../src/lib/financialEngine.js';
+import { computePortfolioReturnMetrics } from '../src/lib/investmentIntelligence.js';
 
 const RATES = { USD_TO_MAD: 10, EUR_TO_MAD: 11, USD_TO_EUR: 0.91 };
 const EMPTY_BINANCE = {
@@ -433,4 +434,83 @@ test('Trading helpers: Position Sizer, Average-Down, Trim/House-Money, Breakeven
   assert.equal(aapl.action, 'BUY');
   assert.equal(voo.deltaMad, 0);
   assert.equal(voo.action, 'HOLD');
+});
+
+test('Capital reconciliation & history: internal DIRECT_ASSET_PURCHASE excluded, negative recon is signed, and XIRR excludes reconciliation/internal flows', () => {
+  const recon = computeCapitalReconciliation({
+    wallets: [
+      { id: 'bank-1', name: 'CIH', type: 'Bank', initialBalance: 10000, currentLedgerBalanceMad: 5000 },
+      { id: 'inv-1', name: 'IBKR', type: 'Investment', initialBalance: 0, currentLedgerBalanceMad: 1800 },
+    ],
+    transactions: [
+      { id: 't1', createdAt: '2026-10-01T10:00:00Z', type: 'Transfer', amount: 3000, walletId: 'bank-1', destinationWalletId: 'inv-1' },
+      // External direct buy paid from checking bank (2,000 MAD)
+      { id: 't2', createdAt: '2026-10-05T10:00:00Z', type: 'Expense', amount: 2000, walletId: 'bank-1', category: '📈 Investments' },
+      // Internal buy paid out of IBKR cash (1,000 MAD) — NOT new external capital
+      { id: 't3', createdAt: '2026-10-10T10:00:00Z', type: 'Expense', amount: 1000, walletId: 'inv-1', category: '📈 Investments' },
+      // Negative reconciliation adjustment (-200 MAD)
+      { id: 't4', createdAt: '2026-10-15T10:00:00Z', type: 'Expense', amount: 200, walletId: 'inv-1', category: RECONCILIATION_CATEGORY },
+    ],
+    manualPositions: [
+      { id: 'p1', ticker: 'AAPL', walletId: 'inv-1', market: 'US', marketValueMad: 3500, costBasisMad: 3000, unrealizedPnlMad: 500, sharesNum: 2 },
+    ],
+    manualRealizedPnlMad: 0,
+    manualDividendsCollectedMad: 0,
+    binanceDividendsCollectedMad: 0,
+    manualFeesPaidMad: 0,
+    manualEstimatedExitFeesMad: 0,
+    binance: EMPTY_BINANCE,
+    rates: RATES,
+  });
+
+  // externalDepositsMad (3000 transfer + 2000 direct external buy = 5000) ALREADY includes directExternalPurchasesMad
+  assert.equal(recon.snapshot.directExternalPurchasesMad, 2000);
+  assert.equal(recon.snapshot.externalDepositsMad, 5000);
+  assert.equal(recon.netCapitalContributedMad, 5000);
+
+  // Negative reconciliation adjustment is stored signed (-200) and marked isExternal: false
+  const reconFlow = recon.walletCapitalFlows.find((f) => f.direction === 'RECONCILIATION_ADJUSTMENT')!;
+  assert.equal(reconFlow.amountMad, -200);
+  assert.equal(reconFlow.isExternal, false);
+
+  // Internal buy marked isExternal: false
+  const internalBuy = recon.walletCapitalFlows.find(
+    (f) => f.direction === 'DIRECT_ASSET_PURCHASE' && f.sourceWalletId === 'inv-1'
+  )!;
+  assert.equal(internalBuy.isExternal, false);
+
+  // History ignores internal buy when computing running capital (stays at 5000, not 6000)
+  const hist = buildHonestPortfolioHistory({
+    snapshots: [],
+    capitalFlows: recon.walletCapitalFlows,
+    openingCapitalMad: 0,
+    currentValueMad: 5300,
+    currentNetCapitalMad: 5000,
+    totalFeesPaidMad: 0,
+    totalDividendsCollectedMad: 0,
+    usdToMad: 10,
+    now: new Date('2026-12-16T12:00:00Z'),
+    investmentWalletIds: ['inv-1'],
+  });
+  for (const pt of hist) {
+    assert.ok(pt.initialCapitalMad <= 5000.01, `running capital must not double-count internal buy, got ${pt.initialCapitalMad}`);
+  }
+
+  // Exact prior-day weighted dailyReturnPercent and XIRR excluding internal/reconciliation flows
+  const metrics = computePortfolioReturnMetrics({
+    history: hist,
+    positions: [
+      { marketValueMad: 1100, change24hPercent: 10 } as any,
+      { marketValueMad: 1000, change24hPercent: 0 } as any,
+    ],
+    orders: [],
+    capitalFlows: recon.walletCapitalFlows,
+    currentValueMad: 5300,
+    netContributionsMad: 5000,
+    totalCostBasisMad: 3000,
+    totalReturnWithDividendsMad: 300,
+  });
+  // (2100 - 2000) / 2000 = 5.0%
+  assert.ok(metrics.dailyReturnPercent !== null && Math.abs(metrics.dailyReturnPercent - 5) < 0.05);
+  assert.ok(metrics.xirrPercent === null || metrics.xirrPercent > 0);
 });

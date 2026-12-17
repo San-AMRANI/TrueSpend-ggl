@@ -21,6 +21,7 @@ import userManagementRoutes from './userManagementRoutes.js';
 import coreAuditRoutes from './coreAuditRoutes.js';
 import cycleCloseoutRoutes from './cycleCloseoutRoutes.js';
 import wishlistRoutes from './wishlistRoutes.js';
+import assetLogoRoutes from './assetLogoRoutes.js';
 import { NotificationController } from '../controllers/NotificationController.js';
 import { requireAuth } from '../../src/middleware/auth.js';
 
@@ -40,6 +41,9 @@ apiRouter.get('/health', async (_req, res) => {
     });
   }
 });
+
+// Public, rate-limited stock/crypto icon proxy (serves no user or financial data)
+apiRouter.use('/', assetLogoRoutes);
 
 apiRouter.use(async (_req, res, next) => {
   try {

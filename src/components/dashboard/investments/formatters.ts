@@ -1,13 +1,17 @@
 import type {
+  BinancePriceSource,
+  FundingChannel,
+  FundingReceivedAsset,
   PriceFreshnessState,
   StockMarketType,
   StockOrderAction,
   StockPosition,
+  WalletCapitalFlowEntry,
 } from '../../../types';
 
 export type DisplayCurrency = 'MAD' | 'USD';
 
-export type StocksSubView = 'overview' | 'watchlist' | 'capital' | 'helpers' | 'analytics';
+export type StocksSubView = 'overview' | 'history' | 'watchlist' | 'capital' | 'helpers' | 'analytics';
 
 export type HelperToolId = 'sizer' | 'average_down' | 'trim' | 'rebalancer' | 'projections';
 
@@ -39,6 +43,15 @@ export interface TransferModalDraft {
   bankWalletId?: string;
   investmentWalletId?: string;
   amountMad?: number;
+  notes?: string;
+  channel?: FundingChannel;
+  receivedAmount?: number;
+  receivedAsset?: FundingReceivedAsset;
+  externalOrderId?: string;
+}
+
+export interface FundingReceiptModalDraft {
+  flow: WalletCapitalFlowEntry;
 }
 
 export interface ReconcileModalDraft {
@@ -71,6 +84,23 @@ export function formatUsd(value: number | undefined | null, decimals = 2): strin
     minimumFractionDigits: d,
     maximumFractionDigits: d,
   })}`;
+}
+
+export function formatUsdExact(value: number | undefined | null, decimals = 2): string {
+  const num = Number.isFinite(Number(value)) ? Number(value) : 0;
+  const abs = Math.abs(num);
+  const sign = num < 0 ? '-' : '';
+  return `${sign}$${abs.toLocaleString('en-US', {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  })}`;
+}
+
+export function formatSignedUsdExact(value: number | undefined | null, decimals = 2): string {
+  const num = Number.isFinite(Number(value)) ? Number(value) : 0;
+  const threshold = decimals >= 4 ? 0.00005 : 0.004;
+  const prefix = num > threshold ? '+' : '';
+  return `${prefix}${formatUsdExact(num, decimals)}`;
 }
 
 export function formatNative(
@@ -140,6 +170,19 @@ export function formatShortDate(value: string | Date | undefined | null): string
   return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
 }
 
+export function formatShortDateTime(value: string | Date | number | undefined | null): string {
+  if (value === null || value === undefined || value === '') return '—';
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
 export function formatCompactAxis(
   value: number,
   displayCurrency: DisplayCurrency,
@@ -169,6 +212,44 @@ export function freshnessLabel(state?: PriceFreshnessState): string {
       return 'Ref';
     case 'MANUAL':
       return 'Manual';
+    default:
+      return '';
+  }
+}
+
+export function priceSourceLabel(source?: BinancePriceSource): string {
+  switch (source) {
+    case 'stablecoin_peg':
+      return 'Peg';
+    case 'binance_equity_quote':
+      return 'Binance quote';
+    case 'external_stock_quote':
+      return 'Market quote';
+    case 'binance_spot_ticker':
+      return 'Spot';
+    case 'binance_spot_cross':
+      return 'Spot cross';
+    case 'binance_btc_valuation':
+      return 'BTC val.';
+    case 'unpriced':
+      return 'Unpriced';
+    default:
+      return '';
+  }
+}
+
+export function costBasisSourceLabel(source?: string): string {
+  switch (source) {
+    case 'equity_trades':
+      return 'equity fills';
+    case 'trades':
+      return 'spot fills';
+    case 'convert':
+      return 'convert';
+    case 'capital_allocated':
+      return 'est.';
+    case 'spot_mark':
+      return 'mark';
     default:
       return '';
   }

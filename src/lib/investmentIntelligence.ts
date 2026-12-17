@@ -90,12 +90,14 @@ export function resolveInstrumentIdentity(params: {
   sector?: string | null;
   source?: string | null;
 }): ResolvedInstrumentIdentity {
-  const rawUpper = (params.rawTicker || '').trim().toUpperCase().replace(/[^A-Z0-9.-]/g, '');
+  const rawUpper = (params.rawTicker || '').trim().toUpperCase().replace(/[^A-Z0-9._-]/g, '');
+  const rawWithoutLd = rawUpper.replace(/^LD/, '');
   const canonical = normalizeStockTicker(rawUpper) || rawUpper;
   const isBinanceEqPrefix =
-    rawUpper.startsWith('EQ') &&
-    rawUpper !== canonical &&
-    rawUpper.length >= 3;
+    rawWithoutLd.startsWith('EQ_') ||
+    (rawWithoutLd.startsWith('EQ') &&
+      rawWithoutLd !== canonical &&
+      rawWithoutLd.length >= 3);
 
   const assetClass = classifyAssetClass({
     ticker: rawUpper,
@@ -143,10 +145,9 @@ export function resolveInstrumentIdentity(params: {
     };
   }
 
-  const isTokenized =
-    isBinanceEqPrefix ||
-    params.source === 'binance' ||
-    (params.companyName || '').toLowerCase().includes('binance funding');
+  const isBinanceFundingLabel = (params.companyName || '').toLowerCase().includes('binance funding');
+  const isBinanceHeld = isBinanceEqPrefix || params.source === 'binance' || isBinanceFundingLabel;
+  const isTokenized = isBinanceEqPrefix || isBinanceFundingLabel;
 
   const isEtf = KNOWN_ETFS.has(canonical) || (params.market || '').toUpperCase() === 'ETF';
   const adrInfo = KNOWN_ADRS[canonical];
@@ -158,6 +159,9 @@ export function resolveInstrumentIdentity(params: {
   if (isTokenized) {
     instrumentType = 'TOKENIZED_EQUITY';
     instrumentTypeLabel = isEtf ? 'Tokenized ETF (EQ*)' : 'Tokenized Equity (EQ*)';
+  } else if (isBinanceHeld) {
+    instrumentType = isEtf ? 'ETF' : 'EQUITY';
+    instrumentTypeLabel = isEtf ? 'ETF (Binance)' : 'Stock / Equity (Binance)';
   } else if (isEtf) {
     instrumentType = 'ETF';
     instrumentTypeLabel = 'Exchange-Traded Fund (ETF)';
@@ -169,7 +173,10 @@ export function resolveInstrumentIdentity(params: {
   let country = 'United States';
   let exchange = NASDAQ_PRIMARY.has(canonical) ? 'NASDAQ' : 'NYSE';
 
-  if (isBvc) {
+  if (canonical.endsWith('.HK')) {
+    country = 'Hong Kong';
+    exchange = 'HKEX';
+  } else if (isBvc) {
     country = 'Morocco';
     exchange = 'Casablanca Stock Exchange (BVC)';
   } else if (adrInfo) {
@@ -182,16 +189,21 @@ export function resolveInstrumentIdentity(params: {
 
   if (isTokenized) {
     exchange = `Binance Funding (${exchange} Ref)`;
+  } else if (isBinanceHeld) {
+    exchange = `Binance (${exchange} Ref)`;
   }
 
+  const displayRawTicker = rawUpper || canonical;
   const ownershipDisclosure = isTokenized
-    ? `Held as tokenized equity (${rawUpper.startsWith('EQ') ? rawUpper : `EQ${canonical}`}) in Binance Funding Wallet tracking reference asset ${canonical} (${companyName}). Tokenized exposure reflects the underlying reference price and dividends but is distinct from direct registered share ownership at a traditional transfer agent.`
+    ? `Held as tokenized equity (${displayRawTicker}) on Binance tracking reference asset ${canonical} (${companyName}). Tokenized exposure reflects the underlying reference price and corporate actions, distinct from direct registered share ownership at a transfer agent.`
+    : isBinanceHeld
+    ? `Held via Binance (${displayRawTicker}) tracking ${canonical} (${companyName}) on ${exchange}.`
     : `Direct listed ${instrumentTypeLabel.toLowerCase()} (${canonical}) on ${exchange}.`;
 
   return {
-    rawHeldTicker: rawUpper.startsWith('EQ') ? rawUpper : isTokenized ? `EQ${canonical}` : canonical,
+    rawHeldTicker: displayRawTicker,
     canonicalTicker: canonical,
-    underlyingTicker: isTokenized ? canonical : null,
+    underlyingTicker: isBinanceHeld ? canonical : null,
     companyName,
     instrumentType,
     instrumentTypeLabel,
@@ -435,20 +447,19 @@ export function computePortfolioReturnMetrics(params: {
       ? Number(((totalReturnWithDividendsMad / denominator) * 100).toFixed(2))
       : null;
 
-  // Weighted 24h change from positions
-  const totalPosValue = positions.reduce((s, p) => s + (p.marketValueMad || 0), 0);
+  // Exact prior-day weighted 24h change from positions: (sum val - sum prevVal) / sum prevVal
+  let totalPosValue = 0;
+  let totalPrevPosValue = 0;
+  for (const p of positions) {
+    const val = Math.max(0, p.marketValueMad || 0);
+    if (val <= 0) continue;
+    totalPosValue += val;
+    const r = (p.change24hPercent || 0) / 100;
+    totalPrevPosValue += Number.isFinite(r) && r > -0.999 ? val / (1 + r) : val;
+  }
   const dailyReturnPercent =
-    totalPosValue > 0
-      ? Number(
-          (
-            positions.reduce(
-              (s, p) => s + (p.marketValueMad || 0) * ((p.change24hPercent || 0) / 100),
-              0
-            ) /
-              totalPosValue *
-            100
-          ).toFixed(2)
-        )
+    totalPrevPosValue > 0.01
+      ? Number((((totalPosValue - totalPrevPosValue) / totalPrevPosValue) * 100).toFixed(2))
       : null;
 
   // Period returns from history points (neutralizing capital jump distortion by comparing netPnlPercent delta)
@@ -529,11 +540,18 @@ export function computePortfolioReturnMetrics(params: {
   } else if (capitalFlows && capitalFlows.length > 0) {
     for (const cf of capitalFlows) {
       const dt = new Date(cf.createdAt);
-      if (cf.amountMad > 0 && !Number.isNaN(dt.getTime())) {
-        if (cf.direction === 'WITHDRAWAL_TO_BANK')
-          cashFlows.push({ date: dt, amount: cf.amountMad });
-        else cashFlows.push({ date: dt, amount: -cf.amountMad });
+      const amt = Number(cf.amountMad) || 0;
+      if (amt <= 0 || Number.isNaN(dt.getTime())) continue;
+      if (cf.direction === 'DEPOSIT_TO_INVESTMENT') {
+        cashFlows.push({ date: dt, amount: -amt });
+      } else if (cf.direction === 'DIRECT_ASSET_PURCHASE' && cf.isExternal !== false) {
+        cashFlows.push({ date: dt, amount: -amt });
+      } else if (cf.direction === 'WITHDRAWAL_TO_BANK') {
+        cashFlows.push({ date: dt, amount: amt });
+      } else if (cf.direction === 'DIVIDEND_OR_YIELD' && cf.isExternal === true) {
+        cashFlows.push({ date: dt, amount: amt });
       }
+      // Explicitly exclude RECONCILIATION_ADJUSTMENT, INTERNAL_INVESTMENT_TRANSFER, and internal brokerage trades
     }
   }
   if (cashFlows.length === 0 && denominator > 0 && sortedHist.length > 0) {

@@ -1,20 +1,28 @@
 import React, { useEffect, useState } from 'react';
-import { X, Trash2 } from 'lucide-react';
+import { ChevronDown, ChevronUp, Trash2, X } from 'lucide-react';
 import type {
   DividendEventRecord,
+  FundingChannel,
+  FundingReceivedAsset,
   StockMarketType,
   StockOrderAction,
   StockPosition,
+  UnmatchedP2pOrder,
   Wallet,
 } from '../../../types';
 import { rateToMad } from '../../../lib/stockPortfolioEngine';
 import {
+  FundingReceiptModalDraft,
   OrderModalDraft,
   PositionModalDraft,
   ReconcileModalDraft,
   TransferModalDraft,
   extractErrorMessage,
   formatMad,
+  formatShortDate,
+  formatSignedPct,
+  formatSignedUsdExact,
+  formatUsdExact,
   toNullableNumber,
 } from './formatters';
 
@@ -769,10 +777,47 @@ export const OrderModal: React.FC<OrderModalProps> = ({
 /* ============================================================================
  * 3. TransferModal (Deposit / Withdraw between Bank & Investment wallets)
  * ============================================================================ */
+const FUNDING_CHANNELS: { value: FundingChannel; label: string }[] = [
+  { value: 'P2P', label: 'P2P (Binance C2C)' },
+  { value: 'CARD', label: 'Bank Card' },
+  { value: 'WIRE', label: 'Bank Wire / SWIFT' },
+  { value: 'CRYPTO', label: 'Crypto Transfer' },
+  { value: 'OTHER', label: 'Other' },
+];
+
+const FUNDING_ASSETS: FundingReceivedAsset[] = ['USDT', 'USDC', 'FDUSD', 'USD', 'EUR'];
+
+function computeReceiptPreview(params: {
+  amountMad: number;
+  receivedAmount: number;
+  receivedAsset: FundingReceivedAsset;
+  spotUsdToMad: number;
+  eurToMad?: number;
+  isWithdrawal: boolean;
+}) {
+  const { amountMad, receivedAmount, receivedAsset, spotUsdToMad, isWithdrawal } = params;
+  const spot = spotUsdToMad > 0 ? spotUsdToMad : 9.95;
+  const eurRate = params.eurToMad && params.eurToMad > 0 ? params.eurToMad : 10.82;
+  if (!Number.isFinite(amountMad) || amountMad <= 0 || !Number.isFinite(receivedAmount) || receivedAmount <= 0) {
+    return null;
+  }
+  const qtyUsd = receivedAsset === 'EUR' ? receivedAmount * (eurRate / spot) : receivedAmount;
+  if (!Number.isFinite(qtyUsd) || qtyUsd <= 0) return null;
+  const spotExpectedUsd = amountMad / spot;
+  const effectiveRateMad = amountMad / qtyUsd;
+  const gapUsd = isWithdrawal ? spotExpectedUsd - qtyUsd : qtyUsd - spotExpectedUsd;
+  const gapMad = gapUsd * spot;
+  const denom = isWithdrawal ? qtyUsd : spotExpectedUsd;
+  const gapPct = denom > 0 ? (gapUsd / denom) * 100 : 0;
+  return { spotExpectedUsd, effectiveRateMad, gapUsd, gapMad, gapPct, spot };
+}
+
 interface TransferModalProps {
   draft: TransferModalDraft;
   wallets: Wallet[];
   safeToSpendMad: number;
+  usdToMad?: number;
+  eurToMad?: number;
   onClose: () => void;
   onSubmit: (payload: {
     direction: 'deposit' | 'withdrawal';
@@ -780,6 +825,11 @@ interface TransferModalProps {
     investmentWalletId?: string;
     amountMad: number;
     notes?: string;
+    channel?: FundingChannel;
+    receivedAmount?: number;
+    receivedAsset?: FundingReceivedAsset;
+    spotUsdToMad?: number;
+    externalOrderId?: string;
   }) => Promise<void>;
 }
 
@@ -787,40 +837,91 @@ export const TransferModal: React.FC<TransferModalProps> = ({
   draft,
   wallets,
   safeToSpendMad,
+  usdToMad = 9.95,
+  eurToMad,
   onClose,
   onSubmit,
 }) => {
   const bankWallets = wallets.filter((w) => w.type !== 'Investment');
   const invWallets = wallets.filter((w) => w.type === 'Investment');
+  const initialInvId = draft.investmentWalletId || invWallets[0]?.id || '';
+  const initialInvName = invWallets.find((w) => w.id === initialInvId)?.name || '';
+  const hasPrefilledReceipt = Boolean(
+    draft.receivedAmount || draft.externalOrderId || draft.channel
+  );
 
   const [direction, setDirection] = useState<'deposit' | 'withdrawal'>(draft.direction);
   const [bankWalletId, setBankWalletId] = useState(
     draft.bankWalletId || bankWallets.find((w) => w.isMain)?.id || bankWallets[0]?.id || ''
   );
-  const [invWalletId, setInvWalletId] = useState(
-    draft.investmentWalletId || invWallets[0]?.id || ''
-  );
+  const [invWalletId, setInvWalletId] = useState(initialInvId);
   const [amount, setAmount] = useState(draft.amountMad ? String(draft.amountMad) : '');
-  const [notes, setNotes] = useState('');
+  const [notes, setNotes] = useState(draft.notes || '');
+  const [showReceipt, setShowReceipt] = useState<boolean>(
+    hasPrefilledReceipt || /binance|bybit|okx|kucoin/i.test(initialInvName)
+  );
+  const [channel, setChannel] = useState<FundingChannel>(draft.channel || 'P2P');
+  const [receivedAmount, setReceivedAmount] = useState(
+    draft.receivedAmount ? String(draft.receivedAmount) : ''
+  );
+  const [receivedAsset, setReceivedAsset] = useState<FundingReceivedAsset>(
+    draft.receivedAsset || 'USDT'
+  );
+  const [spotRateInput, setSpotRateInput] = useState('');
+  const [externalOrderId, setExternalOrderId] = useState(draft.externalOrderId || '');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const defaultSpot = usdToMad > 0 ? usdToMad : 9.95;
+  const parsedAmt = Number(amount);
+  const parsedRec = Number(receivedAmount);
+  const parsedSpot = spotRateInput.trim() ? Number(spotRateInput) : defaultSpot;
+  const preview = computeReceiptPreview({
+    amountMad: parsedAmt,
+    receivedAmount: receivedAmount.trim() ? parsedRec : 0,
+    receivedAsset,
+    spotUsdToMad: Number.isFinite(parsedSpot) && parsedSpot > 0 ? parsedSpot : defaultSpot,
+    eurToMad,
+    isWithdrawal: direction === 'withdrawal',
+  });
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
-    const amt = Number(amount);
-    if (!Number.isFinite(amt) || amt <= 0) {
+    if (!Number.isFinite(parsedAmt) || parsedAmt <= 0) {
       setError('Enter a valid amount greater than 0 MAD.');
       return;
     }
+
+    const hasReceiptValue = showReceipt && receivedAmount.trim() !== '';
+    if (hasReceiptValue && (!Number.isFinite(parsedRec) || parsedRec <= 0)) {
+      setError('Actual received/sold amount must be greater than 0.');
+      return;
+    }
+
+    const hasSpotOverride = hasReceiptValue && spotRateInput.trim() !== '';
+    if (hasSpotOverride && (!Number.isFinite(parsedSpot) || parsedSpot <= 0)) {
+      setError('Spot USD/MAD rate must be greater than 0.');
+      return;
+    }
+
     setSubmitting(true);
     try {
       await onSubmit({
         direction,
         bankWalletId: bankWalletId || undefined,
         investmentWalletId: invWalletId || undefined,
-        amountMad: amt,
+        amountMad: parsedAmt,
         notes: notes.trim() || undefined,
+        ...(hasReceiptValue
+          ? {
+              channel,
+              receivedAmount: parsedRec,
+              receivedAsset,
+              spotUsdToMad: hasSpotOverride ? parsedSpot : undefined,
+              externalOrderId: externalOrderId.trim() || undefined,
+            }
+          : {}),
       });
       onClose();
     } catch (err) {
@@ -833,12 +934,15 @@ export const TransferModal: React.FC<TransferModalProps> = ({
   return (
     <ModalShell
       title={direction === 'deposit' ? 'Fund Brokerage Account' : 'Withdraw to Bank'}
-      subtitle="Recorded as a double-entry transfer that updates Net Capital Contributed accurately."
+      subtitle="Recorded as a double-entry transfer in exact MAD so your bank balance stays accurate."
       onClose={onClose}
     >
-      <form onSubmit={handleSubmit} className="space-y-4">
+      <form onSubmit={handleSubmit} noValidate className="space-y-4">
         {error && (
-          <div className="rounded-lg border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+          <div
+            role="alert"
+            className="rounded-lg border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 px-3 py-2 text-xs text-rose-700 dark:text-rose-300"
+          >
             {error}
           </div>
         )}
@@ -885,7 +989,17 @@ export const TransferModal: React.FC<TransferModalProps> = ({
           <label htmlFor="tm-inv" className={lblCls}>
             {direction === 'deposit' ? 'To Investment Account' : 'From Investment Account'}
           </label>
-          <select id="tm-inv" value={invWalletId} onChange={(e) => setInvWalletId(e.target.value)} className={fieldCls}>
+          <select
+            id="tm-inv"
+            value={invWalletId}
+            onChange={(e) => {
+              const nextId = e.target.value;
+              setInvWalletId(nextId);
+              const nextName = invWallets.find((w) => w.id === nextId)?.name || '';
+              if (/binance|bybit|okx|kucoin/i.test(nextName)) setShowReceipt(true);
+            }}
+            className={fieldCls}
+          >
             {invWallets.length === 0 ? (
               <option value="">Auto-create Brokerage Reserve</option>
             ) : (
@@ -900,11 +1014,11 @@ export const TransferModal: React.FC<TransferModalProps> = ({
 
         <div>
           <label htmlFor="tm-amt" className={lblCls}>
-            Amount (MAD) *
+            Bank Amount (MAD) *
           </label>
           <input id="tm-amt" type="number" step="any" min="0.01" required value={amount} onChange={(e) => setAmount(e.target.value)} className={fieldCls} />
           <div className="mt-1.5 flex flex-wrap gap-2 text-xs">
-            {[500, 1000, 3000, 5000].map((preset) => (
+            {[300, 500, 1000, 3000, 5000].map((preset) => (
               <button
                 key={preset}
                 type="button"
@@ -920,6 +1034,146 @@ export const TransferModal: React.FC<TransferModalProps> = ({
               </span>
             )}
           </div>
+        </div>
+
+        {/* Optional P2P / Foreign-Currency Receipt */}
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 overflow-hidden">
+          <button
+            type="button"
+            aria-expanded={showReceipt}
+            onClick={() => setShowReceipt((v) => !v)}
+            className="w-full flex items-center justify-between gap-2 px-3 py-2.5 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100/70 dark:hover:bg-slate-900/70 transition-colors"
+          >
+            <span>P2P / Foreign-Currency Receipt (optional)</span>
+            {showReceipt ? (
+              <ChevronUp className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+            ) : (
+              <ChevronDown className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+            )}
+          </button>
+
+          {showReceipt && (
+            <div className="px-3 pb-3 pt-1 space-y-3 border-t border-slate-200/80 dark:border-slate-800">
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
+                Enter the exact {receivedAsset} {direction === 'deposit' ? 'credited' : 'sold'} so
+                the real MAD → {receivedAsset} spread is tracked separately from your bank amount.
+              </p>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <div>
+                  <label htmlFor="tm-channel" className={lblCls}>
+                    Channel
+                  </label>
+                  <select
+                    id="tm-channel"
+                    value={channel}
+                    onChange={(e) => setChannel(e.target.value as FundingChannel)}
+                    className={fieldCls}
+                  >
+                    {FUNDING_CHANNELS.map((c) => (
+                      <option key={c.value} value={c.value}>
+                        {c.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="tm-rec-amt" className={lblCls}>
+                    {direction === 'deposit' ? 'Actual Received' : 'Amount Sold'}
+                  </label>
+                  <input
+                    id="tm-rec-amt"
+                    type="number"
+                    step="any"
+                    min="0.0001"
+                    value={receivedAmount}
+                    onChange={(e) => setReceivedAmount(e.target.value)}
+                    placeholder="e.g. 92.86"
+                    className={fieldCls}
+                  />
+                </div>
+                <div>
+                  <label htmlFor="tm-rec-asset" className={lblCls}>
+                    Asset
+                  </label>
+                  <select
+                    id="tm-rec-asset"
+                    value={receivedAsset}
+                    onChange={(e) => setReceivedAsset(e.target.value as FundingReceivedAsset)}
+                    className={fieldCls}
+                  >
+                    {FUNDING_ASSETS.map((a) => (
+                      <option key={a} value={a}>
+                        {a}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label htmlFor="tm-spot" className={lblCls}>
+                    Spot USD/MAD (optional)
+                  </label>
+                  <input
+                    id="tm-spot"
+                    type="number"
+                    step="any"
+                    min="0.01"
+                    value={spotRateInput}
+                    onChange={(e) => setSpotRateInput(e.target.value)}
+                    placeholder={`Live spot ${defaultSpot.toFixed(2)}`}
+                    className={fieldCls}
+                  />
+                </div>
+                <div>
+                  <label htmlFor="tm-order-id" className={lblCls}>
+                    Order ID (optional)
+                  </label>
+                  <input
+                    id="tm-order-id"
+                    type="text"
+                    value={externalOrderId}
+                    onChange={(e) => setExternalOrderId(e.target.value)}
+                    placeholder="Binance P2P order #"
+                    className={fieldCls}
+                  />
+                </div>
+              </div>
+
+              {preview && (
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 py-2 text-[11px] grid grid-cols-3 gap-2 tabular-nums">
+                  <div>
+                    <div className="text-slate-500 dark:text-slate-400">Effective rate</div>
+                    <div className="font-semibold text-slate-900 dark:text-slate-100">
+                      {preview.effectiveRateMad.toFixed(2)} MAD/{receivedAsset === 'EUR' ? 'USD' : receivedAsset}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-slate-500 dark:text-slate-400">Spot expected</div>
+                    <div className="font-semibold text-slate-900 dark:text-slate-100">
+                      {formatUsdExact(preview.spotExpectedUsd, 2)}
+                    </div>
+                  </div>
+                  <div className="text-right">
+                    <div className="text-slate-500 dark:text-slate-400">FX gap</div>
+                    <div
+                      className={`font-semibold ${
+                        preview.gapUsd < -0.005
+                          ? 'text-amber-600 dark:text-amber-400'
+                          : preview.gapUsd > 0.005
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-slate-700 dark:text-slate-300'
+                      }`}
+                    >
+                      {formatSignedUsdExact(preview.gapUsd, 2)} ({formatSignedPct(preview.gapPct, 1)})
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         <div>
@@ -1288,6 +1542,357 @@ export const DividendEventModal: React.FC<DividendEventModalProps> = ({
           <button type="submit" disabled={submitting} className="h-9 px-4 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-xs font-medium text-white disabled:opacity-50">
             {submitting ? 'Saving...' : 'Save Event'}
           </button>
+        </div>
+      </form>
+    </ModalShell>
+  );
+};
+
+/* ============================================================================
+ * 7. FundingReceiptModal (Record / Edit / Clear actual P2P/FX receipt on a transfer)
+ * ============================================================================ */
+interface FundingReceiptModalProps {
+  draft: FundingReceiptModalDraft;
+  usdToMad: number;
+  eurToMad?: number;
+  unmatchedP2pOrders?: UnmatchedP2pOrder[];
+  onClose: () => void;
+  onSave: (
+    transactionId: string,
+    payload: {
+      channel: FundingChannel;
+      receivedAmount: number;
+      receivedAsset: FundingReceivedAsset;
+      spotUsdToMad?: number;
+      externalOrderId?: string;
+      notes?: string;
+    }
+  ) => Promise<void>;
+  onClear: (transactionId: string) => Promise<void>;
+}
+
+export const FundingReceiptModal: React.FC<FundingReceiptModalProps> = ({
+  draft,
+  usdToMad,
+  eurToMad,
+  unmatchedP2pOrders = [],
+  onClose,
+  onSave,
+  onClear,
+}) => {
+  const { flow } = draft;
+  const isWithdrawal = flow.direction === 'WITHDRAWAL_TO_BANK';
+  const expectedSide = isWithdrawal ? 'SELL' : 'BUY';
+  const linkableP2pOrders = unmatchedP2pOrders.filter((u) => u.order.tradeType === expectedSide);
+  const isManual = flow.fundingSource === 'manual_receipt';
+  const isAutoP2p = flow.fundingSource === 'binance_p2p';
+  const defaultAsset = FUNDING_ASSETS.includes(flow.actualReceivedAsset as FundingReceivedAsset)
+    ? (flow.actualReceivedAsset as FundingReceivedAsset)
+    : 'USDT';
+
+  const [channel, setChannel] = useState<FundingChannel>(flow.fundingChannel || 'P2P');
+  const [receivedAmount, setReceivedAmount] = useState(
+    flow.actualReceivedAmount !== null && flow.actualReceivedAmount !== undefined
+      ? String(flow.actualReceivedAmount)
+      : ''
+  );
+  const [receivedAsset, setReceivedAsset] = useState<FundingReceivedAsset>(defaultAsset);
+  const [spotRateInput, setSpotRateInput] = useState(
+    isManual && flow.spotRateUsed && Math.abs(flow.spotRateUsed - usdToMad) > 0.0005
+      ? String(Number(flow.spotRateUsed.toFixed(4)))
+      : ''
+  );
+  const [externalOrderId, setExternalOrderId] = useState(flow.externalOrderId || '');
+  const [notes, setNotes] = useState(flow.fundingNotes || '');
+  const [submitting, setSubmitting] = useState(false);
+  const [clearing, setClearing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const defaultSpot = usdToMad > 0 ? usdToMad : 9.95;
+  const parsedRec = Number(receivedAmount);
+  const parsedSpot = spotRateInput.trim() ? Number(spotRateInput) : defaultSpot;
+  const preview = computeReceiptPreview({
+    amountMad: Math.abs(flow.amountMad),
+    receivedAmount: receivedAmount.trim() ? parsedRec : 0,
+    receivedAsset,
+    spotUsdToMad: Number.isFinite(parsedSpot) && parsedSpot > 0 ? parsedSpot : defaultSpot,
+    eurToMad,
+    isWithdrawal,
+  });
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    if (!receivedAmount.trim() || !Number.isFinite(parsedRec) || parsedRec <= 0) {
+      setError(`Enter a valid ${isWithdrawal ? 'sold' : 'received'} amount greater than 0.`);
+      return;
+    }
+    const hasSpotOverride = spotRateInput.trim() !== '';
+    if (hasSpotOverride && (!Number.isFinite(parsedSpot) || parsedSpot <= 0)) {
+      setError('Spot USD/MAD rate must be greater than 0.');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      await onSave(flow.id, {
+        channel,
+        receivedAmount: parsedRec,
+        receivedAsset,
+        spotUsdToMad: hasSpotOverride ? parsedSpot : undefined,
+        externalOrderId: externalOrderId.trim() || undefined,
+        notes: notes.trim() || undefined,
+      });
+      onClose();
+    } catch (err) {
+      setError(extractErrorMessage(err, 'Failed to save P2P receipt.'));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleClear = async () => {
+    setError(null);
+    setClearing(true);
+    try {
+      await onClear(flow.id);
+      onClose();
+    } catch (err) {
+      setError(extractErrorMessage(err, 'Failed to clear P2P receipt.'));
+    } finally {
+      setClearing(false);
+    }
+  };
+
+  return (
+    <ModalShell
+      title={isManual ? 'Edit P2P / FX Receipt' : 'Record P2P / FX Receipt'}
+      subtitle="Your bank wallet transfer stays exact in MAD. Only the real conversion receipt and FX gap are updated."
+      onClose={onClose}
+    >
+      <form onSubmit={handleSubmit} noValidate className="space-y-4">
+        {error && (
+          <div
+            role="alert"
+            className="rounded-lg border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 px-3 py-2 text-xs text-rose-700 dark:text-rose-300"
+          >
+            {error}
+          </div>
+        )}
+
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 px-3.5 py-2.5 text-xs space-y-1">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-slate-500 dark:text-slate-400">
+              {formatShortDate(flow.createdAt)} · {flow.sourceWalletName}
+              {flow.destinationWalletName ? ` → ${flow.destinationWalletName}` : ''}
+            </span>
+            <strong className="text-slate-900 dark:text-slate-100 tabular-nums whitespace-nowrap">
+              {formatMad(Math.abs(flow.amountMad), 2)}
+            </strong>
+          </div>
+          {isAutoP2p && (
+            <p className="text-[11px] text-indigo-600 dark:text-indigo-400">
+              Auto-matched from Binance P2P{flow.externalOrderId ? ` (#${flow.externalOrderId})` : ''}.
+              Saving overrides the auto-matched values.
+            </p>
+          )}
+        </div>
+
+        {linkableP2pOrders.length > 0 && (
+          <div>
+            <label htmlFor="fr-link-p2p" className={lblCls}>
+              Link an unmatched Binance P2P order (optional)
+            </label>
+            <select
+              id="fr-link-p2p"
+              value={externalOrderId}
+              onChange={(e) => {
+                const chosen = linkableP2pOrders.find((u) => u.order.orderNumber === e.target.value);
+                if (!chosen) return;
+                setChannel('P2P');
+                setReceivedAmount(String(chosen.order.netCryptoAmount));
+                if (FUNDING_ASSETS.includes(chosen.order.asset as FundingReceivedAsset)) {
+                  setReceivedAsset(chosen.order.asset as FundingReceivedAsset);
+                }
+                setExternalOrderId(chosen.order.orderNumber);
+              }}
+              className={fieldCls}
+            >
+              <option value="">Choose a synced P2P order to auto-fill…</option>
+              {linkableP2pOrders.map((u) => (
+                <option key={u.order.orderNumber} value={u.order.orderNumber}>
+                  {formatShortDate(u.order.createdAt)} · {formatMad(u.order.fiatAmount, 0)} →{' '}
+                  {u.order.netCryptoAmount} {u.order.asset} (@ {u.order.unitPrice.toFixed(2)} MAD)
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div>
+            <label htmlFor="fr-channel" className={lblCls}>
+              Channel
+            </label>
+            <select
+              id="fr-channel"
+              value={channel}
+              onChange={(e) => setChannel(e.target.value as FundingChannel)}
+              className={fieldCls}
+            >
+              {FUNDING_CHANNELS.map((c) => (
+                <option key={c.value} value={c.value}>
+                  {c.label}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label htmlFor="fr-amount" className={lblCls}>
+              {isWithdrawal ? 'Amount Sold *' : 'Actual Received *'}
+            </label>
+            <input
+              id="fr-amount"
+              type="number"
+              step="any"
+              min="0.0001"
+              value={receivedAmount}
+              onChange={(e) => setReceivedAmount(e.target.value)}
+              placeholder="e.g. 92.86"
+              className={fieldCls}
+            />
+          </div>
+          <div>
+            <label htmlFor="fr-asset" className={lblCls}>
+              Asset
+            </label>
+            <select
+              id="fr-asset"
+              value={receivedAsset}
+              onChange={(e) => setReceivedAsset(e.target.value as FundingReceivedAsset)}
+              className={fieldCls}
+            >
+              {FUNDING_ASSETS.map((a) => (
+                <option key={a} value={a}>
+                  {a}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label htmlFor="fr-spot" className={lblCls}>
+              Spot USD/MAD on transfer date (optional)
+            </label>
+            <input
+              id="fr-spot"
+              type="number"
+              step="any"
+              min="0.01"
+              value={spotRateInput}
+              onChange={(e) => setSpotRateInput(e.target.value)}
+              placeholder={`Current spot ${defaultSpot.toFixed(2)}`}
+              className={fieldCls}
+            />
+          </div>
+          <div>
+            <label htmlFor="fr-order" className={lblCls}>
+              Order ID (optional)
+            </label>
+            <input
+              id="fr-order"
+              type="text"
+              value={externalOrderId}
+              onChange={(e) => setExternalOrderId(e.target.value)}
+              placeholder="Binance P2P order #"
+              className={fieldCls}
+            />
+          </div>
+        </div>
+
+        {preview && (
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 px-3.5 py-2.5 text-xs grid grid-cols-3 gap-2 tabular-nums">
+            <div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">Effective rate</div>
+              <div className="font-semibold text-slate-900 dark:text-slate-100">
+                {preview.effectiveRateMad.toFixed(2)} MAD/{receivedAsset === 'EUR' ? 'USD' : receivedAsset}
+              </div>
+              <div className="text-[10px] text-slate-400">
+                Spot {preview.spot.toFixed(2)} MAD
+              </div>
+            </div>
+            <div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">Spot expected</div>
+              <div className="font-semibold text-slate-900 dark:text-slate-100">
+                {formatUsdExact(preview.spotExpectedUsd, 2)}
+              </div>
+            </div>
+            <div className="text-right">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">FX gap</div>
+              <div
+                className={`font-semibold ${
+                  preview.gapUsd < -0.005
+                    ? 'text-amber-600 dark:text-amber-400'
+                    : preview.gapUsd > 0.005
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-slate-700 dark:text-slate-300'
+                }`}
+              >
+                {formatSignedUsdExact(preview.gapUsd, 2)}
+              </div>
+              <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                {preview.gapMad >= 0 ? '+' : ''}
+                {formatMad(preview.gapMad, 2)} · {formatSignedPct(preview.gapPct, 1)}
+              </div>
+            </div>
+          </div>
+        )}
+
+        <div>
+          <label htmlFor="fr-notes" className={lblCls}>
+            Notes (optional)
+          </label>
+          <input
+            id="fr-notes"
+            type="text"
+            value={notes}
+            onChange={(e) => setNotes(e.target.value)}
+            placeholder="e.g. CIH bank transfer, merchant quote"
+            className={fieldCls}
+          />
+        </div>
+
+        <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+          <div>
+            {isManual && (
+              <button
+                type="button"
+                disabled={submitting || clearing}
+                onClick={() => void handleClear()}
+                className="inline-flex items-center gap-1 h-9 px-3 rounded-lg border border-rose-200 dark:border-rose-900/70 text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 disabled:opacity-50"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {clearing ? 'Clearing...' : 'Clear Receipt'}
+              </button>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="h-9 px-3.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={submitting || clearing}
+              className="h-9 px-4 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-xs font-medium text-white disabled:opacity-50"
+            >
+              {submitting ? 'Saving...' : 'Save Receipt'}
+            </button>
+          </div>
         </div>
       </form>
     </ModalShell>

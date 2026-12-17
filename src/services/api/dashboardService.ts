@@ -19,6 +19,7 @@ import {
   BinanceAccountOverview,
   BinancePersonalTrade,
   BinanceSymbolTradeSummary,
+  BinanceTradeHistoryPayload,
   StockPosition,
   StockOrder,
   StockCatalogItem,
@@ -502,6 +503,28 @@ export const dashboardService = {
       token
     );
   },
+  getBinanceHistory: (
+    params: {
+      days?: number;
+      symbol?: string;
+      side?: 'BUY' | 'SELL';
+      limit?: number;
+      refresh?: boolean;
+    },
+    token: string | null
+  ) => {
+    const query = new URLSearchParams();
+    if (params.days !== undefined) query.set('days', String(params.days));
+    if (params.symbol && params.symbol.trim()) query.set('symbol', params.symbol.trim().toUpperCase());
+    if (params.side) query.set('side', params.side);
+    if (params.limit !== undefined) query.set('limit', String(params.limit));
+    if (params.refresh) query.set('refresh', 'true');
+    const qs = query.toString();
+    return apiClient.get<BinanceTradeHistoryPayload>(
+      `/api/investments/binance/history${qs ? `?${qs}` : ''}`,
+      token
+    );
+  },
   syncBinanceWallet: (
     payload: {
       walletId?: string;
@@ -528,6 +551,13 @@ export const dashboardService = {
       investmentWalletId?: string;
       amountMad: number;
       notes?: string;
+      channel?: 'P2P' | 'CARD' | 'WIRE' | 'CRYPTO' | 'OTHER';
+      receivedAmount?: number;
+      receivedAsset?: 'USDT' | 'USDC' | 'FDUSD' | 'USD' | 'EUR';
+      spotUsdToMad?: number;
+      feeAmount?: number;
+      externalOrderId?: string;
+      receiptNotes?: string;
     },
     token: string | null
   ) =>
@@ -539,6 +569,29 @@ export const dashboardService = {
       bankWallet: Wallet;
       investmentWallet: Wallet;
     }>('/api/investments/wallet-transfer', payload, token),
+  upsertFundingReceipt: (
+    transactionId: string,
+    payload: {
+      channel?: 'P2P' | 'CARD' | 'WIRE' | 'CRYPTO' | 'OTHER';
+      receivedAmount: number;
+      receivedAsset?: 'USDT' | 'USDC' | 'FDUSD' | 'USD' | 'EUR';
+      spotUsdToMad?: number;
+      feeAmount?: number;
+      externalOrderId?: string;
+      notes?: string;
+    },
+    token?: string | null
+  ) =>
+    apiClient.put<import('../../types').InvestmentFundingReceipt>(
+      `/api/investments/funding-receipts/${encodeURIComponent(transactionId)}`,
+      payload,
+      token ?? null
+    ),
+  deleteFundingReceipt: (transactionId: string, token?: string | null) =>
+    apiClient.delete<{ success: boolean }>(
+      `/api/investments/funding-receipts/${encodeURIComponent(transactionId)}`,
+      token ?? null
+    ),
   searchStocks: (q: string, token: string | null) =>
     apiClient.get<StockCatalogItem[]>(`/api/investments/stocks/search?q=${encodeURIComponent(q)}`, token),
   upsertStockPosition: (

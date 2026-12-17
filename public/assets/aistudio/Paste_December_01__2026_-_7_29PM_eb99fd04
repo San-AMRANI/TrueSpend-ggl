@@ -1,0 +1,938 @@
+# TrueSpend — Product & Engineering Enhancement Specification
+
+**Document type:** Product requirements + technical implementation specification  
+**Version:** 1.0  
+**Prepared:** 1 December 2026  
+**Audit baseline:** `main` at `cd1e9778e38c16948720d9acf43dad742ae60128` (28 November 2026)  
+**Repository:** [San-AMRANI/TrueSpend-ggl](https://github.com/San-AMRANI/TrueSpend-ggl)  
+**Status:** Proposed implementation baseline — not yet implemented
+
+---
+
+## 1. Executive direction
+
+TrueSpend is already much more than an expense tracker. The current `main` branch contains a wide personal-finance platform: custom payday cycles, multiple account types, a double-entry journal, historical FX, statement imports, reconciliation, debts, recurring subscriptions, payrolls, goals, project contexts, investments, portfolio data, predictive analytics, AI actions, voice, automation, backups, offline transaction capture, and an Android notification-listener bridge.
+
+The next development cycle should **not** be a broad rewrite or another collection of disconnected dashboard features. The system needs to become more coherent and dependable by making its existing capabilities operate from one consistent financial model.
+
+### Product principle
+
+> TrueSpend should explain what money is available, what is already committed, what is protected, what is likely to happen next, and which decision will improve the user's financial position — with every number traceable to ledger data and every mutation controlled by the user.
+
+### Recommended strategic priorities
+
+1. **Correctness before expansion.** Resolve security, session revocation, money-calculation, and ingestion risks before adding more financial surfaces.
+2. **One financial state engine.** Accounts, journal entries, commitments, goals, debts, investments, and budgets must feed one canonical calculation contract.
+3. **Connect existing modules.** The value is in the relationships between features: commitments must affect the forecast; goals must affect reserves; reconciliations must affect confidence; AI must use the same calculations as the app.
+4. **Keep the architecture modular.** Retain the current React/TypeScript + Express + PostgreSQL/Drizzle + Capacitor stack. Refactor the large modules incrementally into bounded domains; do not introduce microservices merely to split files.
+5. **Never compromise personal-data isolation.** Every user's financial records remain strictly private to that user. Shared household/workspace functionality is out of scope for this specification.
+
+---
+
+## 2. Audit scope and confidence
+
+This specification is based on a repository-wide tree and module inventory, the current `main` source and documentation, the database schema and bootstrap DDL, the main financial calculations, transaction posting, authentication, AI action simulation, notification scheduling, and the Capacitor Android notification path. Relevant feature branches were also identified so that older concepts are not mistaken for missing main-branch functionality.
+
+### Main areas inspected
+
+- **Application shell and navigation:** `src/App.tsx`, `src/components/Dashboard.tsx`, `src/config/navigation.ts`, dashboard tabs, Settings sections, onboarding and auth components.
+- **Financial engines:** `src/lib/financialEngine.ts`, `src/lib/predictiveEngine.ts`, `src/lib/cashFlowEngine.ts`, `src/lib/financialMonth.ts`, `src/lib/aiContext.ts`, `src/lib/entitlements.ts`.
+- **Backend:** `server.ts`, `server/routes/*`, `server/controllers/*`, `server/repositories/*`, and major `server/services/*` including transactions, wallets, debts, payrolls, subscriptions, investments, audit, AI, security, notifications, and onboarding.
+- **Persistence:** `src/db/schema.ts`, `src/db/index.ts`, `drizzle/meta/_journal.json`, database documentation.
+- **Native/offline:** `src/lib/capacitorBridge.ts`, `src/lib/bankNotificationCapture.ts`, `src/lib/offlineOutbox.ts`, Android notification plugin and listener service, Android manifest.
+- **Quality controls:** package scripts, test inventory, GitHub Actions workflow and branch metadata.
+- **Branch context:** `main` is the default branch, but `master` and numerous long-lived feature/experiment branches also exist. The inspected `feature/core-updates-audit`, `feature/phase1-intelligence-foundation` and `codex/v2-financial-operating-system` snapshots contain older/smaller schema or engine implementations than current `main`; check branch diffs before treating their work as missing or cherry-picking it. Branch metadata reported the branches as unprotected.
+- **Product documentation:** `docs/features.md`, `docs/srs.md`, `docs/api.md`, `docs/database.md`, `docs/ai.md`, `docs/ANDROID_CAPACITOR.md`, `Financial_Calculation_Contract.md`, and `TrueSpend_Feature_Enhancement_Brainstorm.md`.
+
+### Important limitations
+
+- This is a **static repository audit**. The production database, deployed Vercel configuration, live Android device, external provider accounts, and production logs were not accessed.
+- The repository was inspected through GitHub source retrieval. A local build, `npm test`, database migration, and APK installation were **not executed** as part of this audit. Items below are classified from source and should be confirmed with focused regression tests before release.
+- A file existing in the repository or a feature described in documentation does not, by itself, prove that the feature is complete, enabled in production, or reliable under real user data. The specification distinguishes existing foundations from the work required to make them dependable.
+
+---
+
+## 3. Current platform inventory — preserve and build on it
+
+The following capabilities already have meaningful implementation in `main`. They should be extended and integrated, not recreated as new standalone modules.
+
+| Domain | Existing foundation in the repository | Direction |
+|---|---|---|
+| Identity and access | Custom registration/login, password hashing, email verification, refresh-session rotation, invitations, roles, permissions, experience tiers | Fix session revocation enforcement; keep account isolation; improve security observability |
+| Accounts and balances | Bank, Cash, Savings, Investment, Credit Card and Overdraft account taxonomy; institution/currency/credit metadata | Make account balances and reserve semantics unambiguous and ledger-derived |
+| Transactions | Income, Expense, Transfer and Debt Repayment; native amount, locked FX, counterparty matching, idempotency, contextual links | Add stronger line-item support and canonical posting/adjustment workflows |
+| Accounting | `journal_entries`, `journal_lines`, posting, reversals, backfill and integrity audit | Make the journal the authoritative accounting record and enforce its invariants at the database boundary |
+| Budgets | Category budgets, rollover/carryover, alerts, envelopes and allocation approaches | Integrate with goal reservations, commitment forecasts and budget decision simulations |
+| Recurring commitments | Subscriptions, variable bills, billing cycles, rolling baselines, commitment occurrences | Add first-class one-off planned bills and make occurrences the shared source for forecast/calendar/alerts |
+| Debt and receivables | Payables, receivables, settlements, forgiveness, APR, rate type and amortization schedules | Add payoff strategies and improve interest/principal cash-flow treatment |
+| Payroll and periods | Expected/confirmed payrolls, payday-to-payday periods and closeout/retrospective services | Use one period-boundary and timezone implementation across all modules |
+| Goals and contexts | Goal funding modes, contribution events, project/trip/life-event contexts and budgets | Connect goal funding to protected reserves and payday allocation decisions |
+| Import and review | CSV/TSV statement batches, row matching, duplicate checks, reconciliation metadata and `financial_review_items` | Unify every external capture source into a safe review workflow |
+| Net worth and assets | External wealth items, append-only valuations, position snapshots and investment portfolio history | Improve provenance, confidence and historical bridge explanations |
+| Investing | Stocks/ETFs, BVC catalog, orders, dividends, portfolio analytics, market bars and Binance read-only balance/history integrations | Improve reconciliation and asset-class extensibility; do not rebuild the Investments tab |
+| Forecast and analytics | Cash-flow engine, predictive engine, historical period ledger, category/day-of-week patterns, saved scenarios | Calibrate and explain forecasts using commitment occurrences and confidence intervals |
+| AI | SPEX chat, financial context snapshot, approved action gateway, impact simulation and live voice | Make simulations faithful to the actual command path and strengthen approval controls |
+| Automation and notifications | Financial rules/logs, domain event outbox, push subscriptions/preferences/deliveries and notification scheduler | Centralize scheduling, retries, idempotency and timezone rules |
+| Mobile and offline | Capacitor app, Android notification listener, encrypted offline outbox, API bridge and release APK workflow | Complete app discovery, review capture, robust offline security and native lifecycle tests |
+| Backups | SQL export/restore validation and Google Drive backups | Add restore drills, encrypted backup policy and clear recovery status |
+
+### Explicitly do not create duplicates
+
+Do not create a second budgeting system, another goals module, another generic forecast tab, another subscription manager, another debt ledger, a second transaction history, a second AI chatbot, another financial calendar, or a new journal table. Reuse the corresponding existing services and tables listed above.
+
+The old enhancement brainstorm contains many ideas that are now at least partially implemented. Treat it as historical product input, not as an up-to-date backlog.
+
+---
+
+## 4. Audit findings requiring action
+
+Severity meanings: **P0** = address before the next production release; **P1** = financial correctness/security foundation; **P2** = major product capability; **P3** = polish and scale.
+
+| Priority | Finding | Evidence in `main` | Required action |
+|---|---|---|---|
+| **P0** | A VAPID private key is committed in a public repository | `server/vapid.json` contains both public and private key values. `server/pushCron.ts` reads that file and passes the values to `web-push`. | Treat the key pair as compromised. Rotate the VAPID pair, configure the new private key only in server-side secrets, update the public key returned to clients, remove the file from the repository and clean the secret from history. Do not merely delete the current file. |
+| **P0** | Logout/session revocation is not enforced by API access-token verification | `AuthService` revokes `auth_sessions` rows on logout/logout-all/revoke. `src/middleware/auth.ts` verifies the JWT and loads the user, but does not check the JWT `sessionId` against `auth_sessions`. Access tokens have a 7-day TTL. `LiveVoiceGateway` validates the JWT separately. | Enforce active, unexpired, non-revoked session state for API and WebSocket access, or use a short-lived access-token strategy with a reliable revocation mechanism. Add tests proving logout, logout-all, session revoke, password reset and account suspension cut off existing access tokens. |
+| **P0** | WebSocket access JWT is placed in the URL query string | `src/lib/capacitorBridge.ts:getWebSocketUrl()` appends `?token=...`; `server/services/LiveVoiceGateway.ts:verifySocketToken()` accepts query tokens. | Replace long-lived bearer query tokens with a one-time, short-expiry WebSocket ticket bound to user/session. Redact handshake URLs from logs and reject expired/reused tickets. |
+| **P0** | Bank-notification capture can post an incorrect financial record without review | `TransactionController.ingestBankNotification()` parses the notification and directly calls `transactionService.createTransaction()`. `src/lib/bankNotificationCapture.ts` removes the queued notification on HTTP 422, so an unparseable notification can be discarded. The parser returns a confidence score, but this direct path does not use it to require confirmation. | Route captured notifications into `financial_review_items` first. Auto-post only after the user explicitly enables a high-confidence rule for a known bank/app/template. Never discard an unparseable item; preserve it for manual review or explicit rejection. |
+| **P1** | The written calculation contract does not match the actual financial engine | `Financial_Calculation_Contract.md` defines Total Liquidity as Bank + Cash. `financialEngine.ts` sums all non-credit wallets, including Savings and Investment. `dailyAllowance` is based on opening liquidity less reserves but does not subtract `pendingPayables`, while `safeToSpend` does. The health-score buffer factor in code targets roughly 3× projected expenses, unlike the documented factor. | Publish a single versioned calculation contract and make every UI, forecast, report, AI context and simulation consume it. Rename gross balances vs spendable liquidity where necessary. Add scenario tests for upcoming commitments, savings and investment reserves, credit liabilities, and payday boundaries. |
+| **P1** | Savings-wallet semantics over-reserve funds | `financialEngine.ts` treats the aggregate balance of non-main Savings wallets as the emergency buffer whenever it is positive. That means the entire balance of every Savings wallet is treated as emergency money, even if it is a separate goal or sinking fund. | Introduce explicit reserve allocations by purpose. Do not assume every Savings wallet is an emergency fund. Preserve actual wallet balances and represent virtual allocations without double-counting cash. |
+| **P1** | Future mandatory commitments are not consistently included in Safe-to-Spend | `safeToSpend` subtracts pending payable debts and credit liabilities, but the calculation path does not consistently subtract every scheduled rent, subscription, utility, planned bill or installment due before the next reliable inflow. Other services independently project some subscription dates. | Make commitment occurrences the canonical source for dated future obligations. Deduct eligible mandatory obligations due before the next reliable inflow exactly once, with explicit rules for estimated vs confirmed amounts and expected income. |
+| **P1** | Schema management has two competing sources of truth | `src/db/schema.ts` contains 49 `pgTable` declarations. `src/db/index.ts` also contains a large `CORE_DDL_STATEMENTS` bootstrap list (235 statement labels) that runs during schema initialization. `drizzle/meta/_journal.json` has one journal entry. Optional DDL failures are logged and ignored before the schema version is stamped. | Move schema evolution to versioned, reviewed, ordered migrations. Fail deployment on required migration failure. Use a migration lock, preflight checks, checksums, backups and an explicit rollback/forward-fix policy. Keep runtime request handling from silently applying migrations. |
+| **P1** | Documentation is materially out of date and self-contradictory | `docs/srs.md` describes 16 tables; `docs/database.md` says 16 in the architecture section and 38 in its inventory, while the current schema has 49 tables. `docs/api.md` describes Firebase or JWT auth, but current `requireAuth` verifies JWT access tokens and resolves the user from PostgreSQL. | Regenerate or reconcile the SRS, API and database references from the current code. Add an architecture index and an owner for each contract. Keep feature documentation explicit about implemented, partial and planned capabilities. |
+| **P1** | The normal test command omits much of the available test suite | There are 18 test files under `tests/`; `npm test` currently runs 6 of them via `test:financial` and `test:security`. The only workflow found is an Android release workflow triggered on `android-app` / `android-app-release`, not a test/lint gate on `main`. Branch metadata reports `main` and the other branches as unprotected. | Run the entire suite in CI, add lint/build/migration checks, protect `main`, and require checks before merge. Add integration and E2E coverage for the critical paths in this document. |
+| **P1** | Offline outbox encryption does not protect against same-origin storage compromise | `src/lib/offlineOutbox.ts` stores encrypted payloads and the key material in `localStorage` under per-user keys. A script able to read local storage can access both ciphertext and the material needed to derive the key. | Treat this as obfuscation/encryption against casual inspection, not a strong device security boundary. Use a non-extractable key in IndexedDB for web where supported and Android Keystore-backed encryption for native storage; document the different guarantees by platform. |
+| **P1** | Android app selection cannot be populated through the current native bridge | `NotificationCapturePlugin.java` exposes permission, set/get selected packages, queue read and queue removal. It has no installed-app enumeration method; repository search finds no `getInstalledApps` or `getInstalledApplications` implementation. | Implement a package discovery API and UI, with Android package-visibility policy handled explicitly. Provide a curated bank-app list plus manual package entry as a fallback. Show app label, package name and a test-notification action. |
+| **P2** | AI impact simulation is not a faithful execution preview for every action | `AiActionGateway.ts` approximates action deltas. Stock simulation uses a hard-coded `9.95` MAD/USD conversion. Several permitted action types do not have full before/after modeling, and the displayed daily allowance approximation differs from the core engine. | Make simulation invoke the same typed domain commands in a non-persisting calculation context. Cover every action type or mark unsupported fields as “not simulated”; show assumptions and data freshness. Never label an approximation as exact. |
+| **P2** | Large files/services make domain boundaries and regressions harder to manage | Examples include `InvestmentsTab.tsx`, `SubscriptionsTab.tsx`, `TransactionsTab.tsx`, `InvestmentService.ts`, `BinanceService.ts`, and `CoreAuditService.ts`, each containing very large amounts of logic. | Split by bounded domain and use smaller focused components/services, retaining API behavior and tests. Do not split for line-count aesthetics alone; extract cohesive responsibilities and contracts. |
+| **P2** | Rate limiting is process-local | `server/middleware/rateLimit.ts` stores buckets and login failures in in-memory `Map` instances. Limits reset on process restart and are not shared across multiple server instances. | Use a shared store (Redis or PostgreSQL-backed limiter) for production multi-instance deployments, and keep per-endpoint policies for login, password reset, imports, AI and expensive market-data endpoints. |
+| **P2** | Repeated financial date calculations use inconsistent timezone assumptions | The platform has a user timezone and timezone-aware formatting in the notification scheduler, but other code derives dates using UTC strings, local `Date`, and `toISOString()` conversions. | Define date-only and timestamp contracts. Calculate financial periods, due dates, notification windows and idempotency dates in the user's IANA timezone (default `Africa/Casablanca` for Morocco users). |
+| **P2** | The Android notification queue is not a complete, safe capture pipeline | The native listener stores up to 100 notification objects in plain SharedPreferences JSON and silently trims the oldest item on overflow. The current path does not expose queue overflow or parsing failures to the user. | Encrypt persisted notification payloads at rest, add queue health/overflow indicators, preserve failed items, and provide retention controls and a privacy notice. |
+| **P3** | The repository lacks one canonical developer/architecture entry point | The root tree has product and technical documents but no root `README.md` entry in the inspected main tree. | Add a concise README with setup, environment variables, architecture map, migrations, tests, deployment and Android build steps. |
+
+### Calculation findings — current behavior vs target
+
+The current core engine has a useful foundation:
+
+```text
+SafeToSpend = TotalLiquidity - EmergencyBuffer - InvestmentReserve - PendingPayables
+```
+
+However, the terms are not yet defined consistently across code and documentation:
+
+- `TotalLiquidity` in code includes all non-credit wallets, including Savings and Investment wallets; the written contract describes only Bank + Cash.
+- If there is any positive Savings balance, the engine treats the full aggregate of non-main Savings wallets as the emergency buffer.
+- `PendingPayables` includes payable debts and credit-card/overdraft liability, but the daily allowance calculation is built separately and does not subtract that same payable amount.
+- Scheduled bills and other dated commitments are not consistently deducted by the same calculation path.
+- The health score has static thresholds and a 3× projected-expense buffer target in code, while the written contract describes a different buffer formula.
+
+Do not patch these formulas independently in each component. Replace the ambiguity with one calculation contract and one pure engine.
+
+---
+
+## 5. Target architecture
+
+### 5.1 Keep a modular monolith
+
+Continue with the existing deployment model initially:
+
+- React + TypeScript frontend.
+- Express API with controllers, domain services and repositories.
+- PostgreSQL + Drizzle ORM.
+- Capacitor Android client and native plugins.
+- External integrations behind provider adapters.
+
+The goal is stronger module boundaries, not microservices.
+
+### 5.2 Domain boundaries
+
+Organize code ownership around these domains:
+
+1. **Identity & Access** — registration, sessions, roles, entitlements, account lifecycle.
+2. **Accounts & Ledger** — accounts, transactions, journal postings, transfers, balances, FX and reconciliation.
+3. **Commitments** — subscriptions, planned bills, debt installments, payroll expectations and commitment occurrences.
+4. **Planning** — budgets, envelopes, reserve allocations, goals, scenarios and payday allocation.
+5. **Wealth & Investments** — security positions, orders, portfolio snapshots, dividends, exchange integrations and external wealth.
+6. **Ingestion & Review** — statement rows, receipts, bank notifications, voice drafts, AI proposals and duplicate handling.
+7. **Intelligence** — Safe-to-Spend, forecast, health score, anomaly detection, financial patterns and recommendations.
+8. **Automation & Delivery** — financial rules, outbox workers, notifications, backups and scheduled jobs.
+9. **Client Platform** — web/PWA state, native Capacitor bridge, offline queue and device security.
+
+### 5.3 Canonical financial posting pipeline
+
+Every financial mutation must use one posting pipeline:
+
+```text
+User command / approved automation / confirmed import
+                     |
+                     v
+           Validate input + ownership
+                     |
+                     v
+        Resolve account, currency and FX
+                     |
+                     v
+       PostgreSQL transaction begins
+                     |
+                     +--> user-facing transaction/activity record
+                     +--> balanced journal entry + journal lines
+                     +--> related debt/split/commitment updates
+                     +--> idempotency record
+                     +--> domain_event_outbox event
+                     |
+                     v
+              Commit transaction
+                     |
+                     v
+       Async projections, alerts and analytics
+```
+
+Rules:
+
+- The journal is the authoritative accounting trail. User-facing `transactions` remain the readable activity record and command reference.
+- A posted financial event is not silently overwritten. Corrections use reversal/correction entries with a reason and a link to the original.
+- A command must be idempotent. Replaying a mobile queue item, webhook or approved AI action must not create another posting.
+- The journal must balance in the reporting currency for every posted entry. Enforce line-level constraints in PostgreSQL and entry-level balance validation inside the posting transaction (or a deferred database trigger).
+- Domain events are published only after commit, using the existing transactional outbox. Workers must use leases/locking, retry policies and dead-letter visibility.
+- Account balance projections must be reconcilable to journal lines. Never maintain two unexplainable balances.
+
+### 5.4 API and type boundaries
+
+- Introduce request/response schemas for every write endpoint (Zod, Valibot or equivalent) and reject invalid/unknown fields.
+- Keep controllers thin. Controllers validate transport input, call a domain command, map domain errors to stable HTTP error codes and return typed DTOs.
+- Keep all user-facing modules on the same typed API client. Do not call low-level fetch or SQL from presentation components.
+- Define an OpenAPI contract for the REST API and generate/validate the TypeScript client types from it.
+- Use stable machine-readable error codes, correlation IDs and structured audit logs. Do not return raw internal errors to clients.
+- Add explicit pagination/cursor semantics for large lists. Avoid loading all transactions for an entire user when the screen only needs a date range or aggregate.
+
+### 5.5 Database tenant isolation
+
+Application-level `userId` checks must remain mandatory. Strengthen them at the database boundary:
+
+- Add composite ownership constraints where child rows point to another user's entity (for example, a transaction wallet, a journal line wallet, a valuation's external-wealth item, a review item wallet, and statement rows/batches).
+- Evaluate PostgreSQL Row-Level Security (RLS) for all personal financial tables, with a per-request transaction-local user context. If RLS is not adopted, document and test equivalent constraints and query patterns.
+- Add database checks for positive/non-negative monetary fields, valid percentage/rate bounds, and mutually exclusive debit/credit journal-line values.
+- Add a partial unique index for the user's single primary non-liability wallet if that invariant is required.
+- Keep `workspaceMode` legacy fields from weakening the guaranteed per-user isolation model.
+
+### 5.6 Schema and migration strategy
+
+- Make `src/db/schema.ts` the canonical Drizzle model.
+- Generate reviewed SQL migrations into a real migration directory; do not rely on runtime execution of a large parallel DDL array as the primary deployment migration mechanism.
+- Each migration must have a version, checksum, owner, purpose, precondition, postcondition and rollback/forward-fix note.
+- Deploy migrations as a separate deployment step under a PostgreSQL advisory lock.
+- Required migration errors must stop the release. Optional migrations must not silently mark the schema version current.
+- Test migrations against an empty database and a snapshot of a previous production-like schema.
+- Keep a documented backup and restore point before destructive transformations.
+- Remove the duplicate `wallet_type` enum declaration (`walletTypeEnum` and `walletEnum`) and keep one canonical enum object.
+
+---
+
+## 6. Functional product specification
+
+### EPIC FIN-01 — Financial State Engine and Safe-to-Spend 2.0
+
+**Priority:** P0/P1  
+**Goal:** Make every balance, allowance and forecast trace back to one financial state snapshot.
+
+#### Requirements
+
+- **FIN-01.1 — Separate financial concepts.** Expose separate values for gross account balances, immediately available cash, protected reserves, investment cash, credit liabilities, debt payables, receivables and net worth. Do not use “liquidity” to mean several different things.
+- **FIN-01.2 — Canonical Safe-to-Spend.** Calculate Safe-to-Spend from eligible liquid accounts, explicit reserve allocations, mandatory commitments due before the next reliable inflow, unpaid obligations and credit liabilities. Exclude non-liquid investments and unconfirmed receivables from available cash.
+- **FIN-01.3 — Commitment de-duplication.** Do not subtract a subscription both as a posted debit and as an unpaid future occurrence. Do not subtract a debt installment twice if its liability is already fully represented in the same payable component. The model must define which event/status is counted.
+- **FIN-01.4 — Conservative income.** Expected salary and uncertain receivables may appear in a separate “expected cash” scenario. They must not silently increase the conservative Safe-to-Spend value before receipt.
+- **FIN-01.5 — Daily allowance.** Use the current state and current cycle day, not a separate opening-balance formula that ignores pending obligations. Explain how much is safe for today and how today's spend changes the remaining cycle allowance.
+- **FIN-01.6 — Negative state.** Preserve negative projected values as a deficit/risk signal. Display zero as the spendable amount only while showing the underlying deficit separately.
+- **FIN-01.7 — Provenance.** Every result must expose an explanation: inputs, dates, protected amount, future commitments, pending items, FX rate source, stale data and confidence.
+- **FIN-01.8 — Shared engine.** Dashboard, analytics, forecast, notifications, reports, SPEX context and AI action simulation must call the same calculation service.
+
+#### Proposed calculation vocabulary
+
+The following is a target contract, not a final choice of field names. The product/engineering owner should ratify exact semantics before implementation:
+
+```text
+GrossAccountAssets
+  = sum of positive asset account balances, excluding credit availability
+
+ImmediatelyAvailableCash
+  = balances in accounts eligible for current spending
+    (typically Bank + Cash, plus explicitly spendable current accounts)
+
+ProtectedReserves
+  = explicit emergency + goal + sinking-fund allocations
+    that are not already held in excluded accounts
+
+MandatoryCommitmentsToNextReliableIncome
+  = unpaid mandatory occurrences due before next reliable income
+    minus amounts already represented in posted balances/liabilities
+
+ConservativeSafeToSpend
+  = ImmediatelyAvailableCash
+    - ProtectedReservesHeldInEligibleAccounts
+    - MandatoryCommitmentsToNextReliableIncome
+    - OtherUnsettledPayablesNotAlreadyCounted
+```
+
+The engine must define how Savings accounts are included. A separate Savings wallet is not automatically an emergency fund; the user may allocate part of it to emergency reserves, a named goal or unallocated savings. Investments are never treated as ordinary spending cash. Available credit is not cash.
+
+#### Acceptance criteria
+
+- Transfers between owned wallets do not change consolidated net worth or create living expenses.
+- Moving money into an investment wallet reduces spendable cash but does not create an expense.
+- A credit-card purchase changes spending/liability correctly and does not inflate available cash.
+- An unpaid mandatory bill due before payday reduces Safe-to-Spend once, not zero times or twice.
+- A bill already paid and linked to a transaction is no longer deducted as an unpaid commitment.
+- A goal's reserved amount reduces spendable cash only once, whether represented as a virtual allocation or a separate wallet.
+- A test matrix covers no payroll, late payroll, multiple wallets, multiple currencies, overdraft, savings, investments, partially paid debt, refunds, reversals and cycle-boundary dates.
+
+### EPIC PLAN-01 — Reserve Allocations and Goal-Aware Money
+
+**Priority:** P1  
+**Goal:** Connect existing Goals, Savings wallets and budgets without treating every savings balance as one emergency reserve.
+
+#### Requirements
+
+- Add logical reserve buckets such as `Emergency`, `Goal`, `Sinking Fund`, `Tax`, and `Other Protected`.
+- A bucket may be a virtual allocation inside a wallet or a real wallet-backed balance. Store the relationship clearly so the same money is never counted twice.
+- Connect a Goal to a reserve allocation and preserve its existing `funding_mode` behavior (`manual`, `mirrored_wallet`, `allocated_slice`).
+- Add planned contribution cadence and amount, due date, priority and pause state.
+- Provide a payday allocation plan: required bills first, minimum debt obligations second, emergency target third, goals fourth, discretionary remainder last. Let users reorder priorities.
+- Forecast whether the allocation is affordable before it is applied.
+- Record every reserve movement in an immutable event history. If a real transfer occurs, use the canonical ledger pipeline.
+- Allow a goal to be temporarily deprioritized without deleting prior contributions.
+
+#### Acceptance criteria
+
+- The user can distinguish emergency cash from money allocated to a laptop, travel or another goal.
+- A goal contribution changes goal progress and reserve allocation exactly once.
+- A reserve can be released with an explicit user action and an audit record.
+- Goal-aware Safe-to-Spend and payday plans reconcile to the same wallet/journal balances.
+
+### EPIC COM-01 — First-Class Planned Bills and Obligations
+
+**Priority:** P1  
+**Goal:** Fill the gap between subscriptions/debts and a complete future-commitment planner.
+
+The current `commitment_occurrences` model already unifies recurring subscriptions, debt installments and payroll events. The schema/type layer anticipates a `planned_bill` source type, but there is no equivalent first-class planned-bill aggregate/service/route in the inspected main tree.
+
+#### Requirements
+
+- Add a first-class planned bill for one-off or irregular obligations: rent deposit, annual insurance, travel booking, device installment, medical expense, tax, maintenance, tuition or any expected payment.
+- Fields: title, counterparty, expected amount or range, currency, due date, mandatory/optional classification, linked wallet, recurrence rule (optional), status, notes, evidence, and source.
+- Generate or update `commitment_occurrences` from the planned bill. Do not add a second independent calendar event store.
+- Support partial payment, reschedule, cancellation, deferral, changed amount and a recorded reason.
+- Link payment to a transaction and reduce the outstanding occurrence amount.
+- Distinguish confirmed amount, estimate and user-entered guess. Preserve original expectation for variance reporting.
+- Support expected income commitments separately from outflows.
+
+#### Acceptance criteria
+
+- A one-time future bill appears in Calendar, Cash Flow, Safe-to-Spend, notifications and forecasts from the same occurrence record.
+- A partial payment leaves only the remaining amount as a commitment.
+- A changed due date preserves history.
+- A paid occurrence is not counted as future outflow after reconciliation.
+
+### EPIC COM-02 — Unified Commitment Timeline
+
+**Priority:** P1  
+**Goal:** Make `commitment_occurrences` the source of truth for scheduled money movements.
+
+#### Requirements
+
+- Normalize subscriptions, utility ranges, debt installments, payroll, planned bills and recurring income into occurrence records.
+- Keep source-specific rules in the source service; keep common status/payment/variance/date semantics in the occurrence service.
+- Use one date-generation implementation for month-end, leap years, `every_N_days`, monthly, quarterly, yearly and payday-based events.
+- Add a clear lifecycle: `scheduled → partial → completed`, with `overdue`, `skipped`, `cancelled`, and explicit rescheduling history.
+- Link every occurrence to its source and, once paid/received, to the actual transaction.
+- Add a 90-day operational view with filters by mandatory/optional, account, currency, confidence and status.
+
+#### Acceptance criteria
+
+- Calendar, notifications, forecast, AI context and Safe-to-Spend read the same occurrence set.
+- A recurrence change updates future occurrences without rewriting historical ones.
+- Occurrence generation is idempotent under retries and across multiple server instances.
+
+### EPIC ING-01 — Unified Financial Review Inbox
+
+**Priority:** P1  
+**Goal:** Convert all external or uncertain financial information into one review workflow before it becomes ledger truth.
+
+Existing foundations: `financial_review_items`, statement import rows/batches, receipt extraction, counterparty matching and bank-notification parsing.
+
+#### Requirements
+
+- Normalize capture sources: receipt image/OCR, CSV/TSV/XLSX statement, bank notification, voice draft, email/merchant import, AI proposal, recurring-payment suggestion and possible duplicate.
+- Every candidate contains raw evidence reference, parsed fields, source, confidence, parser version, extraction timestamp, suggested account/category/counterparty and duplicate candidates.
+- Review actions: confirm, edit, link to existing transaction, merge duplicate, reject, snooze, or mark as non-financial.
+- Do not discard a low-confidence or failed parse. Show missing fields and preserve the source evidence until the user resolves or deletes it.
+- Confirming a candidate calls the canonical transaction command with an idempotency key. Review status and ledger posting must update atomically or recover deterministically.
+- Add user-level retention controls for receipt images and raw notification content.
+- Include itemized receipt lines, VAT/tax, tip/fee and currency where extraction supports it; the aggregate transaction total must reconcile to its line items.
+- Support bank-specific statement mapping profiles and save column mappings per bank/export format.
+
+#### Acceptance criteria
+
+- A source item cannot create two financial transactions after retry, reconnect or double-click.
+- A review item remains visible after parser failure, network outage or process restart.
+- The user can inspect the original evidence and correct the parser's amount, merchant, date, currency, category and target wallet.
+- Matching confidence is shown as a suggestion, never as proof.
+
+### EPIC MOB-01 — Android Notification Capture 2.0
+
+**Priority:** P0/P1  
+**Goal:** Complete the native bank-notification feature while protecting the user's notification content.
+
+#### Requirements
+
+1. **Installed-app discovery**
+   - Add a native plugin method such as `listEligibleApps()` returning app label, package name, icon and whether selected.
+   - Use Android package-visibility declarations for a curated set of supported banking/wallet packages. Do not request broad `QUERY_ALL_PACKAGES` permission without a justified policy review.
+   - Offer a searchable curated app directory and a manual package-name fallback. Explain why an app may not appear.
+   - Provide an installed-app scan refresh action and show notification-listener permission state.
+2. **Capture filters**
+   - Per app, allow notification title/text filters and user-defined include/exclude keywords.
+   - Allow the user to select which wallet the source represents (bank account/card/cash/wallet); never assume every source maps to the same `Bank` wallet.
+   - Provide test notification and sample parser preview.
+3. **Safe ingestion**
+   - Save captured notifications to the native queue and send them to `financial_review_items` first.
+   - Do not auto-create a transaction merely because an amount was extracted.
+   - If auto-post mode is offered later, require explicit user opt-in per app/template and a conservative confidence threshold with deterministic validation.
+   - HTTP 400/422/5xx and low-confidence parses must remain queued or become visible review items; no silent drop.
+4. **Native resilience**
+   - Encrypt queued notification payloads with Android Keystore-backed keys.
+   - Replace the hard 100-item silent truncation with bounded queue management, overflow warnings and a user-visible retry/recovery view.
+   - Drain safely after app restart, process death, network restoration, token refresh and logout/login.
+   - Add deduplication based on a stable notification key plus server-side idempotency.
+5. **Privacy**
+   - Explain exactly which apps are monitored, which notification text fields are captured, when the data is transmitted, and how to disable/delete it.
+   - Only process app packages explicitly selected by the user. Do not collect notification data from unrelated apps.
+
+#### Acceptance criteria
+
+- The app picker returns real installed/eligible app entries on a supported Android device, not an empty placeholder.
+- Selecting and unselecting an app persists across process restarts.
+- With the app closed and no network, captured items remain queued and become review candidates after reconnect.
+- A malformed notification never disappears without a visible reason or an explicit user rejection.
+- Duplicate delivery creates exactly one review item and, after confirmation, one ledger transaction.
+
+### EPIC AI-01 — SPEX as a Safe Financial Decision Agent
+
+**Priority:** P1/P2  
+**Goal:** Move from helpful chat/actions to a traceable decision workflow using the same domain commands as the UI.
+
+Existing foundations: `aiContext.ts`, `ChatService.ts`, `AiActionGateway.ts`, approved action cards, action simulation and voice.
+
+#### Requirements
+
+- Use the canonical financial-state snapshot and commitment ledger. AI must not independently reimplement financial calculations.
+- Show a source timestamp, reporting currency, included scopes and stale data warnings in every financial answer.
+- For each proposal, show: what will change, which account/commitment/goal is affected, amount/currency, before/after values, assumptions, reversibility and warnings.
+- Reuse domain command handlers in preview mode so the simulation matches the eventual execution path. Where a true preview cannot be computed, say that explicitly and omit fabricated numeric deltas.
+- Use the actual historical FX quote or user's confirmed rate for stock/investment simulations; remove hard-coded conversion assumptions.
+- Verify permissions and feature entitlements at execution time, not only when the action card is generated.
+- Revalidate balances, ownership, due dates and current state at approval time. If inputs changed since preview, show a changed-state warning and require fresh approval.
+- Add per-action idempotency and an execution result containing the committed entity IDs.
+- Preserve explicit human approval for all financial mutations. Rules must not bypass approval for high-impact, irreversible or uncertain actions.
+- Add an audit record of prompt scope, proposed action, preview, approval/rejection and execution result without storing unnecessary raw sensitive prompt content.
+
+#### Acceptance criteria
+
+- Every allowed action type has either a tested before/after simulator or a truthful “not simulated” explanation.
+- A stale preview cannot be approved silently after the target wallet balance or commitment state changes.
+- AI-generated content cannot choose another user's record or bypass role/tier policy.
+- AI output is treated as a proposal, not a transaction source of truth.
+
+### EPIC INT-01 — Forecast Calibration and Decision Intelligence
+
+**Priority:** P1/P2  
+**Goal:** Improve the existing predictive engine rather than create another forecast module.
+
+#### Requirements
+
+- Use historical payday cycles plus future commitment occurrences and expected payroll dates as the single timeline for projection.
+- Model fixed commitments, variable utility bills, discretionary spend, debt service, reimbursements, goal funding and expected inflows separately.
+- Improve variable spending baselines using robust median/trimmed mean, day-of-week patterns and optional seasonal patterns, while keeping an explainable fallback for users with limited history.
+- Produce expected, conservative and upside scenarios with a confidence range and list of assumptions.
+- Add forecast backtesting: compare prior forecasts with actual period closeout and report bias/absolute error.
+- Distinguish market-price uncertainty from cash-flow uncertainty in net-worth projections.
+- Build risk signals for an upcoming liquidity shortfall, recurring bill increase, budget pace breach, irregular income, overdue receivable and reserve deficit.
+- Each signal must have severity, source records, detected time, confidence, affected amount and recommended action. Deduplicate repeated alerts.
+
+#### Acceptance criteria
+
+- A user can see why the forecast changed from the previous day.
+- A confirmed bill payment reduces the upcoming commitment forecast and does not remain as a future deduction.
+- Expected salary is displayed separately from received cash.
+- Forecast quality is measurable from historical actuals, not just visually persuasive charts.
+
+### EPIC INT-02 — Financial Memory and Merchant Intelligence
+
+**Priority:** P2  
+**Goal:** Turn the data TrueSpend already stores into an explainable, user-controlled financial memory.
+
+#### Requirements
+
+- Persist structured patterns such as user-confirmed recurring merchant aliases, typical spend range, pay-cycle behavior, recurring cash withdrawals, preferred wallets, category preferences and known exceptions.
+- Distinguish **observed fact**, **system inference** and **user-confirmed preference**. Each memory includes source period, confidence, last observed and expiry/review date.
+- Allow users to inspect, correct, disable or delete each memory.
+- Merchant identity must use `counterparties` canonical names and aliases, not only free-text notes.
+- Detect recurring payments, price increases, duplicate charges, unusual amounts and changes in category mix from actual historical records.
+- Do not infer sensitive personal traits or create opaque psychological profiles.
+- Supply approved financial memory to SPEX only when the relevant data scope is enabled.
+
+#### Acceptance criteria
+
+- A memory can be traced to the transactions that support it.
+- Incorrectly inferred patterns can be corrected or removed by the user.
+- Merchant normalization never merges two unrelated counterparties automatically without a reviewable match decision.
+
+### EPIC PLAN-02 — Debt Payoff Strategy Simulator
+
+**Priority:** P2  
+**Goal:** Use existing APR/amortization data to help users choose a repayment strategy.
+
+#### Requirements
+
+- Add debt snowball, avalanche, minimum-only and custom-extra-payment scenarios.
+- Show projected payoff date, total interest, fees, monthly required cash and interest saved compared with baseline.
+- Respect variable/fixed interest, installment frequency, fees, grace periods and partial settlement history.
+- Integrate with the existing What-If simulator and saved scenarios; do not add another calculator hub.
+- Protect mandatory living commitments and emergency reserve before recommending extra debt payments.
+
+#### Acceptance criteria
+
+- Strategy results reconcile to the debt amortization schedule for the same assumptions.
+- Changing an APR, payment amount or payoff date recalculates all scenarios.
+- User can save and compare scenarios without executing a payment.
+
+### EPIC TXN-01 — Itemized Transaction Lines and Allocation Splits
+
+**Priority:** P2  
+**Goal:** Support one purchase that contains multiple categories or sub-items.
+
+The existing `splits` table models reimbursable/debt-linked splits. It is not a general receipt line-item/category allocation model.
+
+#### Requirements
+
+- Add itemized transaction lines with description, amount, category, counterparty (optional), tax/fee type, quantity (optional) and source evidence (optional).
+- Require line totals to reconcile to the parent transaction amount, allowing a documented rounding tolerance.
+- Preserve existing reimbursement splits as a separate concept. Do not reuse `splits` for unrelated accounting behavior.
+- Support editing line allocation through a correction/reversal flow after posting.
+- Aggregate budgets and analytics by line category while keeping wallet balance impact at the parent transaction level.
+
+#### Acceptance criteria
+
+- A receipt for groceries + household goods can allocate to two categories while reducing the wallet by exactly one parent total.
+- Category totals add up to the source transaction and never duplicate spend.
+- A reimbursement split does not alter category allocation unless explicitly linked.
+
+### EPIC INV-01 — Investment Reconciliation and Asset-Class Extensibility
+
+**Priority:** P2  
+**Goal:** Strengthen the existing portfolio model and external data links rather than rebuilding investment features.
+
+#### Requirements
+
+- Normalize instrument identity: ticker/symbol, underlying instrument, exchange, country, asset class, currency, source, ownership and quote timestamp.
+- Reconcile locally entered positions and orders with available read-only Binance/brokerage data; report differences instead of silently overwriting.
+- Show quote freshness and fallback source for every market value.
+- Keep deposits/withdrawals and internal wallet funding as transfers, not living expenses.
+- Reconcile fees, taxes, realized P&L, dividends and FX separately.
+- Define safe behavior when market APIs are unavailable or rate-limited: show last known quote with timestamp, not a falsely live value.
+- Design the asset-class model so future bonds/funds/cash equivalents can be added without creating another portfolio subsystem.
+
+#### Acceptance criteria
+
+- A stale quote is visibly marked with its timestamp and source.
+- A data-provider outage does not erase or reset a user's manually confirmed position.
+- Portfolio market value, investment cash and realized cash movements are distinct values.
+
+### EPIC IMP-01 — Statement and Reconciliation Workbench 2.0
+
+**Priority:** P1/P2  
+**Goal:** Make statement imports a full reconciliation workflow.
+
+#### Requirements
+
+- Keep the current batch/row/match model.
+- Add reusable per-bank import profiles, column mapping, locale-aware date/decimal parsing and encoding detection.
+- Add XLSX support if not already implemented end-to-end; add PDF statements only through a reviewable extraction path with source-page evidence.
+- Compare statement opening balance + movements to statement closing balance and internal ledger balance.
+- Show unmatched, ambiguous, duplicate, linked and confirmed-created counts with row-level evidence.
+- Require explicit user confirmation before creating new transactions from unmatched rows.
+- Preserve the original import file hash and batch metadata; do not retain the raw file indefinitely unless the user chooses to.
+
+#### Acceptance criteria
+
+- The imported closing balance and ledger closing balance reconcile or show the exact variance.
+- Importing the same file twice does not duplicate transactions.
+- A user can undo an import through reversals/unlinks without destroying audit history.
+
+### EPIC AUTO-01 — Reliable Rules and Notification Delivery
+
+**Priority:** P2  
+**Goal:** Make the existing event outbox, rules engine and notifications a reliable shared platform service.
+
+#### Requirements
+
+- Route all rule triggers through the existing `domain_event_outbox`.
+- Process events with worker leases or `FOR UPDATE SKIP LOCKED`, bounded concurrency and idempotency keys.
+- Add retries with exponential backoff, max attempts, dead-letter status and a user/admin-visible failure log.
+- Use the user's timezone for schedule windows, day keys, quiet hours and delivery idempotency. In the current scheduler, the display time is computed in the user's timezone but the date key is derived from `toISOString()` (UTC); make the idempotency day key timezone-aware as well.
+- Use one active notification pipeline. Remove or clearly retire unused legacy schedulers/routes so two systems cannot diverge.
+- Add digest preferences and severity controls; prevent repeated notification spam for the same condition.
+- Store delivery attempts separately from rule evaluation so a failed push does not re-trigger financial mutations.
+
+#### Acceptance criteria
+
+- Two server instances processing the same outbox do not execute one rule twice.
+- A failed push can be retried without repeating its underlying financial action.
+- Notification quiet hours behave correctly over timezone and daylight-saving transitions.
+
+### EPIC MOB-02 — Secure Offline-First Client
+
+**Priority:** P1/P2  
+**Goal:** Make offline financial capture durable and safe across browser and native clients.
+
+#### Requirements
+
+- Keep the existing idempotent outbox concept and preserve pending entries on logout.
+- Use platform-specific secure key storage; expose the real security guarantee to users.
+- Add clear queue states: pending, syncing, retrying, conflict, failed, confirmed, discarded.
+- Make conflicts actionable: show server version, local draft and safe merge options.
+- Add limits for attachment size, queue count and retention with a warning before destructive cleanup.
+- Encrypt sensitive persisted notification and receipt payloads, not only transaction payloads.
+- Ensure user switching never exposes one user's pending drafts to another user on the same device.
+
+#### Acceptance criteria
+
+- A queued transaction survives app process death, offline restart and re-authentication.
+- A retry is idempotent and cannot create duplicate journal entries.
+- Logout preserves pending records but locks their contents until the same user re-authenticates.
+- A deliberate discard action requires explicit confirmation and is auditable locally.
+
+### EPIC DOC-01 — Financial Documents and Evidence Vault
+
+**Priority:** P3  
+**Goal:** Give users one secure place for receipts, bank statements, loan documents, insurance policies and asset valuations.
+
+#### Requirements
+
+- Store document metadata and encrypted file objects separately from the financial ledger.
+- Link documents to transactions, commitments, debts, goals, external assets and statement batches.
+- Add tags, document date, expiry date, counterparty and user-defined reminder.
+- Provide export and delete controls. Never expose another user's file by guessing its ID or URL.
+- Keep the vault optional; a user can use TrueSpend without uploading any document.
+
+#### Acceptance criteria
+
+- A receipt can be opened from its transaction and a statement from its import batch.
+- Signed/expiring documents can produce reminders without generating a financial transaction.
+- Access control is tested independently of the UI.
+
+---
+
+## 7. Frontend and experience improvements
+
+The current dashboard and navigation already cover the major domains. Improve the experience through coherent workflows rather than adding more top-level tabs.
+
+### 7.1 Home / Financial State
+
+- Present a single financial-state summary: available cash, Safe-to-Spend, next income, commitments before next income, protected reserves, current-cycle forecast and data confidence.
+- Add “Why did this number change?” drill-downs backed by calculation inputs and recent posted events.
+- Use operational radar as a prioritized action queue: overdue obligations, review items, forecast deficit, unbalanced/reconciliation warnings and reserve shortfalls.
+- Reduce duplicated KPIs across Overview, Analytics and Forecast.
+
+### 7.2 Transaction workflow
+
+- Quick-create should offer account, date, category, counterparty, context and optional itemized lines without forcing advanced fields on every user.
+- Show whether a transaction is posted, pending review, reconciled, imported, reversed or estimated.
+- Make internal transfer and investment funding semantics unmistakable.
+- Add one global search across transactions, merchants, accounts, commitments and documents.
+
+### 7.3 Calendar and Cash Flow
+
+- Keep the current calendar and Cash Flow tabs; do not create a second timeline tab.
+- Distinguish actual cash movements from scheduled/estimated events visually and in screen-reader text.
+- Selecting a date should show actual transactions, expected commitments, payroll, review items and forecast balance for that date.
+- Provide a compact “cash position after this day” projection.
+
+### 7.4 Settings and onboarding
+
+- Keep onboarding for first account, currency, payday, expected income, initial balance, reserve and starter templates.
+- Provide a guided import/reconciliation step after initial account setup.
+- Explain Basic vs Advanced clearly. Basic remains a complete personal cash-flow experience; Advanced can expose investments and advanced simulation. Enforce the same entitlement rules in the API.
+- Keep optional invites for account onboarding, but do not introduce shared ledgers or workspaces in this phase.
+
+### 7.5 Component architecture
+
+- Split oversized tabs into route/tab composition + data hook + focused panels/forms.
+- Separate server state from local UI state and avoid repeated full-dashboard fetches when a single domain changes.
+- Replace stringly typed global `CustomEvent` workflows with typed event contracts or a small application event bus; keep browser/native boundaries explicit.
+- Use skeletons, empty states and partial-load errors consistently; never render a fake zero balance when a request failed.
+- Add responsive, keyboard, screen-reader and reduced-motion checks.
+
+---
+
+## 8. Financial calculation and data contracts
+
+### 8.1 Currency and precision
+
+- Use decimal arithmetic for all financial calculations. Do not convert persisted monetary values to binary floating-point and repeatedly use `toFixed()` as the primary accounting method.
+- Define a money type with `{ amount, currency }`, scale-aware rounding and explicit reporting-currency conversion.
+- Persist native amount, transaction currency, locked FX rate, rate source and reporting-currency amount for every cross-currency posting.
+- Define rounding rules per currency and per operation; document whether fees/taxes round per line or per total.
+- Treat FX rate changes as valuation changes, not as new cash transactions.
+
+### 8.2 Dates and periods
+
+- Distinguish `DATE` values (business dates, due dates, pay-cycle days) from timezone-aware timestamps (`timestamptz`) for real events.
+- Store the user's IANA timezone and use it in all calendar calculations.
+- Define one `FinancialPeriod` contract with inclusive/exclusive boundary semantics. A payday-to-payday cycle must not shift because of UTC conversion or daylight-saving/timezone behavior.
+- Test end-of-month paydays (28–31), February/leap year, late salary, early salary, no payroll, and changed payday settings.
+
+### 8.3 Journal invariants
+
+- A posted entry must contain at least two lines.
+- Total debits equal total credits in reporting currency within the explicitly defined precision tolerance.
+- A line cannot contain both a debit and a credit amount greater than zero.
+- A transaction cannot post to another user's wallet.
+- Reversals must reference an existing posted entry belonging to the same user and reverse the original amounts/accounts.
+- No posted entry may be edited in place; correction is a new entry.
+- Backfilled/estimated entries retain the `isEstimatedBackfill` flag and provenance.
+
+### 8.4 Data confidence
+
+Every balance, quote, forecast and imported record should carry enough metadata to distinguish:
+
+- **Verified:** user-confirmed or reconciled against a statement/provider.
+- **Computed:** calculated from posted ledger events.
+- **Estimated:** OCR, AI, external price or inferred recurrence.
+- **Stale:** source has not refreshed within its expected freshness window.
+
+Confidence must not be mistaken for accuracy; display source and timestamp.
+
+---
+
+## 9. Security, privacy and operational requirements
+
+### 9.1 Identity/session security
+
+- Validate session state for every API and WebSocket access token.
+- Use short-lived access tokens and rotating refresh tokens with reuse detection.
+- Revoke session families on refresh-token reuse, password change/reset, account suspension and logout-all.
+- Rate-limit authentication and recovery endpoints with a shared production store.
+- Add device/session management, last-used metadata, logout-one-device and logout-all verification.
+
+### 9.2 Secret and provider security
+
+- No private key, API secret, SMTP password, database password or refresh token in source control, build assets, APK assets or logs.
+- Use server environment secrets or a managed secret store. Rotate every exposed secret and scan git history.
+- Restrict Firebase web API key usage to intended app domains/services; treat it as a client identifier, not a private secret.
+- Store Binance/API credentials with authenticated encryption and least-privilege scopes. Default to read-only for portfolio imports.
+- Never send notification/receipt content to an AI provider without user consent and clear disclosure.
+
+### 9.3 Tenant isolation
+
+- Every select/update/delete must be scoped by authenticated user, including child resources and provider endpoint records.
+- Add negative tests that attempt to access another user's transaction, wallet, statement row, debt, goal, attachment, AI action and session.
+- Use opaque public identifiers where possible; never rely on an unguessable UUID as authorization.
+- Keep audit events immutable and avoid logging financial payloads or access tokens.
+
+### 9.4 Availability and background processing
+
+- Move scheduled work to a single intentional worker/cron execution model compatible with the deployment platform. Do not assume a serverless process remains alive for cron schedules.
+- Add health checks for database, provider connections, outbox backlog, notification delivery and backup status.
+- Add structured logs with request ID, user-safe correlation ID, event ID and duration.
+- Add alerts for failed migrations, backup failure, outbox age, queue overflow and market-data provider failure.
+- Restore-test backups. A successful upload is not proof that a backup can be restored.
+
+### 9.5 Privacy and user control
+
+- Maintain strict per-user data isolation.
+- Provide per-source consent for notification parsing and AI analysis scopes.
+- Allow users to export their records and delete their account/data through a documented lifecycle.
+- Keep raw statement/receipt/notification data only as long as needed or as explicitly configured by the user.
+- Provide a privacy mode that hides financial values without changing stored balances or calculations.
+
+---
+
+## 10. Performance and maintainability requirements
+
+### Backend and database
+
+- Add cursor pagination to transaction, journal, statement and activity history endpoints.
+- Replace unbounded full-history loads with bounded date windows or aggregate queries where possible.
+- Review each dashboard endpoint with `EXPLAIN (ANALYZE, BUFFERS)` using production-like data sizes.
+- Add composite indexes for the actual user/date/status/filter query shapes; do not add speculative indexes without a query plan.
+- Keep the existing connection pool singleton and document pool sizing for serverless/concurrent deployment.
+- Cache only user-scoped derived results, attach source timestamps, and invalidate after journal commit/reversal/import.
+- Use one investment-market-data cache policy with TTLs by provider and quote type; never cache one user's private account response across users.
+
+### Frontend
+
+- Keep lazy loading and partial tab loading, but split high-churn modules into domain-owned bundles.
+- Use memoized selectors for financial-state-derived data rather than recalculating independent copies in each tab.
+- Add performance budgets for initial bundle, dashboard data request count and list rendering.
+- Virtualize long transaction and journal lists.
+- Show request states and data freshness; stale cached values must be labeled.
+
+### Suggested initial engineering targets
+
+These are proposed service objectives to validate against the current deployment, not measured current performance:
+
+- Common authenticated read endpoints: p95 below 500 ms under representative load.
+- Core transaction posting: p95 below 800 ms excluding external provider latency.
+- Initial authenticated dashboard usable state: under 2.5 seconds on a typical mobile connection, with progressive loading.
+- No unbounded full-ledger payload for ordinary dashboard views.
+- Outbox processing backlog: alert when the oldest pending event exceeds 5 minutes.
+- Backup restore test: successful documented restore at least once per release milestone.
+
+---
+
+## 11. Quality strategy and CI requirements
+
+### 11.1 CI pipeline on every pull request to `main`
+
+1. `npm ci`.
+2. TypeScript check (`npm run lint`).
+3. Full unit test suite — all test files, not only the current six selected by `npm test`.
+4. Backend integration tests against PostgreSQL (or a compatible test DB) for transactions, journal posting, migration and tenant constraints.
+5. Frontend production build.
+6. API contract/OpenAPI validation.
+7. Secret scanning, dependency audit and static security checks.
+8. Android compile/smoke build when native files or Capacitor dependencies change.
+9. Migration forward test from empty schema and previous-schema fixture.
+
+### 11.2 Required test families
+
+- **Ledger properties:** debits equal credits; reversal nets to zero; transfer conserves consolidated assets; one idempotency key creates one posting; transaction and journal commit atomically.
+- **Tenant isolation:** every user-scoped resource rejects cross-user reads and writes, including linked foreign entities.
+- **Financial engine:** all Safe-to-Spend, daily allowance, reserve, commitment, credit, FX, payday and goal cases in a deterministic fixture matrix.
+- **Period/timezone:** Morocco timezone, midnight boundaries, month-end, leap year and late/early payroll.
+- **Import/review:** duplicate CSV, locale decimal formats, ambiguous dates, failed OCR, low-confidence notification, parser retry and review confirmation.
+- **AI:** malformed JSON, invalid action, stale preview, action replay, permission denial, unsupported simulation and approval race.
+- **Offline:** app kill, network loss, token refresh, logout/login, same-device user switch, conflict recovery and queue overflow.
+- **Android:** permission denied/granted, no eligible apps, app picker, notification posted while app closed, duplicate notification, no network, invalid amount, user-selected wallet and queue recovery.
+- **Provider resilience:** Binance/Yahoo/Gemini outage, rate limit, stale quote, timeout and failover.
+- **Backup:** export, validation, restore in isolated DB, checksum and restore audit.
+
+### 11.3 Pull request and branch policy
+
+- Protect `main`; require CI success and review for merge.
+- Use short-lived feature branches linked to a single epic/issue.
+- Archive or clearly label stale experimental branches after their useful commits are merged or rejected. Keep `main` as the only release source of truth.
+- Add CODEOWNERS for financial engine, security/auth, schema/migrations and Android native code.
+- Require a calculation-contract update whenever a financial formula changes.
+
+---
+
+## 12. Implementation roadmap
+
+This roadmap prioritizes correctness and reuse. Features should move to implementation only when the preceding acceptance criteria pass.
+
+### Phase 0 — Production risk containment (P0)
+
+1. Rotate the exposed VAPID key pair; remove the secret from source and history; move active configuration to server-side secrets.
+2. Enforce session revocation in REST and WebSocket authentication.
+3. Replace query-string access JWTs with one-time WebSocket tickets.
+4. Change Android bank notification ingestion to review-first; stop dropping 422/unparseable events.
+5. Freeze and reconcile the financial calculation contract with `financialEngine.ts`; add regression tests for Safe-to-Spend and daily allowance.
+6. Verify the main deployed auth and push configuration after key rotation.
+
+**Exit criteria:** no known exposed private key remains; logout actually terminates active access; no uncertain bank event can silently become a posted expense or disappear; Safe-to-Spend and daily allowance use one tested contract.
+
+### Phase 1 — Financial core reliability (P1)
+
+1. Introduce versioned database migrations and deployment preflight.
+2. Add journal constraints, composite tenant ownership constraints and RLS decision.
+3. Replace floating-point-sensitive money arithmetic with decimal-safe helpers.
+4. Build canonical reserve allocations and define wallet semantics.
+5. Make commitment occurrences the shared forecast/calendar/notification input.
+6. Add a first-class planned-bill command/service and review-inbox workflow.
+7. Wire all 18 existing tests into CI and add PostgreSQL integration tests.
+8. Protect `main` and add lint/build/security gates.
+
+**Exit criteria:** account/journal balances reconcile; duplicate financial postings are impossible under tested retries; commitments and reserves reduce available money correctly; migrations are reproducible.
+
+### Phase 2 — Interconnected planning and intelligence (P1/P2)
+
+1. Goal-aware reserve buckets and payday allocation planner.
+2. Forecast using actual commitment occurrences, expected income and confidence/backtesting.
+3. SPEX simulation backed by the same command/calculation layer.
+4. Statement import/reconciliation workbench improvements.
+5. Android app discovery, filters, queue encryption and review UI.
+6. Debt payoff strategy comparison.
+
+**Exit criteria:** user can plan a complete pay cycle, understand future obligations, compare alternatives and reconcile actuals without duplicate or hidden balances.
+
+### Phase 3 — Personalized decision support (P2)
+
+1. Structured financial memory and merchant intelligence.
+2. Better recurring-payment and variable-bill detection.
+3. Transaction itemization/category allocation.
+4. Investment data reconciliation and asset-class extension points.
+5. Reliable automation/outbox workers and notification preferences.
+
+**Exit criteria:** detected patterns are explainable and editable; recommendations cite their source data; no automation bypasses approval requirements.
+
+### Phase 4 — Product polish and ecosystem (P3)
+
+1. Secure financial document vault and evidence links.
+2. Refined overview and global search.
+3. Performance and mobile-first UX optimization.
+4. Backup restore drills, operational dashboards and support diagnostics.
+5. Localization expansion and accessibility audit.
+
+**Exit criteria:** the application is easier to operate, diagnose and maintain without introducing parallel financial models.
+
+---
+
+## 13. Release acceptance checklist
+
+A release containing any financial-core change is not complete until all applicable items are true:
+
+- [ ] The calculation contract is updated and reviewed.
+- [ ] Every affected amount is decimal-safe and currency-aware.
+- [ ] All writes use the canonical posting pipeline.
+- [ ] Journal entries balance and are immutable after posting.
+- [ ] Every linked entity is checked for same-user ownership.
+- [ ] Idempotency protects mobile, import, AI and notification retries.
+- [ ] Forecast/Calendar/notifications use the same commitment occurrences.
+- [ ] Protected reserves and mandatory commitments are not double-counted.
+- [ ] Review items remain recoverable until user resolution.
+- [ ] Session revocation and entitlement checks run server-side.
+- [ ] Migration has forward test, backup plan and failure behavior.
+- [ ] All relevant tests pass in CI.
+- [ ] API docs, SRS and feature status are updated.
+- [ ] No secret is present in source, build output or release artifacts.
+- [ ] Production logs and monitoring can identify a failed posting, job or provider request.
+
+---
+
+## 14. Source map for implementation
+
+Use this map to start implementation without rediscovering the existing codebase.
+
+| Concern | Primary files to inspect/change first |
+|---|---|
+| Financial state / Safe-to-Spend | `src/lib/financialEngine.ts`, `server/services/KpiService.ts`, `src/lib/finance.ts`, `Financial_Calculation_Contract.md` |
+| Forecast / cash flow | `src/lib/predictiveEngine.ts`, `src/lib/cashFlowEngine.ts`, `src/lib/financialMonth.ts`, `server/services/LocalFinancialEngine.ts` |
+| Ledger / journal | `server/services/TransactionService.ts`, `server/services/CoreAuditService.ts`, `src/db/schema.ts`, `src/db/index.ts` |
+| Commitments | `server/services/SubscriptionService.ts`, `server/services/DebtService.ts`, `server/services/PayrollService.ts`, `src/hooks/useCommitmentOccurrences.ts`, `server/services/CoreAuditService.ts` |
+| Goals / reserves | `server/services/GoalService.ts`, `src/hooks/useGoalEvents.ts`, `src/components/dashboard/GoalsTab.tsx`, `src/lib/financialEngine.ts` |
+| Review / statement imports | `server/services/ReceiptExtractionService.ts`, `server/services/BankNotificationParser.ts`, `server/services/CoreAuditService.ts`, `src/hooks/useReviewInbox.ts`, `src/db/schema.ts` |
+| Android notification capture | `src/lib/bankNotificationCapture.ts`, `src/lib/capacitorBridge.ts`, `android/.../NotificationCapturePlugin.java`, `android/.../BankNotificationListenerService.java`, `android/app/src/main/AndroidManifest.xml` |
+| AI and preview | `src/lib/aiContext.ts`, `server/services/ChatService.ts`, `server/services/AiActionGateway.ts`, `server/services/LiveVoiceGateway.ts` |
+| Auth and sessions | `server/services/AuthService.ts`, `src/middleware/auth.ts`, `server/services/SecurityCrypto.ts`, `src/lib/capacitorBridge.ts` |
+| Notifications/outbox | `server/services/NotificationScheduler.ts`, `server/services/PushService.ts`, `server/services/CoreAuditService.ts`, `src/db/schema.ts` |
+| Offline queue | `src/lib/offlineOutbox.ts`, `src/services/api/apiClient.ts`, Capacitor native storage adapter |
+| CI and migrations | `package.json`, `.github/workflows/*`, `src/db/drizzle.config.ts`, `src/db/index.ts`, `drizzle/` |
+| Current product navigation | `src/config/navigation.ts`, `src/App.tsx`, `src/components/Dashboard.tsx`, `src/components/dashboard/*` |
+
+---
+
+## 15. Final recommendation
+
+The strongest next version of TrueSpend is not the one with the most tabs. It is the one in which the existing ledger, accounts, commitments, reserves, goals, forecasts, imports, investments and AI all agree about the user's financial position.
+
+The immediate sequence should be: **secure credentials and sessions → repair the financial calculation contract → make ingestion review-first → formalize migrations and CI → unify commitments and reserves → deepen planning and AI.** Once these foundations are reliable, the application can add sophisticated recommendations without risking the user's financial records or presenting misleading numbers.

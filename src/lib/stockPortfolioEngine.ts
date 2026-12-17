@@ -4,7 +4,11 @@
 import type {
   AssetClassSummary,
   BankFundingSummaryItem,
+  BinanceP2pOrderRecord,
+  BinanceStableConversionRecord,
   CapitalReconciliationSnapshot,
+  FundingConversionSummary,
+  InvestmentFundingReceipt,
   InvestmentWalletSummary,
   PortfolioHistoryPoint,
   StockOrder,
@@ -14,6 +18,7 @@ import type {
   WalletCapitalFlowEntry,
 } from '../types/index.js';
 import { classifyAssetClass } from './stockCategories.js';
+import { reconcileP2pFundingFlows } from './p2pFundingEngine.js';
 
 export const RECONCILIATION_CATEGORY = '⚖️ Portfolio Reconciliation';
 
@@ -134,12 +139,17 @@ export interface CapitalReconciliationInput {
   manualEstimatedExitFeesMad: number;
   binance: ReconciliationBinanceInput;
   rates: FxRatesInput;
+  fundingReceipts?: InvestmentFundingReceipt[];
+  p2pOrders?: BinanceP2pOrderRecord[];
+  stablecoinConversions?: BinanceStableConversionRecord[];
+  binanceP2pAvailable?: boolean;
 }
 
 export interface CapitalReconciliationResult {
   snapshot: CapitalReconciliationSnapshot;
   investmentWallets: InvestmentWalletSummary[];
   walletCapitalFlows: WalletCapitalFlowEntry[];
+  fundingConversion: FundingConversionSummary;
   bankFundingBreakdown: BankFundingSummaryItem[];
   assetClassSummary: AssetClassSummary;
   totalPortfolioValueMad: number;
@@ -266,6 +276,7 @@ export function computeCapitalReconciliation(
         destinationWalletName: null,
         category: RECONCILIATION_CATEGORY,
         notes: tx.notes || 'Live balance reconciliation adjustment',
+        isExternal: false,
       });
       continue;
     }
@@ -288,6 +299,7 @@ export function computeCapitalReconciliation(
         destinationWalletName: dstWallet ? dstWallet.name : 'Investment Account',
         category: category || '📈 Investments',
         notes: tx.notes || `Capital deposit to ${dstWallet ? dstWallet.name : 'Investment Account'}`,
+        isExternal: true,
       });
     } else if (tx.type === 'Transfer' && srcIsInv && srcId && !dstIsInv) {
       externalWithdrawalsMad += amt;
@@ -307,6 +319,7 @@ export function computeCapitalReconciliation(
         destinationWalletName: bankName,
         category: category || '🔄 Transfer',
         notes: tx.notes || `Capital withdrawal to ${bankName}`,
+        isExternal: true,
       });
     } else if (tx.type === 'Transfer' && srcIsInv && dstIsInv && srcId && dstId && srcId !== dstId) {
       // Internal movement between two investment wallets — neutral to total Net Capital Contributed
@@ -325,6 +338,7 @@ export function computeCapitalReconciliation(
         destinationWalletName: dstWallet ? dstWallet.name : 'Investment Account',
         category: category || '🔄 Transfer',
         notes: tx.notes || 'Internal brokerage transfer',
+        isExternal: false,
       });
     } else if (tx.type === 'Expense' && (isInvCat || srcIsInv)) {
       if (!srcIsInv) {
@@ -345,6 +359,7 @@ export function computeCapitalReconciliation(
         destinationWalletName: null,
         category: category || '📈 Investments',
         notes: tx.notes || 'Asset purchase',
+        isExternal: !srcIsInv,
       });
     } else if (tx.type === 'Income' && (isInvCat || srcIsInv)) {
       if (!srcIsInv) {
@@ -366,6 +381,7 @@ export function computeCapitalReconciliation(
         destinationWalletName: null,
         category: category || '📈 Investment Returns / Dividends',
         notes: tx.notes || 'Investment return or dividend',
+        isExternal: !srcIsInv,
       });
     }
   }
@@ -565,14 +581,51 @@ export function computeCapitalReconciliation(
   // when computing the unexplained residual against totalFeesPaidMad.
   const realizedSellFeesMad = Math.max(0, input.manualSellFeesPaidMad || 0);
   const feesNotInRealizedMad = Math.max(0, totalFeesPaidMad - realizedSellFeesMad);
+  // Reconcile bank <-> investment flows against logged P2P/FX receipts & live Binance C2C orders
+  const p2pRecon = reconcileP2pFundingFlows({
+    flows: walletCapitalFlows,
+    receipts: input.fundingReceipts,
+    p2pOrders: input.p2pOrders,
+    stablecoinConversions: input.stablecoinConversions,
+    rates: { USD_TO_MAD: usdToMad, EUR_TO_MAD: input.rates.EUR_TO_MAD },
+    binanceP2pAvailable: input.binanceP2pAvailable,
+  });
+  const enrichedCapitalFlows = p2pRecon.flows;
+  const fundingConversion = p2pRecon.summary;
+  const p2pFxGapMad = fundingConversion.netFundingFxGapMad;
+  const p2pFxGapUsd = fundingConversion.netFundingFxGapUsd;
+  const stablecoinConversionGapMad = fundingConversion.stablecoinConversionGapMad;
+  const stablecoinConversionGapUsd = fundingConversion.stablecoinConversionGapUsd;
+  const explainedConversionGapMad = p2pFxGapMad + stablecoinConversionGapMad;
+
+  // Capital that actually landed on broker: exact USD/USDT from verified receipts + unmatched capital at current spot.
+  // Using exact received USD prevents historical spot_usd_to_mad freezes from inflating/deflating "Arrived" when spot moves.
+  const unmatchedNetCapitalMad =
+    netCapitalContributedMad - fundingConversion.matchedDepositedMad + fundingConversion.matchedWithdrawnMad;
+  const netCapitalReceivedUsd = fundingConversion.hasAnyTrackedReceipt
+    ? Math.max(
+        0,
+        unmatchedNetCapitalMad / usdToMad +
+          fundingConversion.matchedActualReceivedUsd -
+          fundingConversion.matchedWithdrawnUsd +
+          stablecoinConversionGapUsd
+      )
+    : Math.max(0, netCapitalContributedMad + stablecoinConversionGapMad) / usdToMad;
+  const netCapitalReceivedMad = netCapitalReceivedUsd * usdToMad;
+  const tradingPnlExFundingGapMad = totalPortfolioValueMad - netCapitalReceivedMad;
+  const tradingPnlExFundingGapUsd = tradingPnlExFundingGapMad / usdToMad;
+  const tradingPnlExFundingGapPercent =
+    netCapitalReceivedMad > 0.01 ? (tradingPnlExFundingGapMad / netCapitalReceivedMad) * 100 : 0;
+
   const fxAndFundingSpreadMad =
     netCapitalPnlMad -
     (trackedOpenUnrealizedPnlMad +
       totalRealizedPnlMad +
       totalDividendsCollectedMad -
       feesNotInRealizedMad);
-  // Residual after explicit user-recorded reconciliation adjustments (captures FX timing, P2P spread, or unsynced fills)
-  const unexplainedDriftMad = fxAndFundingSpreadMad - totalReconciliationAdjustmentsMad;
+  // Residual after explicit reconciliation adjustments and verified P2P/stablecoin conversion spreads
+  const unexplainedDriftMad =
+    fxAndFundingSpreadMad - totalReconciliationAdjustmentsMad - explainedConversionGapMad;
 
   // Total Return After Estimated Exit Fees (collected dividends are already inside live cash or withdrawn to bank)
   const totalReturnWithDividendsMad = netCapitalPnlMad - estimatedExitFeesMad;
@@ -593,8 +646,28 @@ export function computeCapitalReconciliation(
     (s, w) => s + (w.reconciliationGapMad || 0),
     0
   );
+  // Portion of ledger-vs-live cash gap not already explained by verified P2P/FX spread (unless already absorbed by recon adjustments)
+  const fundingDeltaFromContributedMad = netCapitalReceivedMad - netCapitalContributedMad;
+  let unreconciledFundingDeltaMad = 0;
+  if (fundingConversion.hasAnyTrackedReceipt && Math.abs(fundingDeltaFromContributedMad) > 0.005) {
+    if (fundingDeltaFromContributedMad < 0) {
+      const absorbed = Math.min(0, totalReconciliationAdjustmentsMad);
+      unreconciledFundingDeltaMad = Math.min(0, fundingDeltaFromContributedMad - absorbed);
+    } else {
+      const absorbed = Math.max(0, totalReconciliationAdjustmentsMad);
+      unreconciledFundingDeltaMad = Math.max(0, fundingDeltaFromContributedMad - absorbed);
+    }
+  }
+  const explainedByFundingMad =
+    Math.sign(totalReconciliationGapMad) !== 0 &&
+    Math.sign(totalReconciliationGapMad) === Math.sign(unreconciledFundingDeltaMad)
+      ? Math.sign(totalReconciliationGapMad) *
+        Math.min(Math.abs(totalReconciliationGapMad), Math.abs(unreconciledFundingDeltaMad))
+      : 0;
+  const unexplainedCashGapMad = totalReconciliationGapMad - explainedByFundingMad;
+
   const hasDriftWarning =
-    Math.abs(totalReconciliationGapMad) > Math.max(25, totalPortfolioValueMad * 0.01) ||
+    Math.abs(unexplainedCashGapMad) > Math.max(25, totalPortfolioValueMad * 0.01) ||
     (netCapitalContributedMad > 0 &&
       Math.abs(unexplainedDriftMad) > Math.max(100, netCapitalContributedMad * 0.05));
 
@@ -638,6 +711,16 @@ export function computeCapitalReconciliation(
     feeDragPercentOfCapital: round2(feeDragPercentOfCapital),
     fxAndFundingSpreadMad: round2(fxAndFundingSpreadMad),
     fxAndFundingSpreadUsd: round2(fxAndFundingSpreadMad / usdToMad),
+    p2pFxGapMad: round2(p2pFxGapMad),
+    p2pFxGapUsd: round2(p2pFxGapUsd),
+    stablecoinConversionGapMad: round2(stablecoinConversionGapMad),
+    stablecoinConversionGapUsd: round4(stablecoinConversionGapUsd),
+    netCapitalReceivedMad: round2(netCapitalReceivedMad),
+    netCapitalReceivedUsd: round2(netCapitalReceivedUsd),
+    unexplainedCashGapMad: round2(unexplainedCashGapMad),
+    tradingPnlExFundingGapMad: round2(tradingPnlExFundingGapMad),
+    tradingPnlExFundingGapUsd: round2(tradingPnlExFundingGapUsd),
+    tradingPnlExFundingGapPercent: round2(tradingPnlExFundingGapPercent),
     realizedSellFeesMad: round2(realizedSellFeesMad),
     unexplainedDriftMad: round2(unexplainedDriftMad),
     dividendsEarnedMad: round2(totalDividendsCollectedMad),
@@ -686,7 +769,8 @@ export function computeCapitalReconciliation(
   return {
     snapshot,
     investmentWallets,
-    walletCapitalFlows,
+    walletCapitalFlows: enrichedCapitalFlows,
+    fundingConversion,
     bankFundingBreakdown,
     assetClassSummary,
     totalPortfolioValueMad: round2(totalPortfolioValueMad),
@@ -721,6 +805,7 @@ export function buildHonestPortfolioHistory(params: {
   totalFeesPaidMad: number;
   totalDividendsCollectedMad: number;
   usdToMad: number;
+  investmentWalletIds?: string[];
   now?: Date;
 }): PortfolioHistoryPoint[] {
   const usd = params.usdToMad > 0 ? params.usdToMad : 9.95;
@@ -728,10 +813,12 @@ export function buildHonestPortfolioHistory(params: {
   const todayKey = now.toISOString().slice(0, 10);
 
   const byDate = new Map<string, { valueMad: number; capitalMad: number; costMad: number; divMad: number; label: string | null }>();
+  const storedSnapshotDates = new Set<string>();
 
   const sortedSnaps = [...params.snapshots].sort((a, b) => a.snapshotDate.localeCompare(b.snapshotDate));
   for (const s of sortedSnaps) {
     if (!s.snapshotDate || s.snapshotDate > todayKey) continue;
+    storedSnapshotDates.add(s.snapshotDate);
     byDate.set(s.snapshotDate, {
       valueMad: Math.max(0, s.totalMarketValueMad || 0),
       capitalMad: Math.max(0, s.netContributionsMad || 0),
@@ -741,9 +828,10 @@ export function buildHonestPortfolioHistory(params: {
     });
   }
 
-  // If fewer than 2 daily snapshots exist, construct real dated anchor points from capital flows
-  // (cumulative net capital — zero invented market swings).
+  // If fewer than 2 daily snapshots exist, construct real dated anchor points from external capital flows
+  // (cumulative net capital — zero invented market swings, excluding internal brokerage trades).
   if (byDate.size < 2 && params.capitalFlows.length > 0) {
+    const invSet = new Set(params.investmentWalletIds || []);
     const ascFlows = [...params.capitalFlows]
       .filter((f) => f.direction !== 'RECONCILIATION_ADJUSTMENT' && f.direction !== 'INTERNAL_INVESTMENT_TRANSFER')
       .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
@@ -752,14 +840,27 @@ export function buildHonestPortfolioHistory(params: {
     for (const f of ascFlows) {
       const dk = new Date(f.createdAt).toISOString().slice(0, 10);
       if (dk > todayKey) continue;
-      if (f.direction === 'DEPOSIT_TO_INVESTMENT' || f.direction === 'DIRECT_ASSET_PURCHASE') {
+      const isExternalFlow =
+        f.isExternal !== undefined ? f.isExternal : !invSet.has(f.sourceWalletId || '');
+      let touchedCapital = false;
+      if (f.direction === 'DEPOSIT_TO_INVESTMENT') {
         runningCapital += f.amountMad;
+        touchedCapital = true;
+      } else if (f.direction === 'DIRECT_ASSET_PURCHASE') {
+        if (!isExternalFlow) continue;
+        runningCapital += f.amountMad;
+        touchedCapital = true;
       } else if (f.direction === 'WITHDRAWAL_TO_BANK') {
         runningCapital = Math.max(0, runningCapital - f.amountMad);
+        touchedCapital = true;
       } else if (f.direction === 'DIVIDEND_OR_YIELD') {
         runningDiv += f.amountMad;
+        if (isExternalFlow) {
+          runningCapital = Math.max(0, runningCapital - f.amountMad);
+          touchedCapital = true;
+        }
       }
-      if (!byDate.has(dk)) {
+      if ((touchedCapital || f.direction === 'DIVIDEND_OR_YIELD') && !storedSnapshotDates.has(dk)) {
         const tag =
           f.direction === 'DEPOSIT_TO_INVESTMENT'
             ? `Deposit +${Math.round(f.amountMad)} MAD`

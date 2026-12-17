@@ -27,12 +27,21 @@ router.get('/investments/binance/account', requireFeature('binance.integration')
 router.get('/investments/binance/trades', requireFeature('binance.integration'), (req, res) =>
   investmentController.getBinanceTrades(req as any, res)
 );
+router.get('/investments/binance/history', requireFeature('binance.integration'), (req, res) =>
+  investmentController.getBinanceHistory(req as any, res)
+);
 
 // TrueSpend Wallet Synchronization & Capital Flows (Local Ledger Only — Never Executes Binance Trades/Withdrawals)
 router.post('/investments/binance/sync-wallet', requireFeature('binance.integration'), (req, res) =>
   investmentController.syncBinanceWallet(req as any, res)
 );
 router.post('/investments/wallet-transfer', (req, res) => investmentController.logWalletCapitalTransfer(req as any, res));
+router.put('/investments/funding-receipts/:transactionId', (req, res) =>
+  investmentController.upsertFundingReceipt(req as any, res)
+);
+router.delete('/investments/funding-receipts/:transactionId', (req, res) =>
+  investmentController.deleteFundingReceipt(req as any, res)
+);
 router.post('/investments/reconcile-wallet', (req, res) => investmentController.reconcileWallet(req as any, res));
 
 // Off-Exchange / Local Stock Positions Ledger

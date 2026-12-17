@@ -7,7 +7,9 @@ import { transactionService } from './TransactionService.js';
 import { binanceService, type ExternalStockQuoteMap } from './BinanceService.js';
 import { userRepository } from '../repositories/UserRepository.js';
 import type {
+  BinanceTradeHistoryPayload,
   CapitalReconciliationSnapshot,
+  InvestmentFundingReceipt,
   PriceFreshnessState,
   SmartInvestmentInsight,
   StockCatalogItem,
@@ -30,9 +32,21 @@ import {
   buildHonestPortfolioHistory,
   computeCapitalReconciliation,
   computeOrderJournalStats,
+  isReconciliationCategory,
   replayPositionFromOrders,
   round2,
 } from '../../src/lib/stockPortfolioEngine.js';
+import {
+  computeManualOrderOpenLots,
+  computeSymbolTradeAccounting,
+  dedupeNormalizedFills,
+  normalizeBinanceAssetSymbol,
+  type RawNormalizedFill,
+} from '../../src/lib/binancePortfolioEngine.js';
+import {
+  normalizeFundingAsset,
+  normalizeFundingChannel,
+} from '../../src/lib/p2pFundingEngine.js';
 import { marketDataService } from './MarketDataService.js';
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -724,6 +738,7 @@ export class InvestmentService {
             industry: cached.industry,
             dividendYieldPercent: cached.dividendYieldPercent,
             annualDividendPerShare: cached.annualDividendPerShare,
+            source: cached.source,
           };
           if (fastMode && now - cached.lastUpdated >= 120 * 1000) {
             uncachedTickersForBackground.push(ticker);
@@ -759,6 +774,7 @@ export class InvestmentService {
               sector: catalogItem.sector,
               dividendYieldPercent: catalogItem.dividendYieldPercent,
               annualDividendPerShare: catalogItem.annualDividendPerShare,
+              source: 'catalog_reference',
             };
           }
           return;
@@ -986,11 +1002,22 @@ export class InvestmentService {
   ) {
     const pre = options?.preloaded;
     const isFastMode = Boolean(options?.fastMode) && !options?.forceRefresh;
-    const [rawPositions, rawOrders, rawWallets, storedSnapshots, rates, dbUser, subscriptions, allTransactions] = await Promise.all([
+    const [
+      rawPositions,
+      rawOrders,
+      rawWallets,
+      storedSnapshots,
+      rawFundingReceipts,
+      rates,
+      dbUser,
+      subscriptions,
+      allTransactions,
+    ] = await Promise.all([
       investmentRepository.findAllPositionsByUserId(userId),
       investmentRepository.findAllOrdersByUserId(userId),
       walletRepository.findAllByUserId(userId),
       investmentRepository.findSnapshotsByUserId(userId, 180),
+      investmentRepository.findFundingReceiptsByUserId(userId),
       this.getExchangeRates(isFastMode),
       pre?.dbUser ? Promise.resolve(pre.dbUser) : userRepository.findById(userId),
       pre?.subscriptions ? Promise.resolve(pre.subscriptions) : subscriptionRepository.findAllByUserId(userId),
@@ -1068,6 +1095,9 @@ export class InvestmentService {
     const linkedWalletRecordedMad = linkedBinanceWallet
       ? kpiBalanceByWalletId.get(linkedBinanceWallet.id) ?? (parseFloat(linkedBinanceWallet.initialBalance || '0') || 0)
       : 0;
+    const linkedWalletNetCapitalMad = linkedBinanceWallet
+      ? this.computeWalletNetCapitalMad(linkedBinanceWallet, allTransactions)
+      : 0;
 
     // Fetch live read-only Binance overview strictly for explicitly authorized owner account
     const binanceOverview = await binanceService.getAccountOverview(rates, {
@@ -1081,20 +1111,40 @@ export class InvestmentService {
           }
         : null,
       externalStockQuotes: liveQuotes,
-      initialCapitalMad: linkedWalletRecordedMad,
+      initialCapitalMad: Math.max(0, linkedWalletNetCapitalMad),
       allowServerCredentials: allowServerBinance,
     });
 
-    // Aggregate actual logged order fees per position so real brokerage fees take precedence over estimates
+    // Aggregate actual logged order fees per position so explicit $0 fees stay $0 instead of inventing estimates
     const recordedFeesMadByPosition = new Map<string, number>();
+    const hasLoggedBuyOrderByPosition = new Set<string>();
+    const recordedBuyFeesNativeByPosition = new Map<string, number>();
+    const recordedBoughtSharesByPosition = new Map<string, number>();
     for (const ord of rawOrders) {
       const feeNative = Math.max(0, parseFloat(String((ord as any).feeNative || '0')) || 0);
       const taxNative = Math.max(0, parseFloat(String((ord as any).taxNative || '0')) || 0);
-      if (feeNative + taxNative <= 0) continue;
+      const totalFeeNative = feeNative + taxNative;
+      if (ord.action === 'BUY') {
+        hasLoggedBuyOrderByPosition.add(ord.positionId);
+        const sh = Math.max(0, parseFloat(String(ord.shares || '0')) || 0);
+        if (sh > 0) {
+          recordedBoughtSharesByPosition.set(
+            ord.positionId,
+            (recordedBoughtSharesByPosition.get(ord.positionId) || 0) + sh
+          );
+        }
+        if (totalFeeNative > 0) {
+          recordedBuyFeesNativeByPosition.set(
+            ord.positionId,
+            (recordedBuyFeesNativeByPosition.get(ord.positionId) || 0) + totalFeeNative
+          );
+        }
+      }
+      if (totalFeeNative <= 0) continue;
       const fx = parseFloat(ord.exchangeRateUsed || '0') || this.rateForCurrency(ord.currency || 'USD', rates);
       recordedFeesMadByPosition.set(
         ord.positionId,
-        (recordedFeesMadByPosition.get(ord.positionId) || 0) + (feeNative + taxNative) * fx
+        (recordedFeesMadByPosition.get(ord.positionId) || 0) + totalFeeNative * fx
       );
     }
 
@@ -1207,10 +1257,15 @@ export class InvestmentService {
       const marketValueUsd = marketValueMad / rates.USD_TO_MAD;
       const unrealizedPnlUsd = unrealizedPnlMad / rates.USD_TO_MAD;
 
-      // Broker fee rate: BVC Morocco ~0.35%, US/ETF ~0.10% (use recorded order fees when present)
+      // Broker fee rate: BVC Morocco ~0.35%, US/ETF ~0.10% (preserve exact recorded $0 fees when BUY orders are logged)
       const feeRate = pos.market === 'BVC' ? 0.0035 : 0.001;
       const recordedFee = recordedFeesMadByPosition.get(pos.id) || 0;
-      const feesPaidMad = recordedFee > 0 ? recordedFee : costBasisMad * feeRate;
+      const hasLoggedBuy = hasLoggedBuyOrderByPosition.has(pos.id);
+      const feesPaidMad = hasLoggedBuy
+        ? recordedFee
+        : recordedFee > 0
+        ? recordedFee
+        : costBasisMad * feeRate;
       const feesPaidUsd = feesPaidMad / rates.USD_TO_MAD;
       const estimatedExitFeeMad = marketValueMad * feeRate;
       const estimatedExitFeeUsd = estimatedExitFeeMad / rates.USD_TO_MAD;
@@ -1223,8 +1278,15 @@ export class InvestmentService {
       const netPnlAfterFeesPercent =
         costBasisMad > 0 ? (netPnlAfterFeesMad / costBasisMad) * 100 : 0;
 
+      const recordedBuyFeeNative = recordedBuyFeesNativeByPosition.get(pos.id) || 0;
+      const recordedBoughtShares = recordedBoughtSharesByPosition.get(pos.id) || 0;
+      const entryFeePerShareNative = hasLoggedBuy
+        ? recordedBoughtShares > 0
+          ? recordedBuyFeeNative / recordedBoughtShares
+          : 0
+        : avgCostNum * feeRate;
       const breakevenPriceNative =
-        avgCostNum > 0 ? (avgCostNum * (1 + feeRate)) / (1 - feeRate) : currentPriceNum;
+        avgCostNum > 0 ? (avgCostNum + entryFeePerShareNative) / (1 - feeRate) : currentPriceNum;
       const breakevenPriceMad = this.toMad(breakevenPriceNative, currency, rates);
       const breakevenPriceUsd = breakevenPriceMad / rates.USD_TO_MAD;
       const distanceToBreakevenPercent =
@@ -1391,6 +1453,71 @@ export class InvestmentService {
     if (discoveredBinanceStockTickers.length > 0) {
       const extraQuotes = await this.fetchLiveStockQuotes(discoveredBinanceStockTickers, options?.forceRefresh);
       Object.assign(liveQuotes, extraQuotes);
+
+      // Re-price any unpriced Binance stocks using newly fetched external quotes before deriving positions
+      if (binanceOverview.connected) {
+        for (const b of binanceOverview.balances || []) {
+          if (b.priceUsd > 0 || b.total <= 0) continue;
+          const clean = normalizeStockTicker(b.asset) || b.asset;
+          const q = extraQuotes[clean] || extraQuotes[b.asset];
+          if (!q || !Number.isFinite(q.price) || q.price <= 0) continue;
+          const curr = (q.currency || 'USD').toUpperCase();
+          if (curr !== 'USD' && curr !== 'EUR' && curr !== 'MAD') continue;
+          const toUsd =
+            curr === 'MAD'
+              ? 1 / rates.USD_TO_MAD
+              : curr === 'EUR'
+              ? rates.EUR_TO_MAD / rates.USD_TO_MAD
+              : 1;
+          const pUsd = q.price * toUsd;
+          if (pUsd <= 0) continue;
+          const valUsd = b.total * pUsd;
+          b.priceUsd = Math.round(pUsd * 1e6) / 1e6;
+          b.priceMad = Math.round(pUsd * rates.USD_TO_MAD * 1e4) / 1e4;
+          b.valueUsd = round2(valUsd);
+          b.valueMad = round2(valUsd * rates.USD_TO_MAD);
+          b.change24hPercent = Number.isFinite(q.change24hPercent) ? round2(q.change24hPercent) : 0;
+          b.priceSource = 'external_stock_quote';
+          b.freshnessState = q.source === 'yahoo_live' ? 'LIVE' : 'ESTIMATED';
+          binanceOverview.stockEquityUsd = round2((binanceOverview.stockEquityUsd || 0) + valUsd);
+          binanceOverview.stockEquityMad = round2(binanceOverview.stockEquityUsd * rates.USD_TO_MAD);
+
+          if (binanceOverview.unitemizedBalances && binanceOverview.unitemizedBalances.length > 0) {
+            let remaining = valUsd;
+            for (const u of binanceOverview.unitemizedBalances) {
+              if (remaining <= 0.01) break;
+              const wl = u.walletName.toLowerCase();
+              const matches =
+                (b.fundingTotal > 0 && wl === 'funding') ||
+                (b.spotTotal > 0 && wl === 'spot') ||
+                ((b.earnTotal ?? 0) > 0 && wl.includes('earn'));
+              if (!matches) continue;
+              const cut = Math.min(u.valueUsd, remaining);
+              u.valueUsd = round2(u.valueUsd - cut);
+              u.valueMad = round2(u.valueUsd * rates.USD_TO_MAD);
+              remaining -= cut;
+            }
+            binanceOverview.unitemizedBalances = binanceOverview.unitemizedBalances.filter(
+              (u) => u.valueUsd > 0.25
+            );
+          }
+
+          const nextItemizedUsd = (binanceOverview.balances || []).reduce(
+            (s, x) => s + (x.valueUsd || 0),
+            0
+          );
+          const nextUnitemizedUsd = (binanceOverview.unitemizedBalances || []).reduce(
+            (s, u) => s + (u.valueUsd || 0),
+            0
+          );
+          const officialUsd = binanceOverview.officialWalletBalanceUsd || 0;
+          const candidateTotal = Math.max(nextItemizedUsd + nextUnitemizedUsd, officialUsd);
+          if (candidateTotal > (binanceOverview.totalCombinedValueUsd || 0)) {
+            binanceOverview.totalCombinedValueUsd = round2(candidateTotal);
+            binanceOverview.totalCombinedValueMad = round2(candidateTotal * rates.USD_TO_MAD);
+          }
+        }
+      }
     }
 
     // Map live Binance holdings (Spot + Funding + Earn) into unified StockPosition format with full fee, breakeven, and dividend telemetry
@@ -1487,7 +1614,8 @@ export class InvestmentService {
         const drip5YearProjectedValueMad = b.valueMad * Math.pow(1 + annualCompoundRate, 5);
         const drip5YearProjectedIncomeMad = drip5YearProjectedValueMad * (divYieldPct / 100);
 
-        const rawAssetTag = b.asset !== cleanTicker ? `${b.asset} · ` : '';
+        const rawHeld = b.rawAsset || b.asset;
+        const rawAssetTag = rawHeld !== cleanTicker ? `${rawHeld} · ` : '';
 
         return {
           id: `binance-${(b.walletType || 'spot').toLowerCase()}-${b.asset}`,
@@ -1495,8 +1623,10 @@ export class InvestmentService {
           walletId: linkedBinanceWallet?.id || null,
           walletName: linkedBinanceWallet?.name || `Binance ${walletLabel}`,
           ticker: isStockAsset ? cleanTicker : b.asset,
+          rawHeldTicker: rawHeld,
+          freshnessState: b.freshnessState || 'ESTIMATED',
           companyName: isStockAsset
-            ? `${canonicalCompany} (${rawAssetTag}Binance Funding)`
+            ? `${canonicalCompany} (${rawAssetTag}Binance ${walletLabel})`
             : `${b.assetName} (Binance ${walletLabel})`,
           market,
           sector: resolvedSector,
@@ -1507,7 +1637,7 @@ export class InvestmentService {
           annualDividendPerShare: divPerShareUsd.toFixed(4),
           targetWeightPercent: b.portfolioWeightPercent.toFixed(1),
           convictionThesis: isStockAsset
-            ? `Binance Funding US Stock Position (${b.free} shares in ${walletLabel})`
+            ? `Binance Stock Position (${b.free} shares in ${walletLabel})`
             : b.isStablecoinOrFiat
             ? `Binance Liquidity Reserve (${b.free} free${b.locked > 0 ? `, ${b.locked} locked` : ''} in ${walletLabel})`
             : `Live Binance Spot Crypto Position (${b.free} free${b.locked > 0 ? `, ${b.locked} locked` : ''} in ${walletLabel})`,
@@ -1557,7 +1687,7 @@ export class InvestmentService {
           totalReturnPercent: Math.round(totalReturnPercent * 100) / 100,
           drip5YearProjectedValueMad: Math.round(drip5YearProjectedValueMad * 100) / 100,
           drip5YearProjectedIncomeMad: Math.round(drip5YearProjectedIncomeMad * 100) / 100,
-          holdingDays: 14,
+          holdingDays: b.holdingDays ?? 0,
           costBasisSource: b.costBasisSource || 'spot_mark',
           affordableSharesFromSurplus:
             b.priceMad > 0 ? Math.floor((deployableSurplusMad / b.priceMad) * 10000) / 10000 : 0,
@@ -1593,6 +1723,20 @@ export class InvestmentService {
 
     const watchlistPositions = enrichedManual.filter((p) => p.isWatchlistOnly || p.sharesNum <= 0);
 
+    // Compute FIFO open-lot remaining quantities across manual orders so sold BUY lots aren't marked open
+    const manualLotMap = computeManualOrderOpenLots(
+      rawOrders.map((o) => ({
+        id: o.id,
+        positionId: o.positionId,
+        action: (o.action || 'BUY') as 'BUY' | 'SELL' | 'DIVIDEND',
+        shares: String(o.shares || '0'),
+        executedAt:
+          o.executedAt instanceof Date
+            ? o.executedAt.toISOString()
+            : String(o.executedAt || new Date().toISOString()),
+      }))
+    );
+
     // Enrich manual StockOrders with live mark-to-market open-lot P&L, recorded fees, and breakeven
     const orders: StockOrder[] = rawOrders.map((ord) => {
       const pos = positionMapById.get(ord.positionId);
@@ -1610,15 +1754,23 @@ export class InvestmentService {
         parseFloat(pos?.currentPrice || '0') ||
         catalogItem?.price ||
         execPrice;
-      const currentValueMad = this.toMad(shares * currentPriceNative, currency, rates);
+
+      const lotInfo = manualLotMap.get(ord.id);
+      const openQtyRemaining = ord.action === 'BUY' ? (lotInfo ? lotInfo.openQtyRemaining : shares) : 0;
+      const isOpenLot = ord.action === 'BUY' ? (lotInfo ? lotInfo.isOpenLot : openQtyRemaining > 1e-7) : false;
+      const openFrac = ord.action === 'BUY' && shares > 0 ? openQtyRemaining / shares : 0;
+
+      const currentValueMad =
+        ord.action === 'BUY'
+          ? this.toMad(openQtyRemaining * currentPriceNative, currency, rates)
+          : this.toMad(shares * currentPriceNative, currency, rates);
       const currentValueUsd = currentValueMad / rates.USD_TO_MAD;
 
-      const feeRate = pos?.market === 'BVC' ? 0.0035 : 0.001;
       const storedFeeNative = Math.max(0, parseFloat(String((ord as any).feeNative || '0')) || 0);
       const storedTaxNative = Math.max(0, parseFloat(String((ord as any).taxNative || '0')) || 0);
-      const feeMad = round2((storedFeeNative + storedTaxNative) * fxRate);
+      const totalFeeNative = storedFeeNative + storedTaxNative;
+      const feeMad = round2(totalFeeNative * fxRate);
       const feeUsd = feeMad / rates.USD_TO_MAD;
-      const exitFeeMad = 0;
       const totalOrderFeeMad = feeMad;
       const feeDragPercent = totalMad > 0 ? (totalOrderFeeMad / totalMad) * 100 : 0;
 
@@ -1626,19 +1778,29 @@ export class InvestmentService {
       const holdingDays = Math.max(1, Math.floor((nowMs - executedAtMs) / (1000 * 60 * 60 * 24)));
 
       let grossOrderPnlMad = 0;
+      let netOrderPnlMad = 0;
+      let netOrderPnlPercent = 0;
       if (ord.action === 'BUY') {
-        grossOrderPnlMad = currentValueMad - totalMad;
+        if (openQtyRemaining > 1e-7) {
+          grossOrderPnlMad = currentValueMad - totalMad * openFrac;
+          netOrderPnlMad = grossOrderPnlMad - totalOrderFeeMad * openFrac;
+          const openBasisMad = totalMad * openFrac;
+          netOrderPnlPercent = openBasisMad > 0.01 ? (netOrderPnlMad / openBasisMad) * 100 : 0;
+        }
       } else if (ord.action === 'SELL') {
         grossOrderPnlMad = parseFloat(ord.realizedPnlMad || '0') || 0;
+        netOrderPnlMad = grossOrderPnlMad;
+        netOrderPnlPercent = totalMad > 0.01 ? (netOrderPnlMad / totalMad) * 100 : 0;
       } else {
         grossOrderPnlMad = totalMad;
+        netOrderPnlMad = totalMad - totalOrderFeeMad;
       }
 
-      const netOrderPnlMad = ord.action === 'SELL' ? grossOrderPnlMad : grossOrderPnlMad - totalOrderFeeMad;
       const netOrderPnlUsd = netOrderPnlMad / rates.USD_TO_MAD;
-      const netOrderPnlPercent = totalMad > 0 ? (netOrderPnlMad / totalMad) * 100 : 0;
       const breakevenPriceNative =
-        ord.action === 'BUY' ? (execPrice * (1 + feeRate)) / (1 - feeRate) : execPrice;
+        ord.action === 'BUY' && shares > 0
+          ? execPrice + totalFeeNative / shares
+          : execPrice;
 
       return {
         ...ord,
@@ -1661,7 +1823,8 @@ export class InvestmentService {
         breakevenPriceNative: round2(breakevenPriceNative),
         accruedDividendMad: 0,
         totalReturnMad: round2(netOrderPnlMad),
-        isOpenLot: ord.action === 'BUY',
+        openQtyRemaining,
+        isOpenLot,
         holdingDays,
       };
     });
@@ -1684,9 +1847,25 @@ export class InvestmentService {
       manualFeesPaidMad,
       journalStats.totalFeesPaidMad || 0
     );
-    const binanceDividendsCollectedMad = binanceOverview.connected
-      ? (binanceOverview.assetDividends || []).reduce((s, d) => s + d.amountMad, 0)
-      : 0;
+    let binanceDividendsCollectedMad = 0;
+    if (binanceOverview.connected) {
+      const seenDivKeys = new Set<string>();
+      for (const c of binanceOverview.corporateActions || []) {
+        if (c.eventType !== 'CASH_DIVIDEND' || !c.amountMad || c.amountMad <= 0) continue;
+        const amtUsd = c.amountUsd ?? c.amountMad / rates.USD_TO_MAD;
+        const key = `${Math.floor(c.timestamp / 60000)}:${Math.round(amtUsd * 1000)}`;
+        if (seenDivKeys.has(key)) continue;
+        seenDivKeys.add(key);
+        binanceDividendsCollectedMad += c.amountMad;
+      }
+      for (const d of binanceOverview.assetDividends || []) {
+        if (!d.amountMad || d.amountMad <= 0) continue;
+        const key = `${Math.floor(d.divTime / 60000)}:${Math.round(d.amountUsd * 1000)}`;
+        if (seenDivKeys.has(key)) continue;
+        seenDivKeys.add(key);
+        binanceDividendsCollectedMad += d.amountMad;
+      }
+    }
     const totalRealizedPnlMad =
       manualRealizedPnlMad + (binanceOverview.connected ? binanceOverview.totalRealizedPnlMad || 0 : 0);
     const totalDividendsCollectedMad = manualDividendsCollectedMad + binanceDividendsCollectedMad;
@@ -1748,11 +1927,34 @@ export class InvestmentService {
         balancesCount: (binanceOverview.balances || []).length,
       },
       rates,
+      fundingReceipts: rawFundingReceipts.map((r): InvestmentFundingReceipt => ({
+        id: r.id,
+        transactionId: r.transactionId,
+        channel: normalizeFundingChannel(r.channel),
+        receivedAmount: parseFloat(String(r.receivedAmount || '0')) || 0,
+        receivedAsset: normalizeFundingAsset(r.receivedAsset),
+        effectiveRateMad: r.effectiveRateMad ? parseFloat(String(r.effectiveRateMad)) || null : null,
+        spotUsdToMad: r.spotUsdToMad ? parseFloat(String(r.spotUsdToMad)) || null : null,
+        feeAmount: r.feeAmount ? parseFloat(String(r.feeAmount)) || 0 : 0,
+        feeAsset: r.feeAsset || null,
+        externalOrderId: r.externalOrderId || null,
+        notes: r.notes || null,
+        updatedAt: r.updatedAt ? new Date(r.updatedAt).toISOString() : undefined,
+      })),
+      p2pOrders: binanceOverview.connected ? binanceOverview.p2pOrders || [] : [],
+      stablecoinConversions: binanceOverview.connected ? binanceOverview.stablecoinConversions || [] : [],
+      binanceP2pAvailable: Boolean(
+        binanceOverview.connected &&
+          (binanceOverview.feedStatuses || []).some(
+            (fs) => fs.feed === 'p2p_orders' && (fs.status === 'ok' || fs.status === 'partial')
+          )
+      ),
     });
 
     const capitalReconciliation = reconciliationResult.snapshot;
     const investmentWallets = reconciliationResult.investmentWallets;
     const walletCapitalFlows = reconciliationResult.walletCapitalFlows;
+    const fundingConversion = reconciliationResult.fundingConversion;
     const bankFundingBreakdown = reconciliationResult.bankFundingBreakdown;
     const assetClassSummary = reconciliationResult.assetClassSummary;
     const totalPortfolioValueMad = reconciliationResult.totalPortfolioValueMad;
@@ -1847,6 +2049,7 @@ export class InvestmentService {
       totalFeesPaidMad,
       totalDividendsCollectedMad,
       usdToMad: rates.USD_TO_MAD,
+      investmentWalletIds: invAccounts.map((w) => w.id),
     });
 
     // Generate Stock-First Smart Insights (strictly backed by real data)
@@ -1933,19 +2136,21 @@ export class InvestmentService {
       );
     }
 
-    // Record daily portfolio snapshot in PostgreSQL
-    await marketDataService.recordDailyPortfolioSnapshot({
-      userId,
-      totalMarketValueMad: totalPortfolioValueMad,
-      investmentCashMad: liveUninvestedCashMad,
-      netContributionsMad: netCapitalContributedMad,
-      costBasisMad: totalCostBasisMad,
-      unrealizedPnlMad: totalUnrealizedPnlMad,
-      realizedPnlMad: totalRealizedPnlMad,
-      dividendsReceivedMad: totalDividendsCollectedMad,
-      usdToMadRate: rates.USD_TO_MAD,
-      positions: enrichedPositions,
-    });
+    // Record daily portfolio snapshot in PostgreSQL (skip while Binance cold cache is still syncing)
+    if (!binanceOverview.isSyncing) {
+      await marketDataService.recordDailyPortfolioSnapshot({
+        userId,
+        totalMarketValueMad: totalPortfolioValueMad,
+        investmentCashMad: liveUninvestedCashMad,
+        netContributionsMad: netCapitalContributedMad,
+        costBasisMad: totalCostBasisMad,
+        unrealizedPnlMad: totalUnrealizedPnlMad,
+        realizedPnlMad: totalRealizedPnlMad,
+        dividendsReceivedMad: totalDividendsCollectedMad,
+        usdToMadRate: rates.USD_TO_MAD,
+        positions: enrichedPositions,
+      });
+    }
 
     const finalDeployableSurplusMad = Math.max(0, round2(Math.max(0, liveUninvestedCashMad) + safeSurplusFromChecking));
     const finalDeployableSurplusUsd = round2(finalDeployableSurplusMad / rates.USD_TO_MAD);
@@ -1965,6 +2170,7 @@ export class InvestmentService {
       investmentWallets,
       binance: binanceOverview,
       walletCapitalFlows: walletCapitalFlows.slice(0, 150),
+      fundingConversion,
       netCapitalContributedMad,
       capitalReconciliation,
       assetClassSummary,
@@ -2201,14 +2407,52 @@ export class InvestmentService {
   }
 
   /**
+   * Computes net contributed capital for a single wallet:
+   * initialBalance + Transfer in - Transfer out (excluding reconciliation adjustments).
+   */
+  private computeWalletNetCapitalMad(
+    wallet: { id: string; initialBalance?: string | number | null },
+    transactions: Array<{
+      type?: string | null;
+      amount?: string | number | null;
+      category?: string | null;
+      walletId?: string | null;
+      destinationWalletId?: string | null;
+      toWalletId?: string | null;
+    }>
+  ): number {
+    let net = parseFloat(String(wallet.initialBalance ?? '0')) || 0;
+    for (const tx of transactions) {
+      if (isReconciliationCategory(tx.category)) continue;
+      if (tx.type !== 'Transfer') continue;
+      const amt = Math.abs(parseFloat(String(tx.amount ?? '0')) || 0);
+      if (!Number.isFinite(amt) || amt <= 0) continue;
+      const srcId = tx.walletId || null;
+      const dstId = tx.destinationWalletId || tx.toWalletId || null;
+      if (dstId === wallet.id && srcId !== wallet.id) {
+        net += amt;
+      } else if (srcId === wallet.id && dstId !== wallet.id) {
+        net -= amt;
+      }
+    }
+    return round2(net);
+  }
+
+  /**
    * Read-only Binance account overview endpoint handler
    */
   async getBinanceAccountOverview(userId: string, forceRefresh = false) {
-    const [rates, dbUser, liveQuotes] = await Promise.all([
+    const [rates, dbUser, rawWallets, allTransactions] = await Promise.all([
       this.getExchangeRates(),
-      userRepository.findById(userId),
-      this.fetchLiveStockQuotes(COMMON_BINANCE_STOCK_TICKERS, forceRefresh),
+      userId ? userRepository.findById(userId) : Promise.resolve(null),
+      walletRepository.findAllByUserId(userId),
+      transactionRepository.findAllByUserId(userId),
     ]);
+
+    const allowServerBinance = dbUser?.role === 'owner';
+    const liveQuotes: ExternalStockQuoteMap = allowServerBinance
+      ? await this.fetchLiveStockQuotes(COMMON_BINANCE_STOCK_TICKERS, forceRefresh)
+      : {};
 
     let linkedWallet: { id: string; name: string; balanceMad: number } | null = null;
     if (dbUser) {
@@ -2231,20 +2475,84 @@ export class InvestmentService {
       }
     }
 
-    const ownerUser = userId ? await userRepository.findById(userId) : null;
-    const allowServerBinance = ownerUser?.role === 'owner';
+    const linkedWalletEntity = linkedWallet
+      ? rawWallets.find((w) => w.id === linkedWallet!.id) || null
+      : null;
+    const initialCapitalMad = linkedWalletEntity
+      ? Math.max(0, this.computeWalletNetCapitalMad(linkedWalletEntity, allTransactions))
+      : Math.max(0, linkedWallet?.balanceMad || 0);
 
     return await binanceService.getAccountOverview(rates, {
       forceRefresh,
       linkedWallet,
       externalStockQuotes: liveQuotes,
-      initialCapitalMad: linkedWallet?.balanceMad || 0,
+      initialCapitalMad,
       allowServerCredentials: allowServerBinance,
     });
   }
 
   /**
-   * Read-only personal trade & position forensics for any Spot, Funding, Stock, or Equity symbol
+   * Read-only unified Binance trade, order, open-order, unsettled cash, and corporate-action history.
+   * Strictly gated to owner accounts when reading server-side Binance credentials.
+   */
+  async getBinanceTradeHistory(
+    userId: string,
+    options?: {
+      days?: number;
+      symbol?: string;
+      side?: 'BUY' | 'SELL';
+      limit?: number;
+      forceRefresh?: boolean;
+    }
+  ): Promise<BinanceTradeHistoryPayload> {
+    const [rates, dbUser] = await Promise.all([
+      this.getExchangeRates(),
+      userId ? userRepository.findById(userId) : Promise.resolve(null),
+    ]);
+
+    const allowServerCredentials = dbUser?.role === 'owner';
+    const rawSym = options?.symbol ? options.symbol.trim().toUpperCase() : '';
+    const normalizedSym = rawSym
+      ? normalizeBinanceAssetSymbol(rawSym).normalizedTicker || normalizeStockTicker(rawSym) || rawSym
+      : '';
+    const lookupTickers = allowServerCredentials
+      ? Array.from(
+          new Set(
+            normalizedSym
+              ? [...COMMON_BINANCE_STOCK_TICKERS, normalizedSym]
+              : COMMON_BINANCE_STOCK_TICKERS
+          )
+        )
+      : [];
+    const liveQuotes: ExternalStockQuoteMap =
+      lookupTickers.length > 0
+        ? await this.fetchLiveStockQuotes(lookupTickers, options?.forceRefresh)
+        : {};
+
+    return await binanceService.getUnifiedTradeHistory(rates, {
+      days: options?.days,
+      symbol: options?.symbol,
+      side: options?.side,
+      limit: options?.limit,
+      forceRefresh: options?.forceRefresh,
+      externalStockQuotes: liveQuotes,
+      allowServerCredentials,
+    });
+  }
+
+  private stableNumericId(seed: string, fallback: number): number {
+    if (!seed) return fallback;
+    let hash = 2166136261;
+    for (let i = 0; i < seed.length; i++) {
+      hash ^= seed.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    return Math.abs(hash >>> 0) + 1;
+  }
+
+  /**
+   * Read-only personal trade & position forensics for any Spot, Funding, Stock, or Equity symbol.
+   * Never fabricates synthetic holding or benchmark trades when no executions exist.
    */
   async getBinanceSymbolTrades(
     symbol: string,
@@ -2257,352 +2565,238 @@ export class InvestmentService {
     },
     userId?: string
   ) {
-    const normalizedSym = binanceService.validateSymbol(symbol);
+    const rawTrimmed = String(symbol || '').trim().toUpperCase();
+    const normalizedSym = binanceService.validateSymbol(rawTrimmed);
     const { baseAsset, quoteAsset } = binanceService.splitSymbol(normalizedSym);
-    const cleanBase = baseAsset.replace(/^LD/, '');
+    const hasStructuredSeparator = rawTrimmed.includes('_') || rawTrimmed.includes('.');
+    const cleanBase = hasStructuredSeparator
+      ? normalizeBinanceAssetSymbol(rawTrimmed).normalizedTicker ||
+        normalizeStockTicker(rawTrimmed) ||
+        baseAsset
+      : normalizeBinanceAssetSymbol(baseAsset).normalizedTicker ||
+        normalizeStockTicker(baseAsset) ||
+        baseAsset;
+    const limit = Math.min(500, Math.max(1, Math.floor(Number(options?.limit) || 100)));
 
-    const [rates, liveQuotes, ownerUser] = await Promise.all([
+    const [rates, ownerUser] = await Promise.all([
       this.getExchangeRates(),
-      this.fetchLiveStockQuotes(
-        Array.from(new Set([...COMMON_BINANCE_STOCK_TICKERS, cleanBase, baseAsset])),
-        options?.forceRefresh
-      ),
       userId ? userRepository.findById(userId) : Promise.resolve(null),
     ]);
+    const allowServerCredentials = ownerUser?.role === 'owner';
 
-    const result = await binanceService.getPersonalTradesForSymbol(normalizedSym, rates, {
-      ...options,
-      externalStockQuotes: liveQuotes,
-      allowServerCredentials: ownerUser?.role === 'owner',
-    });
+    const lookupTickers = Array.from(
+      new Set(
+        [
+          ...(allowServerCredentials ? COMMON_BINANCE_STOCK_TICKERS : []),
+          cleanBase,
+          baseAsset,
+        ].filter(Boolean)
+      )
+    );
+    const liveQuotes = await this.fetchLiveStockQuotes(lookupTickers, options?.forceRefresh);
 
-    if (result.trades.length > 0) {
-      return result;
-    }
+    const hasCursorFilter = Boolean(
+      options?.startTime || options?.endTime || options?.fromId !== undefined
+    );
+
+    const [spotResult, unifiedHistory] = await Promise.all([
+      binanceService.getPersonalTradesForSymbol(normalizedSym, rates, {
+        ...options,
+        externalStockQuotes: liveQuotes,
+        allowServerCredentials,
+      }),
+      allowServerCredentials && !hasCursorFilter
+        ? binanceService
+            .getUnifiedTradeHistory(rates, {
+              days: 365,
+              symbol: cleanBase,
+              limit: 500,
+              forceRefresh: options?.forceRefresh,
+              externalStockQuotes: liveQuotes,
+              allowServerCredentials,
+            })
+            .catch(() => null)
+        : Promise.resolve(null),
+    ]);
 
     const now = Date.now();
     const catalogItem = CURATED_STOCK_CATALOG.find(
       (c) => c.ticker.toUpperCase() === cleanBase || c.ticker.toUpperCase() === baseAsset
     );
     const liveStock = liveQuotes[cleanBase] || liveQuotes[baseAsset];
+    const divYield = catalogItem?.dividendYieldPercent ?? liveStock?.dividendYieldPercent ?? 0;
 
-    // Check if the user has logged positions or orders for this stock/asset
+    const toUsd = (amount: number, currency: string, fxToMad?: number): number => {
+      const c = currency.toUpperCase();
+      if (c === 'USD' || c === 'USDT' || c === 'USDC' || c === 'FDUSD') return amount;
+      const toMad = fxToMad && fxToMad > 0 ? amount * fxToMad : this.toMad(amount, c, rates);
+      return rates.USD_TO_MAD > 0 ? toMad / rates.USD_TO_MAD : amount;
+    };
+
+    const quoteNativePrice = liveStock?.price || catalogItem?.price || 0;
+    const quoteCurrency = (liveStock?.currency || catalogItem?.currency || 'USD').toUpperCase();
+    const quotePriceUsd = quoteNativePrice > 0 ? toUsd(quoteNativePrice, quoteCurrency) : 0;
+
+    const mergedBinance = [
+      ...spotResult.trades,
+      ...(unifiedHistory?.trades || []),
+    ].filter((t) => {
+      if (t.tradeSource === 'BENCHMARK') return false;
+      const tBase =
+        normalizeBinanceAssetSymbol(t.rawSymbol || t.baseAsset).normalizedTicker ||
+        t.baseAsset.toUpperCase();
+      return tBase === cleanBase || t.symbol.toUpperCase() === normalizedSym;
+    });
+
+    if (mergedBinance.length > 0) {
+      if ((unifiedHistory?.trades?.length || 0) === 0) {
+        return spotResult;
+      }
+      const rawFills: RawNormalizedFill[] = mergedBinance.map((t, idx) => ({
+        externalId: t.externalId || `${t.tradeSource || 'SPOT'}:${t.symbol}:${t.id}:${idx}`,
+        id: Number.isSafeInteger(t.id) && t.id > 0 ? t.id : this.stableNumericId(t.externalId || `${t.time}:${idx}`, idx + 1),
+        orderId: Number.isSafeInteger(t.orderId) && t.orderId > 0 ? t.orderId : this.stableNumericId(t.orderIdStr || `${t.time}:${idx}`, idx + 1),
+        orderIdStr: t.orderIdStr || String(t.orderId),
+        symbol: t.symbol,
+        rawSymbol: t.rawSymbol,
+        baseAsset: cleanBase,
+        quoteAsset: t.quoteAsset || quoteAsset,
+        side: t.side === 'SELL' ? 'SELL' : 'BUY',
+        orderType: t.orderType,
+        session: t.session,
+        price: t.price,
+        qty: t.qty,
+        quoteQty: t.quoteQty,
+        quoteQtyUsd: t.quoteQtyUsd,
+        commission: t.commission,
+        commissionAsset: t.commissionAsset,
+        commissionUsd: t.commissionUsd,
+        feeSource: t.feeSource || (t.commissionUsd > 0 ? 'exact' : 'unknown'),
+        time: t.time,
+        isMaker: t.isMaker,
+        tradeSource: t.tradeSource || 'SPOT',
+      }));
+      const deduped = dedupeNormalizedFills(rawFills);
+      const isStock = classifyAssetClass({ ticker: cleanBase }) === 'STOCK' || hasStructuredSeparator;
+      const markPriceUsd =
+        quotePriceUsd ||
+        mergedBinance.find((t) => t.currentMarketPriceUsd > 0)?.currentMarketPriceUsd ||
+        0;
+      const accounting = computeSymbolTradeAccounting(deduped, markPriceUsd, rates.USD_TO_MAD, {
+        symbol: normalizedSym,
+        baseAsset: cleanBase,
+        quoteAsset,
+        estimatedExitFeeRate: isStock ? 0 : 0.001,
+        dividendYieldPercent: divYield,
+        nowMs: now,
+      });
+      return {
+        trades: accounting.trades.slice(0, limit),
+        summary: accounting.summary,
+      };
+    }
+
+    // Fall back strictly to real logged manual BUY/SELL orders for this user
     if (userId) {
       const [rawPositions, rawOrders] = await Promise.all([
         investmentRepository.findAllPositionsByUserId(userId),
         investmentRepository.findAllOrdersByUserId(userId),
       ]);
 
-      const matchingPos = rawPositions.find(
-        (p) => p.ticker.toUpperCase() === cleanBase || p.ticker.toUpperCase() === baseAsset
-      );
-      const matchingOrders = rawOrders.filter(
-        (o) =>
-          (o.ticker || '').toUpperCase() === cleanBase ||
-          (matchingPos && o.positionId === matchingPos.id)
-      );
+      const matchingPos = rawPositions.find((p) => {
+        const pt = p.ticker.toUpperCase();
+        return pt === cleanBase || pt === baseAsset || normalizeStockTicker(pt) === cleanBase;
+      });
+      const matchingOrders = rawOrders.filter((o) => {
+        if (o.action !== 'BUY' && o.action !== 'SELL') return false;
+        const ot = (o.ticker || '').toUpperCase();
+        return (
+          ot === cleanBase ||
+          ot === baseAsset ||
+          normalizeStockTicker(ot) === cleanBase ||
+          Boolean(matchingPos && o.positionId === matchingPos.id)
+        );
+      });
 
-      if (matchingPos && parseFloat(matchingPos.shares || '0') > 0) {
-        const shares = Math.max(0, parseFloat(matchingPos.shares || '0') || 0);
-        const avgCostNative = Math.max(0, parseFloat(matchingPos.avgCostPerShare || '0') || 0);
-        const currNative =
+      if (matchingOrders.length > 0) {
+        const posCurrency = (matchingPos?.currency || quoteCurrency || 'USD').toUpperCase();
+        const posCurrentNative =
           liveStock?.price ||
-          parseFloat(matchingPos.currentPrice || '0') ||
+          parseFloat(matchingPos?.currentPrice || '0') ||
           catalogItem?.price ||
-          avgCostNative;
-        const currency = (matchingPos.currency || liveStock?.currency || catalogItem?.currency || 'USD').toUpperCase();
-        const toUsdRate = currency === 'MAD' ? 1 / rates.USD_TO_MAD : currency === 'EUR' ? rates.EUR_TO_MAD / rates.USD_TO_MAD : 1;
+          0;
+        const markPriceUsd =
+          posCurrentNative > 0 ? toUsd(posCurrentNative, liveStock ? quoteCurrency : posCurrency) : quotePriceUsd;
 
-        const entryPriceUsd = avgCostNative * toUsdRate;
-        const livePriceUsd = currNative * toUsdRate;
-        const principalUsd = shares * entryPriceUsd;
-        const principalMad = principalUsd * rates.USD_TO_MAD;
-        const currentLotValueUsd = shares * livePriceUsd;
-        const currentLotValueMad = currentLotValueUsd * rates.USD_TO_MAD;
+        const manualFills: RawNormalizedFill[] = [];
+        for (let idx = 0; idx < matchingOrders.length; idx++) {
+          const ord = matchingOrders[idx];
+          const ordShares = parseFloat(String(ord.shares || '0')) || 0;
+          const ordPriceNative = parseFloat(String(ord.pricePerShare || '0')) || 0;
+          if (ordShares <= 0 || ordPriceNative < 0) continue;
 
-        const feeRate = matchingPos.market === 'BVC' ? 0.0035 : 0.001;
-        const entryFeeUsd = principalUsd * feeRate;
-        const exitFeeUsd = currentLotValueUsd * feeRate;
-        const totalFeeLossUsd = entryFeeUsd + exitFeeUsd;
-        const grossPnlUsd = currentLotValueUsd - principalUsd;
-        const netPnlUsd = grossPnlUsd - totalFeeLossUsd;
-        const bePriceUsd = (entryPriceUsd * (1 + feeRate)) / (1 - feeRate);
-        const distBePct = livePriceUsd > 0 ? ((bePriceUsd - livePriceUsd) / livePriceUsd) * 100 : 0;
+          const ordCurrency = (ord.currency || posCurrency || 'USD').toUpperCase();
+          const fxRate =
+            parseFloat(String(ord.exchangeRateUsed || '0')) ||
+            this.rateForCurrency(ordCurrency, rates);
+          const ordPriceUsd = toUsd(ordPriceNative, ordCurrency, fxRate);
+          const ordQuoteUsd = ordShares * ordPriceUsd;
+          const feeNative = Math.max(0, parseFloat(String((ord as any).feeNative || '0')) || 0);
+          const taxNative = Math.max(0, parseFloat(String((ord as any).taxNative || '0')) || 0);
+          const totalFeeNative = feeNative + taxNative;
+          const feeUsd = toUsd(totalFeeNative, ordCurrency, fxRate);
+          const ordTime = new Date(ord.executedAt || now).getTime() || now;
+          const numId = this.stableNumericId(ord.id || `${ordTime}:${idx}`, idx + 1);
 
-        const divYield = catalogItem?.dividendYieldPercent ?? liveStock?.dividendYieldPercent ?? 0;
-        const annDivUsd = currentLotValueUsd * (divYield / 100);
-        const createdMs = new Date(matchingPos.createdAt || now).getTime() || now;
-        const holdingDays = Math.max(1, Math.floor((now - createdMs) / (1000 * 60 * 60 * 24)));
-        const accDivUsd = annDivUsd * Math.min(1, holdingDays / 365);
-        const totRetUsd = netPnlUsd + accDivUsd;
+          manualFills.push({
+            externalId: `MANUAL:${ord.id || `${ordTime}:${idx}`}`,
+            id: numId,
+            orderId: numId,
+            orderIdStr: String(ord.id || numId),
+            symbol: normalizedSym,
+            rawSymbol: (ord.ticker || cleanBase).toUpperCase(),
+            baseAsset: cleanBase,
+            quoteAsset: ordCurrency,
+            side: ord.action === 'SELL' ? 'SELL' : 'BUY',
+            price: ordPriceNative,
+            qty: ordShares,
+            quoteQty: ordShares * ordPriceNative,
+            quoteQtyUsd: ordQuoteUsd,
+            commission: totalFeeNative,
+            commissionAsset: ordCurrency,
+            commissionUsd: feeUsd,
+            feeSource: 'exact',
+            time: ordTime,
+            isMaker: false,
+            tradeSource: 'MANUAL',
+          });
+        }
 
-        const trades =
-          matchingOrders.length > 0
-            ? matchingOrders.map((ord, idx) => {
-                const ordShares = parseFloat(ord.shares || '0') || shares;
-                const ordPriceUsd = (parseFloat(ord.pricePerShare || '0') || avgCostNative) * toUsdRate;
-                const ordPrincipalUsd = ordShares * ordPriceUsd;
-                const ordFeeUsd = ordPrincipalUsd * feeRate;
-                const ordExitFeeUsd = ord.action === 'BUY' ? ordShares * livePriceUsd * feeRate : 0;
-                const ordFeeLossUsd = ordFeeUsd + ordExitFeeUsd;
-                const ordGrossUsd =
-                  ord.action === 'BUY' ? ordShares * (livePriceUsd - ordPriceUsd) : 0;
-                const ordNetUsd = ordGrossUsd - ordFeeLossUsd;
-                const ordTime = new Date(ord.executedAt || now).getTime() || now;
-                return {
-                  id: Math.floor(ordTime / 1000) + idx,
-                  orderId: Math.floor(ordTime / 1000) + idx,
-                  symbol: normalizedSym,
-                  baseAsset: cleanBase,
-                  quoteAsset,
-                  side: (ord.action === 'SELL' ? 'SELL' : 'BUY') as 'BUY' | 'SELL',
-                  price: Math.round(ordPriceUsd * 1e4) / 1e4,
-                  qty: Math.round(ordShares * 1e6) / 1e6,
-                  quoteQty: Math.round(ordPrincipalUsd * 100) / 100,
-                  quoteQtyUsd: Math.round(ordPrincipalUsd * 100) / 100,
-                  quoteQtyMad: Math.round(ordPrincipalUsd * rates.USD_TO_MAD * 100) / 100,
-                  commission: Math.round(ordFeeUsd * 10000) / 10000,
-                  commissionAsset: 'USD',
-                  commissionUsd: Math.round(ordFeeUsd * 10000) / 10000,
-                  commissionMad: Math.round(ordFeeUsd * rates.USD_TO_MAD * 1000) / 1000,
-                  time: ordTime,
-                  executedAt: new Date(ordTime).toISOString(),
-                  isMaker: false,
-                  tradeSource: 'MANUAL' as const,
-                  isCompletedTrade: ord.action === 'SELL',
-                  tradeStatusLabel: (ord.action === 'SELL' ? 'CLOSED_REALIZED' : 'OPEN_LOT') as
-                    | 'OPEN_LOT'
-                    | 'CLOSED_REALIZED',
-                  openQtyRemaining: ord.action === 'BUY' ? ordShares : 0,
-                  currentMarketPriceUsd: Math.round(livePriceUsd * 1e4) / 1e4,
-                  currentMarketPriceMad: Math.round(livePriceUsd * rates.USD_TO_MAD * 100) / 100,
-                  currentLotValueUsd: Math.round(ordShares * livePriceUsd * 100) / 100,
-                  currentLotValueMad: Math.round(ordShares * livePriceUsd * rates.USD_TO_MAD * 100) / 100,
-                  matchedCostBasisUsd: Math.round(ordPrincipalUsd * 100) / 100,
-                  grossTradePnlUsd: Math.round(ordGrossUsd * 100) / 100,
-                  grossTradePnlMad: Math.round(ordGrossUsd * rates.USD_TO_MAD * 100) / 100,
-                  grossTradePnlPercent:
-                    ordPrincipalUsd > 0 ? Math.round((ordGrossUsd / ordPrincipalUsd) * 10000) / 100 : 0,
-                  estimatedExitFeeUsd: Math.round(ordExitFeeUsd * 10000) / 10000,
-                  estimatedExitFeeMad: Math.round(ordExitFeeUsd * rates.USD_TO_MAD * 1000) / 1000,
-                  totalFeeLossUsd: Math.round(ordFeeLossUsd * 10000) / 10000,
-                  totalFeeLossMad: Math.round(ordFeeLossUsd * rates.USD_TO_MAD * 1000) / 1000,
-                  feeDragPercent: Math.round(feeRate * 200 * 100) / 100,
-                  netTradePnlUsd: Math.round(ordNetUsd * 100) / 100,
-                  netTradePnlMad: Math.round(ordNetUsd * rates.USD_TO_MAD * 100) / 100,
-                  netTradePnlPercent:
-                    ordPrincipalUsd > 0 ? Math.round((ordNetUsd / ordPrincipalUsd) * 10000) / 100 : 0,
-                  breakevenPriceUsd: Math.round(bePriceUsd * 1e4) / 1e4,
-                  breakevenPriceMad: Math.round(bePriceUsd * rates.USD_TO_MAD * 100) / 100,
-                  distanceToBreakevenPercent: Math.round(distBePct * 100) / 100,
-                  holdingDays,
-                  dividendYieldPercent: Math.round(divYield * 100) / 100,
-                  annualDividendLotUsd: Math.round(annDivUsd * 100) / 100,
-                  annualDividendLotMad: Math.round(annDivUsd * rates.USD_TO_MAD * 100) / 100,
-                  accruedDividendUsd: Math.round(accDivUsd * 100) / 100,
-                  accruedDividendMad: Math.round(accDivUsd * rates.USD_TO_MAD * 100) / 100,
-                  totalReturnWithDividendUsd: Math.round((ordNetUsd + accDivUsd) * 100) / 100,
-                  totalReturnWithDividendMad: Math.round((ordNetUsd + accDivUsd) * rates.USD_TO_MAD * 100) / 100,
-                };
-              })
-            : [
-                {
-                  id: Math.floor(createdMs / 1000),
-                  orderId: Math.floor(createdMs / 1000),
-                  symbol: normalizedSym,
-                  baseAsset: cleanBase,
-                  quoteAsset,
-                  side: 'BUY' as const,
-                  price: Math.round(entryPriceUsd * 1e4) / 1e4,
-                  qty: Math.round(shares * 1e6) / 1e6,
-                  quoteQty: Math.round(principalUsd * 100) / 100,
-                  quoteQtyUsd: Math.round(principalUsd * 100) / 100,
-                  quoteQtyMad: Math.round(principalMad * 100) / 100,
-                  commission: Math.round(entryFeeUsd * 10000) / 10000,
-                  commissionAsset: 'USD',
-                  commissionUsd: Math.round(entryFeeUsd * 10000) / 10000,
-                  commissionMad: Math.round(entryFeeUsd * rates.USD_TO_MAD * 1000) / 1000,
-                  time: createdMs,
-                  executedAt: new Date(createdMs).toISOString(),
-                  isMaker: false,
-                  tradeSource: 'MANUAL' as const,
-                  isCompletedTrade: false,
-                  tradeStatusLabel: 'OPEN_LOT' as const,
-                  openQtyRemaining: Math.round(shares * 1e6) / 1e6,
-                  currentMarketPriceUsd: Math.round(livePriceUsd * 1e4) / 1e4,
-                  currentMarketPriceMad: Math.round(livePriceUsd * rates.USD_TO_MAD * 100) / 100,
-                  currentLotValueUsd: Math.round(currentLotValueUsd * 100) / 100,
-                  currentLotValueMad: Math.round(currentLotValueMad * 100) / 100,
-                  matchedCostBasisUsd: Math.round(principalUsd * 100) / 100,
-                  grossTradePnlUsd: Math.round(grossPnlUsd * 100) / 100,
-                  grossTradePnlMad: Math.round(grossPnlUsd * rates.USD_TO_MAD * 100) / 100,
-                  grossTradePnlPercent:
-                    principalUsd > 0 ? Math.round((grossPnlUsd / principalUsd) * 10000) / 100 : 0,
-                  estimatedExitFeeUsd: Math.round(exitFeeUsd * 10000) / 10000,
-                  estimatedExitFeeMad: Math.round(exitFeeUsd * rates.USD_TO_MAD * 1000) / 1000,
-                  totalFeeLossUsd: Math.round(totalFeeLossUsd * 10000) / 10000,
-                  totalFeeLossMad: Math.round(totalFeeLossUsd * rates.USD_TO_MAD * 1000) / 1000,
-                  feeDragPercent: Math.round(feeRate * 200 * 100) / 100,
-                  netTradePnlUsd: Math.round(netPnlUsd * 100) / 100,
-                  netTradePnlMad: Math.round(netPnlUsd * rates.USD_TO_MAD * 100) / 100,
-                  netTradePnlPercent:
-                    principalUsd > 0 ? Math.round((netPnlUsd / principalUsd) * 10000) / 100 : 0,
-                  breakevenPriceUsd: Math.round(bePriceUsd * 1e4) / 1e4,
-                  breakevenPriceMad: Math.round(bePriceUsd * rates.USD_TO_MAD * 100) / 100,
-                  distanceToBreakevenPercent: Math.round(distBePct * 100) / 100,
-                  holdingDays,
-                  dividendYieldPercent: Math.round(divYield * 100) / 100,
-                  annualDividendLotUsd: Math.round(annDivUsd * 100) / 100,
-                  annualDividendLotMad: Math.round(annDivUsd * rates.USD_TO_MAD * 100) / 100,
-                  accruedDividendUsd: Math.round(accDivUsd * 100) / 100,
-                  accruedDividendMad: Math.round(accDivUsd * rates.USD_TO_MAD * 100) / 100,
-                  totalReturnWithDividendUsd: Math.round(totRetUsd * 100) / 100,
-                  totalReturnWithDividendMad: Math.round(totRetUsd * rates.USD_TO_MAD * 100) / 100,
-                },
-              ];
-
-        return {
-          trades,
-          summary: {
+        if (manualFills.length > 0) {
+          const accounting = computeSymbolTradeAccounting(manualFills, markPriceUsd, rates.USD_TO_MAD, {
             symbol: normalizedSym,
             baseAsset: cleanBase,
-            quoteAsset,
-            tradeCount: trades.length,
-            buyCount: trades.filter((t) => t.side === 'BUY').length,
-            sellCount: trades.filter((t) => t.side === 'SELL').length,
-            totalBoughtQty: Math.round(shares * 1e6) / 1e6,
-            totalSoldQty: 0,
-            netAccumulatedQty: Math.round(shares * 1e6) / 1e6,
-            totalBuyVolumeUsd: Math.round(principalUsd * 100) / 100,
-            totalSellVolumeUsd: 0,
-            avgBuyPriceUsd: Math.round(entryPriceUsd * 1e4) / 1e4,
-            avgSellPriceUsd: 0,
-            realizedPnlUsd: 0,
-            realizedPnlMad: 0,
-            unrealizedOpenPnlUsd: Math.round(grossPnlUsd * 100) / 100,
-            unrealizedOpenPnlMad: Math.round(grossPnlUsd * rates.USD_TO_MAD * 100) / 100,
-            netTotalPnlAfterFeesUsd: Math.round(netPnlUsd * 100) / 100,
-            netTotalPnlAfterFeesMad: Math.round(netPnlUsd * rates.USD_TO_MAD * 100) / 100,
-            breakevenPriceUsd: Math.round(bePriceUsd * 1e4) / 1e4,
-            totalFeesUsd: Math.round(entryFeeUsd * 1000) / 1000,
-            totalFeesMad: Math.round(entryFeeUsd * rates.USD_TO_MAD * 100) / 100,
-            feeDragPercent: Math.round(feeRate * 200 * 100) / 100,
-            firstTradeTime: trades[trades.length - 1]?.executedAt || null,
-            lastTradeTime: trades[0]?.executedAt || null,
-          },
-        };
+            quoteAsset: posCurrency,
+            estimatedExitFeeRate: 0,
+            dividendYieldPercent: divYield,
+            nowMs: now,
+          });
+          const filteredTrades = accounting.trades
+            .filter((t) => {
+              if (options?.startTime && t.time < options.startTime) return false;
+              if (options?.endTime && t.time > options.endTime) return false;
+              return true;
+            })
+            .slice(0, limit);
+          return {
+            trades: filteredTrades,
+            summary: accounting.summary,
+          };
+        }
       }
     }
 
-    // If the user queried a Stock / ETF / Market ticker (e.g. TSLA, NVDA, AAPL, SPY, ATW, IAM) that has live quote or catalog info,
-    // return a 1-share Read-Only Market Benchmark Forensics Lot so they can inspect live price, round-trip fee drag, breakeven price, and dividends!
-    if (liveStock || catalogItem) {
-      const rawPrice = liveStock?.price || catalogItem?.price || 100;
-      const currency = (liveStock?.currency || catalogItem?.currency || 'USD').toUpperCase();
-      const toUsdRate =
-        currency === 'MAD'
-          ? 1 / rates.USD_TO_MAD
-          : currency === 'EUR'
-          ? rates.EUR_TO_MAD / rates.USD_TO_MAD
-          : 1;
-      const livePriceUsd = rawPrice * toUsdRate;
-      const feeRate = catalogItem?.market === 'BVC' ? 0.0035 : 0.001;
-      const entryFeeUsd = livePriceUsd * feeRate;
-      const exitFeeUsd = livePriceUsd * feeRate;
-      const feeLossUsd = entryFeeUsd + exitFeeUsd;
-      const bePriceUsd = (livePriceUsd * (1 + feeRate)) / (1 - feeRate);
-      const distBePct = livePriceUsd > 0 ? ((bePriceUsd - livePriceUsd) / livePriceUsd) * 100 : 0;
-      const divYield = catalogItem?.dividendYieldPercent ?? liveStock?.dividendYieldPercent ?? 0;
-      const annDivUsd = livePriceUsd * (divYield / 100);
-      const accDivUsd = annDivUsd / 4;
-      const netAfterFeeUsd = -feeLossUsd;
-      const totRetUsd = netAfterFeeUsd + accDivUsd;
-
-      const benchmarkLot = {
-        id: Math.floor(now / 1000),
-        orderId: Math.floor(now / 1000),
-        symbol: normalizedSym,
-        baseAsset: cleanBase,
-        quoteAsset,
-        side: 'BUY' as const,
-        price: Math.round(livePriceUsd * 1e4) / 1e4,
-        qty: 1,
-        quoteQty: Math.round(livePriceUsd * 100) / 100,
-        quoteQtyUsd: Math.round(livePriceUsd * 100) / 100,
-        quoteQtyMad: Math.round(livePriceUsd * rates.USD_TO_MAD * 100) / 100,
-        commission: Math.round(entryFeeUsd * 10000) / 10000,
-        commissionAsset: 'USD',
-        commissionUsd: Math.round(entryFeeUsd * 10000) / 10000,
-        commissionMad: Math.round(entryFeeUsd * rates.USD_TO_MAD * 1000) / 1000,
-        time: now,
-        executedAt: new Date(now).toISOString(),
-        isMaker: false,
-        tradeSource: 'BENCHMARK' as const,
-        isCompletedTrade: false,
-        tradeStatusLabel: 'OPEN_LOT' as const,
-        openQtyRemaining: 1,
-        currentMarketPriceUsd: Math.round(livePriceUsd * 1e4) / 1e4,
-        currentMarketPriceMad: Math.round(livePriceUsd * rates.USD_TO_MAD * 100) / 100,
-        currentLotValueUsd: Math.round(livePriceUsd * 100) / 100,
-        currentLotValueMad: Math.round(livePriceUsd * rates.USD_TO_MAD * 100) / 100,
-        matchedCostBasisUsd: Math.round(livePriceUsd * 100) / 100,
-        grossTradePnlUsd: 0,
-        grossTradePnlMad: 0,
-        grossTradePnlPercent: 0,
-        estimatedExitFeeUsd: Math.round(exitFeeUsd * 10000) / 10000,
-        estimatedExitFeeMad: Math.round(exitFeeUsd * rates.USD_TO_MAD * 1000) / 1000,
-        totalFeeLossUsd: Math.round(feeLossUsd * 10000) / 10000,
-        totalFeeLossMad: Math.round(feeLossUsd * rates.USD_TO_MAD * 1000) / 1000,
-        feeDragPercent: Math.round(feeRate * 200 * 100) / 100,
-        netTradePnlUsd: Math.round(netAfterFeeUsd * 1000) / 1000,
-        netTradePnlMad: Math.round(netAfterFeeUsd * rates.USD_TO_MAD * 100) / 100,
-        netTradePnlPercent: -Math.round(feeRate * 200 * 100) / 100,
-        breakevenPriceUsd: Math.round(bePriceUsd * 1e4) / 1e4,
-        breakevenPriceMad: Math.round(bePriceUsd * rates.USD_TO_MAD * 100) / 100,
-        distanceToBreakevenPercent: Math.round(distBePct * 100) / 100,
-        holdingDays: 90,
-        dividendYieldPercent: Math.round(divYield * 100) / 100,
-        annualDividendLotUsd: Math.round(annDivUsd * 100) / 100,
-        annualDividendLotMad: Math.round(annDivUsd * rates.USD_TO_MAD * 100) / 100,
-        accruedDividendUsd: Math.round(accDivUsd * 100) / 100,
-        accruedDividendMad: Math.round(accDivUsd * rates.USD_TO_MAD * 100) / 100,
-        totalReturnWithDividendUsd: Math.round(totRetUsd * 100) / 100,
-        totalReturnWithDividendMad: Math.round(totRetUsd * rates.USD_TO_MAD * 100) / 100,
-      };
-
-      return {
-        trades: [benchmarkLot],
-        summary: {
-          symbol: normalizedSym,
-          baseAsset: cleanBase,
-          quoteAsset,
-          tradeCount: 1,
-          buyCount: 1,
-          sellCount: 0,
-          totalBoughtQty: 1,
-          totalSoldQty: 0,
-          netAccumulatedQty: 1,
-          totalBuyVolumeUsd: Math.round(livePriceUsd * 100) / 100,
-          totalSellVolumeUsd: 0,
-          avgBuyPriceUsd: Math.round(livePriceUsd * 1e4) / 1e4,
-          avgSellPriceUsd: 0,
-          realizedPnlUsd: 0,
-          realizedPnlMad: 0,
-          unrealizedOpenPnlUsd: 0,
-          unrealizedOpenPnlMad: 0,
-          netTotalPnlAfterFeesUsd: Math.round(netAfterFeeUsd * 1000) / 1000,
-          netTotalPnlAfterFeesMad: Math.round(netAfterFeeUsd * rates.USD_TO_MAD * 100) / 100,
-          breakevenPriceUsd: Math.round(bePriceUsd * 1e4) / 1e4,
-          totalFeesUsd: Math.round(entryFeeUsd * 1000) / 1000,
-          totalFeesMad: Math.round(entryFeeUsd * rates.USD_TO_MAD * 100) / 100,
-          feeDragPercent: Math.round(feeRate * 200 * 100) / 100,
-          firstTradeTime: benchmarkLot.executedAt,
-          lastTradeTime: benchmarkLot.executedAt,
-        },
-      };
-    }
-
-    return result;
+    return spotResult;
   }
 
   private parseOptionalNonNegativeNumber(value: unknown, label: string): number | null {
@@ -2816,11 +3010,31 @@ export class InvestmentService {
       investmentWalletId?: string;
       amountMad: number;
       notes?: string;
+      channel?: string;
+      receivedAmount?: number;
+      receivedAsset?: string;
+      spotUsdToMad?: number;
+      feeAmount?: number;
+      externalOrderId?: string;
+      receiptNotes?: string;
     }
   ) {
     const amountMad = this.parsePositiveAmount(payload.amountMad, 'Transfer amount');
     const cleanNotes = (payload.notes || '').trim().slice(0, 300);
     const direction = payload.direction === 'withdrawal' ? 'withdrawal' : 'deposit';
+
+    const persistReceiptIfProvided = async (transactionId?: string | null) => {
+      if (!transactionId || !payload.receivedAmount || payload.receivedAmount <= 0) return null;
+      return await this.upsertFundingReceipt(userId, transactionId, {
+        channel: payload.channel || 'P2P',
+        receivedAmount: payload.receivedAmount,
+        receivedAsset: payload.receivedAsset || 'USDT',
+        spotUsdToMad: payload.spotUsdToMad,
+        feeAmount: payload.feeAmount,
+        externalOrderId: payload.externalOrderId,
+        notes: payload.receiptNotes,
+      });
+    };
 
     if (direction === 'deposit') {
       const funded = await this.fundInvestmentWallet(userId, {
@@ -2829,6 +3043,7 @@ export class InvestmentService {
         amountMad,
         notes: cleanNotes || 'Capital Deposit to Brokerage / Investment Wallet',
       });
+      await persistReceiptIfProvided((funded.transaction as any)?.id);
       return {
         success: true,
         direction: 'deposit' as const,
@@ -2878,6 +3093,7 @@ export class InvestmentService {
       category: '🔄 Transfer',
       notes: cleanNotes || `Capital Withdrawal: ${invWallet.name} → ${bankWallet.name}`,
     });
+    await persistReceiptIfProvided((tx as any)?.id);
 
     return {
       success: true,
@@ -2889,6 +3105,82 @@ export class InvestmentService {
       sourceWallet: invWallet,
       destinationWallet: bankWallet,
     };
+  }
+
+  async upsertFundingReceipt(
+    userId: string,
+    transactionId: string,
+    payload: {
+      channel?: string;
+      receivedAmount: number;
+      receivedAsset?: string;
+      spotUsdToMad?: number;
+      feeAmount?: number;
+      feeAsset?: string;
+      externalOrderId?: string;
+      notes?: string;
+    }
+  ): Promise<InvestmentFundingReceipt> {
+    if (!UUID_PATTERN.test(transactionId)) {
+      throw new Error('Invalid transaction ID.');
+    }
+    const ownedTx = await investmentRepository.findTransactionOwnedByUser(transactionId, userId);
+    if (!ownedTx) {
+      throw new Error('Capital transfer transaction not found.');
+    }
+    const receivedAmount = this.parsePositiveAmount(payload.receivedAmount, 'Received amount');
+    const channel = normalizeFundingChannel(payload.channel);
+    const receivedAsset = normalizeFundingAsset(payload.receivedAsset);
+    const rates = await this.getExchangeRates(true);
+    const spotUsdToMad =
+      payload.spotUsdToMad && Number.isFinite(payload.spotUsdToMad) && payload.spotUsdToMad > 0
+        ? payload.spotUsdToMad
+        : rates.USD_TO_MAD;
+    const txAmountMad = parseFloat(String(ownedTx.amount || '0')) || 0;
+    const effectiveRateMad = txAmountMad > 0 && receivedAmount > 0 ? txAmountMad / receivedAmount : null;
+    const feeAmount =
+      payload.feeAmount !== undefined && Number.isFinite(payload.feeAmount) && payload.feeAmount >= 0
+        ? payload.feeAmount
+        : 0;
+    const externalOrderId = payload.externalOrderId ? payload.externalOrderId.trim().slice(0, 80) : null;
+    const notes = payload.notes ? payload.notes.trim().slice(0, 300) : null;
+
+    const saved = await investmentRepository.upsertFundingReceipt({
+      userId,
+      transactionId,
+      channel,
+      receivedAmount: String(Math.round(receivedAmount * 1000000) / 1000000),
+      receivedAsset,
+      effectiveRateMad: effectiveRateMad ? String(Math.round(effectiveRateMad * 10000) / 10000) : null,
+      spotUsdToMad: String(Math.round(spotUsdToMad * 10000) / 10000),
+      feeAmount: String(Math.round(feeAmount * 1000000) / 1000000),
+      feeAsset: payload.feeAsset ? payload.feeAsset.trim().slice(0, 12) : receivedAsset,
+      externalOrderId,
+      notes,
+    });
+
+    return {
+      id: saved.id,
+      transactionId: saved.transactionId,
+      channel: normalizeFundingChannel(saved.channel),
+      receivedAmount: parseFloat(String(saved.receivedAmount)) || receivedAmount,
+      receivedAsset: normalizeFundingAsset(saved.receivedAsset),
+      effectiveRateMad: saved.effectiveRateMad ? parseFloat(String(saved.effectiveRateMad)) : null,
+      spotUsdToMad: saved.spotUsdToMad ? parseFloat(String(saved.spotUsdToMad)) : null,
+      feeAmount: saved.feeAmount ? parseFloat(String(saved.feeAmount)) : 0,
+      feeAsset: saved.feeAsset || null,
+      externalOrderId: saved.externalOrderId || null,
+      notes: saved.notes || null,
+      updatedAt: saved.updatedAt ? new Date(saved.updatedAt).toISOString() : undefined,
+    };
+  }
+
+  async deleteFundingReceipt(userId: string, transactionId: string) {
+    if (!UUID_PATTERN.test(transactionId)) {
+      throw new Error('Invalid transaction ID.');
+    }
+    const deleted = await investmentRepository.deleteFundingReceiptByTransactionId(transactionId, userId);
+    return { success: true, deleted };
   }
 
   async upsertStockPosition(

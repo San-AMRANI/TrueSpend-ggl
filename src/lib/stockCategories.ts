@@ -2581,6 +2581,9 @@ export function normalizeStockTicker(rawTicker: string): string {
   if (/^BF[./]B$/i.test(clean)) return 'BF-B';
   if (/^BF[./]A$/i.test(clean)) return 'BF-A';
 
+  // Preserve numeric Hong Kong tickers (e.g. 0700.HK) so they match EQ_HK_0700 -> 0700.HK
+  if (/^\d{3,5}\.HK$/i.test(clean)) return clean;
+
   // Strip common exchange suffixes (.US, .NYSE, .NASDAQ, .N, .O, .CAS, .MA, .PA, .L, .DE, .TO)
   clean = clean.replace(/\.(US|NYSE|NASDAQ|AMEX|ARCA|CAS|MA|PA|DE|SW|TO|HK|L|N|O)$/i, '');
 
@@ -2593,18 +2596,36 @@ export function normalizeStockTicker(rawTicker: string): string {
     }
   }
 
+  // Handle Binance Equity underscore prefixes before stripping underscores (e.g. EQ_HK_0700 -> 0700.HK, EQ_AAPL -> AAPL)
+  const eqHkMatch = clean.match(/^(?:LD)?EQ_HK_([A-Z0-9]+)$/);
+  if (eqHkMatch) {
+    return `${eqHkMatch[1]}.HK`;
+  }
+  const eqUsMatch = clean.match(/^(?:LD)?EQ_([A-Z0-9.-]+)$/);
+  if (eqUsMatch) {
+    const inner = eqUsMatch[1].replace(/\./g, '-');
+    if (TICKER_TO_STOCK_SECTOR[inner]) return inner;
+    clean = inner;
+  }
+
   // Keep only alphanumeric and hyphen
   clean = clean.replace(/[^A-Z0-9-]/g, '');
   if (!clean) return '';
 
-  // Strip Simple Earn "LD" prefix first (e.g., LDJPM, LDEQNVDA, LDNVDA, LDAAPL)
-  if (clean.startsWith('LD') && clean.length > 2 && !TICKER_TO_STOCK_SECTOR[clean]) {
+  // Strip Simple Earn "LD" prefix first (e.g., LDJPM, LDEQNVDA, LDNVDA, LDAAPL), never real crypto tickers like LDO
+  if (
+    clean.startsWith('LD') &&
+    clean.length > 2 &&
+    clean !== 'LDB' &&
+    !TICKER_TO_STOCK_SECTOR[clean] &&
+    !KNOWN_CRYPTO_TICKERS.has(clean)
+  ) {
     const withoutLd = clean.slice(2);
     if (
       withoutLd.startsWith('EQ') ||
       TICKER_TO_STOCK_SECTOR[withoutLd] ||
       KNOWN_CRYPTO_TICKERS.has(withoutLd) ||
-      withoutLd.length >= 1
+      withoutLd.length >= 2
     ) {
       clean = withoutLd;
     }

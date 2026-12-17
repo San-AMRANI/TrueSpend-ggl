@@ -46,17 +46,24 @@ export class InvestmentController {
     applyPrivateNoCacheHeaders(res);
     try {
       const rawSymbol = typeof req.query.symbol === 'string' ? req.query.symbol.trim().toUpperCase() : '';
-      const cleaned = rawSymbol.replace(/[^A-Z0-9]/g, '');
-      if (!cleaned || cleaned.length > 24) {
+      const cleaned = rawSymbol.replace(/[^A-Z0-9._-]/g, '');
+      if (!cleaned || !SYMBOL_REGEX.test(cleaned)) {
         return res.status(400).json({
-          error: 'Please enter a valid asset ticker or trading pair (e.g., BTCUSDT, SOLUSDT, TSLA, NVDA, SPY).',
+          error: 'Please enter a valid asset ticker or trading pair (e.g., BTCUSDT, AAPL, EQ_AAPL, 0700.HK).',
         });
       }
 
-      const limit = req.query.limit !== undefined ? Number(req.query.limit) : 100;
-      const startTime = req.query.startTime !== undefined ? Number(req.query.startTime) : undefined;
-      const endTime = req.query.endTime !== undefined ? Number(req.query.endTime) : undefined;
-      const fromId = req.query.fromId !== undefined ? Number(req.query.fromId) : undefined;
+      const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : 100;
+      const limit = Number.isFinite(rawLimit) ? Math.min(500, Math.max(1, Math.floor(rawLimit))) : 100;
+      const parseOptionalEpoch = (v: unknown): number | undefined => {
+        if (v === undefined || v === '') return undefined;
+        const n = Number(v);
+        return Number.isFinite(n) && n > 0 ? Math.floor(n) : undefined;
+      };
+      const startTime = parseOptionalEpoch(req.query.startTime);
+      const endTime = parseOptionalEpoch(req.query.endTime);
+      const rawFromId = req.query.fromId !== undefined && req.query.fromId !== '' ? Number(req.query.fromId) : undefined;
+      const fromId = rawFromId !== undefined && Number.isFinite(rawFromId) && rawFromId >= 0 ? Math.floor(rawFromId) : undefined;
       const forceRefresh = req.query.refresh === 'true';
 
       const summary = await investmentService.getBinanceSymbolTrades(
@@ -74,7 +81,47 @@ export class InvestmentController {
       return res.json(summary);
     } catch (e: any) {
       console.error('InvestmentController.getBinanceTrades error:', e?.message || 'Unknown error');
-      return res.status(400).json({ error: e?.message || 'Failed to fetch personal trade and position history' });
+      return res.status(400).json({ error: 'Unable to fetch trade history for that symbol right now.' });
+    }
+  }
+
+  async getBinanceHistory(req: AuthRequest, res: Response) {
+    applyPrivateNoCacheHeaders(res);
+    try {
+      const rawDays = req.query.days !== undefined ? Number(req.query.days) : 90;
+      const days = Number.isFinite(rawDays) ? Math.min(365, Math.max(1, Math.floor(rawDays))) : 90;
+
+      const rawSymbol = typeof req.query.symbol === 'string' ? req.query.symbol.trim().toUpperCase() : '';
+      let symbol: string | undefined;
+      if (rawSymbol) {
+        if (!SYMBOL_REGEX.test(rawSymbol)) {
+          return res.status(400).json({ error: 'Invalid ticker symbol filter (e.g., AAPL, NVDA, BTCUSDT).' });
+        }
+        symbol = rawSymbol;
+      }
+
+      const rawSide = typeof req.query.side === 'string' ? req.query.side.trim().toUpperCase() : '';
+      if (rawSide && rawSide !== 'BUY' && rawSide !== 'SELL') {
+        return res.status(400).json({ error: 'Side filter must be BUY or SELL.' });
+      }
+      const side: 'BUY' | 'SELL' | undefined = rawSide === 'BUY' || rawSide === 'SELL' ? rawSide : undefined;
+
+      const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : 200;
+      const limit = Number.isFinite(rawLimit) ? Math.min(500, Math.max(1, Math.floor(rawLimit))) : 200;
+      const forceRefresh = req.query.refresh === 'true';
+
+      const payload = await investmentService.getBinanceTradeHistory(req.dbUser.id, {
+        days,
+        symbol,
+        side,
+        limit,
+        forceRefresh,
+      });
+
+      return res.json(payload);
+    } catch (e: any) {
+      console.error('InvestmentController.getBinanceHistory error:', e?.message || 'Unknown error');
+      return res.status(500).json({ error: 'Unable to load Binance trade history right now.' });
     }
   }
 
@@ -104,6 +151,29 @@ export class InvestmentController {
       const investmentWalletId =
         typeof req.body?.investmentWalletId === 'string' ? req.body.investmentWalletId : undefined;
       const notes = typeof req.body?.notes === 'string' ? req.body.notes : undefined;
+      const receivedAmountRaw = req.body?.receivedAmount;
+      const receivedAmount =
+        receivedAmountRaw !== undefined && receivedAmountRaw !== null && receivedAmountRaw !== ''
+          ? Number(receivedAmountRaw)
+          : undefined;
+      if (
+        receivedAmount !== undefined &&
+        (!Number.isFinite(receivedAmount) || receivedAmount <= 0 || receivedAmount > 100_000_000)
+      ) {
+        return res.status(400).json({ error: 'Received amount must be a positive number.' });
+      }
+      const spotRaw = req.body?.spotUsdToMad;
+      const spotUsdToMad =
+        spotRaw !== undefined && spotRaw !== null && spotRaw !== '' ? Number(spotRaw) : undefined;
+      if (spotUsdToMad !== undefined && (!Number.isFinite(spotUsdToMad) || spotUsdToMad <= 0 || spotUsdToMad > 1000)) {
+        return res.status(400).json({ error: 'Spot exchange rate must be a valid positive number.' });
+      }
+      const feeRaw = req.body?.feeAmount;
+      const feeAmount =
+        feeRaw !== undefined && feeRaw !== null && feeRaw !== '' ? Number(feeRaw) : undefined;
+      if (feeAmount !== undefined && (!Number.isFinite(feeAmount) || feeAmount < 0 || feeAmount > 100_000_000)) {
+        return res.status(400).json({ error: 'Fee amount must be a valid non-negative number.' });
+      }
 
       const result = await investmentService.logWalletCapitalTransfer(req.dbUser.id, {
         direction,
@@ -111,11 +181,77 @@ export class InvestmentController {
         investmentWalletId,
         amountMad,
         notes,
+        channel: typeof req.body?.channel === 'string' ? req.body.channel : undefined,
+        receivedAmount,
+        receivedAsset: typeof req.body?.receivedAsset === 'string' ? req.body.receivedAsset : undefined,
+        spotUsdToMad,
+        feeAmount,
+        externalOrderId:
+          typeof req.body?.externalOrderId === 'string' ? req.body.externalOrderId.trim().slice(0, 80) : undefined,
+        receiptNotes:
+          typeof req.body?.receiptNotes === 'string' ? req.body.receiptNotes.trim().slice(0, 300) : undefined,
       });
-      res.status(201).json(result);
+      return res.status(201).json(result);
     } catch (e: any) {
       console.error('InvestmentController.logWalletCapitalTransfer error:', e?.message || 'Unknown error');
-      res.status(400).json({ error: e?.message || 'Failed to log capital transfer' });
+      return res.status(400).json({ error: e?.message || 'Failed to log capital transfer' });
+    }
+  }
+
+  async upsertFundingReceipt(req: AuthRequest, res: Response) {
+    applyPrivateNoCacheHeaders(res);
+    try {
+      const transactionId = String(req.params.transactionId || '').trim();
+      if (!isValidUuid(transactionId)) {
+        return res.status(400).json({ error: 'Invalid transaction ID.' });
+      }
+      const receivedAmount = Number(req.body?.receivedAmount);
+      if (!Number.isFinite(receivedAmount) || receivedAmount <= 0 || receivedAmount > 100_000_000) {
+        return res.status(400).json({ error: 'Please enter a positive received amount (e.g. 92.86).' });
+      }
+      const spotRaw = req.body?.spotUsdToMad;
+      const spotUsdToMad =
+        spotRaw !== undefined && spotRaw !== null && spotRaw !== '' ? Number(spotRaw) : undefined;
+      if (spotUsdToMad !== undefined && (!Number.isFinite(spotUsdToMad) || spotUsdToMad <= 0 || spotUsdToMad > 1000)) {
+        return res.status(400).json({ error: 'Spot exchange rate must be a valid positive number.' });
+      }
+      const feeRaw = req.body?.feeAmount;
+      const feeAmount =
+        feeRaw !== undefined && feeRaw !== null && feeRaw !== '' ? Number(feeRaw) : undefined;
+      if (feeAmount !== undefined && (!Number.isFinite(feeAmount) || feeAmount < 0 || feeAmount > 100_000_000)) {
+        return res.status(400).json({ error: 'Fee amount must be zero or positive.' });
+      }
+      const saved = await investmentService.upsertFundingReceipt(req.dbUser.id, transactionId, {
+        channel: typeof req.body?.channel === 'string' ? req.body.channel : 'P2P',
+        receivedAmount,
+        receivedAsset: typeof req.body?.receivedAsset === 'string' ? req.body.receivedAsset : 'USDT',
+        spotUsdToMad,
+        feeAmount,
+        feeAsset: typeof req.body?.feeAsset === 'string' ? req.body.feeAsset.trim().slice(0, 12) : undefined,
+        externalOrderId:
+          typeof req.body?.externalOrderId === 'string' ? req.body.externalOrderId.trim().slice(0, 80) : undefined,
+        notes: typeof req.body?.notes === 'string' ? req.body.notes.trim().slice(0, 300) : undefined,
+      });
+      return res.json(saved);
+    } catch (e: any) {
+      console.error('InvestmentController.upsertFundingReceipt error:', e?.message || 'Unknown error');
+      const status = e?.message?.includes('not found') ? 404 : 400;
+      return res.status(status).json({ error: e?.message || 'Failed to save funding receipt' });
+    }
+  }
+
+  async deleteFundingReceipt(req: AuthRequest, res: Response) {
+    applyPrivateNoCacheHeaders(res);
+    try {
+      const transactionId = String(req.params.transactionId || '').trim();
+      if (!isValidUuid(transactionId)) {
+        return res.status(400).json({ error: 'Invalid transaction ID.' });
+      }
+      const result = await investmentService.deleteFundingReceipt(req.dbUser.id, transactionId);
+      return res.json(result);
+    } catch (e: any) {
+      console.error('InvestmentController.deleteFundingReceipt error:', e?.message || 'Unknown error');
+      return res.status(400).json({ error: e?.message || 'Failed to clear funding receipt' });
     }
   }
 

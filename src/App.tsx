@@ -188,11 +188,11 @@ function AppContent() {
 
         {/* Header — Spacious 3-Zone Architecture (zero right-button clipping/override) */}
         <header
-          className={`sticky top-0 z-30 shrink-0 border-b border-gray-200 dark:border-gray-800 bg-white/95 dark:bg-gray-900/95 backdrop-blur-md px-3 sm:px-6 lg:px-8 h-14 flex items-center ${
+          className={`sticky top-0 z-30 shrink-0 border-b border-gray-200 dark:border-gray-800 bg-white/95 dark:bg-gray-900/95 backdrop-blur-md px-3 sm:px-6 lg:px-8 pt-[env(safe-area-inset-top)] flex items-center ${
             isChatOnMobile ? 'hidden sm:flex' : ''
           }`}
         >
-          <div className="mx-auto w-full max-w-[1440px] flex items-center justify-between gap-2 sm:gap-3 min-w-0">
+          <div className="mx-auto w-full max-w-[1440px] h-14 flex items-center justify-between gap-2 sm:gap-3 min-w-0">
             {/* Zone 1: Brand (Mobile + Top Mode) OR Page Breadcrumb (Side Mode) */}
             <div className="flex items-center gap-2 sm:gap-2.5 min-w-0 flex-1 overflow-hidden">
               <button
@@ -711,7 +711,7 @@ function AppContent() {
               transition={{ type: 'spring', bounce: 0.08, duration: 0.28 }}
               className="relative w-68 max-w-[82vw] flex flex-col bg-white dark:bg-gray-900 h-full shadow-2xl border-r border-gray-200 dark:border-gray-800"
             >
-              <div className="flex items-center justify-between p-4 border-b border-gray-200 dark:border-gray-800">
+              <div className="flex items-center justify-between px-4 py-3.5 pt-[max(0.875rem,env(safe-area-inset-top))] border-b border-gray-200 dark:border-gray-800">
                 <div className="flex items-center gap-2">
                   <img src={appIconSrc} alt="TrueSpend" className="h-6 w-6" />
                   <span className="font-display font-bold text-base text-gray-900 dark:text-white">
