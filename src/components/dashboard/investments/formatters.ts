@@ -11,7 +11,14 @@ import type {
 
 export type DisplayCurrency = 'MAD' | 'USD';
 
-export type StocksSubView = 'overview' | 'history' | 'watchlist' | 'capital' | 'helpers' | 'analytics';
+export type StocksSubView =
+  | 'overview'
+  | 'charts'
+  | 'history'
+  | 'watchlist'
+  | 'capital'
+  | 'helpers'
+  | 'analytics';
 
 export type HelperToolId = 'sizer' | 'average_down' | 'trim' | 'rebalancer' | 'projections';
 

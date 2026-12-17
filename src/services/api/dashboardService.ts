@@ -693,6 +693,30 @@ export const dashboardService = {
       { symbols },
       token ?? null
     ),
+  getInvestmentChartBars: (
+    payload: { symbols: string[]; forceRefresh?: boolean },
+    token?: string | null
+  ) =>
+    apiClient.post<import('../../types').HoldingsChartBarsResponse>(
+      '/api/investments/chart-bars',
+      payload,
+      token ?? null
+    ),
+  generateSpexStockReport: (
+    payload: {
+      focus?: import('../../types').SpexStockReportFocus;
+      period?: import('../../types').HoldingsChartPeriod;
+      displayCurrency?: 'MAD' | 'USD';
+      includeCrypto?: boolean;
+      forceRefresh?: boolean;
+    },
+    token?: string | null
+  ) =>
+    apiClient.post<import('../../types').SpexStockReportResponse>(
+      '/api/investments/spex-report',
+      payload,
+      token ?? null
+    ),
 
   // AI Cycle Wrap-Up & Payday Retrospective (Report Card)
   getCycles: (token: string | null) =>

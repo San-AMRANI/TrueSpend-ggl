@@ -13,6 +13,8 @@ import {
 import type {
   DailyOhlcvBar,
   DividendEventRecord,
+  HoldingsChartBarMeta,
+  HoldingsChartBarsResponse,
   InstrumentDetailPayload,
   InvestmentGoalItem,
   InvestmentSettingsConfig,
@@ -24,7 +26,11 @@ import {
   computeTechnicalIndicators,
   resolveInstrumentIdentity,
 } from '../../src/lib/investmentIntelligence.js';
-import { normalizeStockTicker } from '../../src/lib/stockCategories.js';
+import { classifyAssetClass, normalizeStockTicker } from '../../src/lib/stockCategories.js';
+
+const BINANCE_PUBLIC_KLINES_HOSTS = ['data-api.binance.vision', 'api.binance.com'] as const;
+const CRYPTO_KLINE_SYMBOL_REGEX = /^[A-Z0-9]{2,12}$/;
+const BATCH_SYMBOL_REGEX = /^[A-Z0-9._^-]{1,20}$/;
 
 // ============================================================================
 // TWELVE DATA ENDPOINT WEIGHT ALLOWLIST (§12.3 & §12.4)
@@ -403,6 +409,164 @@ export class MarketDataService {
     return task;
   }
 
+  /**
+   * Fetches daily OHLCV bars for up to 24 symbols with bounded concurrency.
+   * Symbols are strictly validated and normalized before querying external allowlisted providers.
+   */
+  async getDailyBarsBatch(
+    items: Array<{ symbol: string; currentLivePrice?: number; currency?: string }>,
+    options?: {
+      forceRefresh?: boolean;
+      userDisplayApproved?: boolean;
+    }
+  ): Promise<HoldingsChartBarsResponse> {
+    const deduped = new Map<string, { symbol: string; currentLivePrice?: number; currency?: string }>();
+    for (const item of items) {
+      const raw = String(item?.symbol || '').trim().toUpperCase();
+      if (!raw || !BATCH_SYMBOL_REGEX.test(raw)) continue;
+      const clean = normalizeStockTicker(raw) || raw;
+      if (!clean || !BATCH_SYMBOL_REGEX.test(clean) || deduped.has(clean)) continue;
+      deduped.set(clean, {
+        symbol: clean,
+        currentLivePrice:
+          item.currentLivePrice && Number.isFinite(item.currentLivePrice) && item.currentLivePrice > 0
+            ? item.currentLivePrice
+            : undefined,
+        currency: item.currency ? String(item.currency).trim().toUpperCase().slice(0, 6) : undefined,
+      });
+      if (deduped.size >= 24) break;
+    }
+
+    const queue = Array.from(deduped.values());
+    const barsBySymbol: Record<string, DailyOhlcvBar[]> = {};
+    const metaBySymbol: Record<string, HoldingsChartBarMeta> = {};
+
+    const workerCount = Math.min(5, Math.max(1, queue.length));
+    let cursor = 0;
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (cursor < queue.length) {
+        const current = queue[cursor++];
+        if (!current) break;
+        try {
+          const bars = await this.getDailyBarsForSymbol(current.symbol, {
+            forceRefresh: options?.forceRefresh,
+            currentLivePrice: current.currentLivePrice,
+            currency: current.currency,
+            userDisplayApproved: options?.userDisplayApproved,
+          });
+          barsBySymbol[current.symbol] = bars;
+          const last = bars[bars.length - 1];
+          const first = bars[0];
+          const provider = last?.provider || 'none';
+          const freshnessState: PriceFreshnessState =
+            provider === 'binance_klines'
+              ? 'LIVE'
+              : provider === 'twelve_data' || provider === 'yahoo_eod_cache' || provider === 'cached_eod'
+              ? 'EOD_CACHED'
+              : 'ESTIMATED';
+          metaBySymbol[current.symbol] = {
+            symbol: current.symbol,
+            provider,
+            barCount: bars.length,
+            latestDate: last?.date || null,
+            earliestDate: first?.date || null,
+            freshnessState,
+          };
+        } catch {
+          barsBySymbol[current.symbol] = [];
+          metaBySymbol[current.symbol] = {
+            symbol: current.symbol,
+            provider: 'none',
+            barCount: 0,
+            latestDate: null,
+            earliestDate: null,
+            freshnessState: 'ESTIMATED',
+          };
+        }
+      }
+    });
+
+    await Promise.all(workers);
+
+    return {
+      barsBySymbol,
+      metaBySymbol,
+      fetchedAt: new Date().toISOString(),
+    };
+  }
+
+  /**
+   * Fetches public 1D OHLCV candles from Binance Spot for cryptocurrency holdings using a strict HTTPS host allowlist.
+   */
+  private async fetchBinancePublicDailyKlines(symbol: string): Promise<DailyOhlcvBar[]> {
+    const clean = symbol.trim().toUpperCase().replace(/^LD/, '');
+    if (!CRYPTO_KLINE_SYMBOL_REGEX.test(clean)) return [];
+    if (classifyAssetClass({ ticker: clean }) === 'STABLECOIN') return [];
+
+    for (const quote of ['USDT', 'USDC'] as const) {
+      const pair = clean.endsWith(quote) ? clean : `${clean}${quote}`;
+      for (const host of BINANCE_PUBLIC_KLINES_HOSTS) {
+        try {
+          const url = new URL(`https://${host}/api/v3/klines`);
+          if (
+            url.protocol !== 'https:' ||
+            !(BINANCE_PUBLIC_KLINES_HOSTS as readonly string[]).includes(url.hostname)
+          ) {
+            continue;
+          }
+          url.searchParams.set('symbol', pair);
+          url.searchParams.set('interval', '1d');
+          url.searchParams.set('limit', '365');
+
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 4500);
+          const resp = await fetch(url.toString(), {
+            headers: { Accept: 'application/json' },
+            signal: controller.signal,
+          });
+          clearTimeout(timer);
+
+          if (!resp.ok) continue;
+          const rows: unknown = await resp.json();
+          if (!Array.isArray(rows) || rows.length < 10) continue;
+
+          const barsMap = new Map<string, DailyOhlcvBar>();
+          for (const entry of rows) {
+            if (!Array.isArray(entry) || entry.length < 6) continue;
+            const openTime = Number(entry[0]);
+            const o = Number(entry[1]);
+            const h = Number(entry[2]);
+            const l = Number(entry[3]);
+            const c = Number(entry[4]);
+            const v = Number(entry[5]) || 0;
+            if (!Number.isFinite(openTime) || !Number.isFinite(c) || c <= 0) continue;
+            const dt = new Date(openTime).toISOString().slice(0, 10);
+            const dec = c < 1 ? 6 : 4;
+            barsMap.set(dt, {
+              date: dt,
+              open: Number((Number.isFinite(o) && o > 0 ? o : c).toFixed(dec)),
+              high: Number((Number.isFinite(h) && h > 0 ? h : Math.max(o || c, c)).toFixed(dec)),
+              low: Number((Number.isFinite(l) && l > 0 ? l : Math.min(o || c, c)).toFixed(dec)),
+              close: Number(c.toFixed(dec)),
+              volume: Math.round(v),
+              currency: 'USD',
+              provider: 'binance_klines',
+              isAdjusted: true,
+            });
+          }
+
+          const sorted = Array.from(barsMap.values()).sort((a, b) => a.date.localeCompare(b.date));
+          if (sorted.length >= 10) {
+            return sorted;
+          }
+        } catch {
+          // Try next quote/host
+        }
+      }
+    }
+    return [];
+  }
+
   private async _loadOrFetchBarsInternal(
     symbol: string,
     todayStr: string,
@@ -450,18 +614,31 @@ export class MarketDataService {
       ? (new Date(todayStr).getTime() - new Date(latestBarDate).getTime()) / (1000 * 60 * 60 * 24)
       : 999;
 
+    const hasOnlyEstimated =
+      dbBars.length > 0 && dbBars.every((b) => b.provider === 'estimated_reference');
+    const isCryptoSymbol = classifyAssetClass({ ticker: symbol }) === 'CRYPTO';
+    const hasBinanceKlines =
+      dbBars.length > 0 && dbBars[dbBars.length - 1]?.provider === 'binance_klines';
+
     if (
-      dbBars.length >= 30 &&
+      dbBars.length >= 60 &&
+      !hasOnlyEstimated &&
+      !(isCryptoSymbol && !hasBinanceKlines) &&
       !options?.forceRefresh &&
-      (ageDays <= 1.5 || (isWeekend && ageDays <= 3.5))
+      (ageDays <= 1.5 || (!isCryptoSymbol && isWeekend && ageDays <= 3.5))
     ) {
       this.memoryBarsCache.set(symbol, { bars: dbBars, fetchedAtMs: Date.now() });
       return dbBars;
     }
 
-    // 2. Try Twelve Data `/time_series` if API key + display gate + budget allow
+    // 1b. For cryptocurrencies, prefer authentic Binance Spot 1D klines (0 Twelve Data credits)
     let fetchedBars: DailyOhlcvBar[] = [];
-    if (symbol !== 'MASI') {
+    if (isCryptoSymbol && symbol !== 'MASI') {
+      fetchedBars = await this.fetchBinancePublicDailyKlines(symbol);
+    }
+
+    // 2. Try Twelve Data `/time_series` if API key + display gate + budget allow
+    if (fetchedBars.length === 0 && symbol !== 'MASI') {
       const reservation = await this.tryReserveTwelveDataCredits(
         '/time_series',
         1,
@@ -522,14 +699,15 @@ export class MarketDataService {
       }
     }
 
-    // 3. Fallback to Yahoo Finance 6-month daily chart endpoint (0 Twelve Data credits)
+    // 3. Fallback to Yahoo Finance 1-year daily chart endpoint (0 Twelve Data credits)
     if (fetchedBars.length === 0 && symbol !== 'MASI') {
       try {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 5500);
+        const yahooSym = isCryptoSymbol && !symbol.includes('-') ? `${symbol}-USD` : symbol;
         const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
-          symbol
-        )}?interval=1d&range=6mo`;
+          yahooSym
+        )}?interval=1d&range=1y`;
         const resp = await fetch(url, {
           headers: {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
@@ -578,34 +756,38 @@ export class MarketDataService {
       }
     }
 
-    // 4. Persist newly fetched bars into PostgreSQL `market_data_daily_bars`
+    // 4. Persist newly fetched bars into PostgreSQL `market_data_daily_bars` in batched chunks
     if (fetchedBars.length > 0) {
       this.lastRefreshIso = new Date().toISOString();
       try {
-        for (const b of fetchedBars.slice(-90)) {
+        const toPersist = fetchedBars.slice(-260);
+        const chunkSize = 60;
+        for (let i = 0; i < toPersist.length; i += chunkSize) {
+          const chunk = toPersist.slice(i, i + chunkSize).map((b) => ({
+            symbol,
+            barDate: b.date,
+            open: String(b.open),
+            high: String(b.high),
+            low: String(b.low),
+            close: String(b.close),
+            volume: String(b.volume),
+            currency: b.currency,
+            provider: b.provider,
+            isAdjusted: true,
+          }));
+          if (chunk.length === 0) continue;
           await db
             .insert(marketDataDailyBars)
-            .values({
-              symbol,
-              barDate: b.date,
-              open: String(b.open),
-              high: String(b.high),
-              low: String(b.low),
-              close: String(b.close),
-              volume: String(b.volume),
-              currency: b.currency,
-              provider: b.provider,
-              isAdjusted: true,
-            })
+            .values(chunk)
             .onConflictDoUpdate({
               target: [marketDataDailyBars.symbol, marketDataDailyBars.barDate],
               set: {
-                open: String(b.open),
-                high: String(b.high),
-                low: String(b.low),
-                close: String(b.close),
-                volume: String(b.volume),
-                provider: b.provider,
+                open: sql`excluded.open`,
+                high: sql`excluded.high`,
+                low: sql`excluded.low`,
+                close: sql`excluded.close`,
+                volume: sql`excluded.volume`,
+                provider: sql`excluded.provider`,
                 fetchedAt: new Date(),
               },
             });

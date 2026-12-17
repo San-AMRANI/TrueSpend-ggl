@@ -31,6 +31,7 @@ import {
 } from './investments/formatters';
 import { StocksHeaderAndKpis } from './investments/StocksHeaderAndKpis';
 import { PortfolioOverviewView } from './investments/PortfolioOverviewView';
+import { HoldingsChartsGridView } from './investments/HoldingsChartsGridView';
 import { TradeHistoryView } from './investments/TradeHistoryView';
 import { WatchlistAndMarketsView } from './investments/WatchlistAndMarketsView';
 import { CapitalAndAccountsView } from './investments/CapitalAndAccountsView';
@@ -147,6 +148,7 @@ interface InvestmentsTabProps {
 
 const SUB_TABS: { id: StocksSubView; label: string }[] = [
   { id: 'overview', label: 'Overview' },
+  { id: 'charts', label: 'Charts & Report' },
   { id: 'history', label: 'Trade History' },
   { id: 'watchlist', label: 'Watchlist & Markets' },
   { id: 'capital', label: 'Capital & Accounts' },
@@ -338,6 +340,29 @@ export const InvestmentsTab: React.FC<InvestmentsTabProps> = ({
           onOpenFund={() => setTransferDraft({ direction: 'deposit' })}
           onNavigateSubView={setSubView}
           onOpenHelper={handleOpenHelper}
+        />
+      )}
+
+      {subView === 'charts' && (
+        <HoldingsChartsGridView
+          data={investmentsData}
+          displayCurrency={displayCurrency}
+          isPrivacyMode={isPrivacyMode}
+          onFetchBinanceHistory={onFetchBinanceHistory}
+          onInspectSymbol={setInspectSymbol}
+          onOpenOrder={(pos, action) =>
+            setOrderDraft({
+              action,
+              positionId: pos.id,
+              ticker: pos.ticker,
+              pricePerShare: pos.currentPriceNum || undefined,
+              walletId: pos.walletId || undefined,
+            })
+          }
+          onOpenHelper={handleOpenHelper}
+          onNavigateSubView={setSubView}
+          onAddPosition={() => setPositionDraft({ mode: 'create', isWatchlistOnly: false })}
+          onOpenFund={() => setTransferDraft({ direction: 'deposit' })}
         />
       )}
 

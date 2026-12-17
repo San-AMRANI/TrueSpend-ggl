@@ -3987,6 +3987,34 @@ export class InvestmentService {
     );
     return { status };
   }
+
+  async getChartBarsBatch(userId: string, symbols: string[], forceRefresh = false) {
+    const [settings, ownedPositions] = await Promise.all([
+      marketDataService.getUserInvestmentSettings(userId),
+      investmentRepository.findAllPositionsByUserId(userId),
+    ]);
+    const priceByTicker = new Map<string, { price: number; currency: string }>();
+    for (const p of ownedPositions) {
+      const clean = normalizeStockTicker(p.ticker) || String(p.ticker || '').trim().toUpperCase();
+      const price = Number(p.currentPrice);
+      if (clean && Number.isFinite(price) && price > 0) {
+        priceByTicker.set(clean, { price, currency: p.currency || 'USD' });
+      }
+    }
+    const items = symbols.slice(0, 24).map((raw) => {
+      const clean = normalizeStockTicker(raw) || raw.trim().toUpperCase();
+      const owned = priceByTicker.get(clean);
+      return {
+        symbol: clean,
+        currentLivePrice: owned?.price,
+        currency: owned?.currency,
+      };
+    });
+    return await marketDataService.getDailyBarsBatch(items, {
+      forceRefresh,
+      userDisplayApproved: settings.twelveDataDisplayApproved,
+    });
+  }
 }
 
 export const investmentService = new InvestmentService();

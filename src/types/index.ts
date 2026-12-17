@@ -1719,6 +1719,232 @@ export interface InvestmentsData {
   };
 }
 
+export type HoldingsChartPeriod = '1M' | '3M' | '6M' | 'YTD' | '1Y' | 'ALL';
+
+export type HoldingsChartMode = 'price' | 'pct_from_cost' | 'pct_change';
+
+export interface HoldingsChartOverlayConfig {
+  avgCost: boolean;
+  breakeven: boolean;
+  trades: boolean;
+  dividends: boolean;
+  planLevels: boolean;
+  runningCost: boolean;
+  sma20: boolean;
+  sma50: boolean;
+  bollinger: boolean;
+  volume: boolean;
+  rsi: boolean;
+  fitPlanLevels: boolean;
+}
+
+export interface HoldingsChartBarMeta {
+  symbol: string;
+  provider: string;
+  barCount: number;
+  latestDate: string | null;
+  earliestDate: string | null;
+  freshnessState: PriceFreshnessState;
+}
+
+export interface HoldingsChartBarsResponse {
+  barsBySymbol: Record<string, DailyOhlcvBar[]>;
+  metaBySymbol: Record<string, HoldingsChartBarMeta>;
+  fetchedAt: string;
+}
+
+export type SpexStockReportFocus = 'full' | 'risk' | 'binance' | 'capital';
+
+export type SpexStockReportMood = 'bullish' | 'steady' | 'cautious' | 'alert';
+
+export type SpexHoldingStance =
+  | 'Strong'
+  | 'Accumulate Zone'
+  | 'Hold & Watch'
+  | 'Trim Watch'
+  | 'Take Profit'
+  | 'Underwater'
+  | 'Needs Plan';
+
+export interface SpexHoldingVerdict {
+  ticker: string;
+  stance: SpexHoldingStance;
+  entryQuality: string;
+  keyLevel: string;
+  summary: string;
+  riskFlag?: string | null;
+}
+
+export interface SpexReportActionItem {
+  title: string;
+  detail: string;
+  priority: 'high' | 'medium' | 'low';
+  ticker?: string | null;
+  targetView?: 'inspect' | 'helpers' | 'capital' | 'history' | 'watchlist' | null;
+}
+
+export interface SpexStockReportAiNarrative {
+  headline: string;
+  mood: SpexStockReportMood;
+  verdictLabel: string;
+  executiveSummary: string[];
+  strengths: string[];
+  risksAndLeaks: string[];
+  binanceAndExecutionAudit: string[];
+  p2pAndCapitalNote: string;
+  holdingVerdicts: SpexHoldingVerdict[];
+  nextActions: SpexReportActionItem[];
+  spexSignOff: string;
+}
+
+export interface SpexQuantitativeHoldingRow {
+  ticker: string;
+  companyName: string;
+  assetClass: 'STOCK' | 'CRYPTO' | 'STABLECOIN';
+  source: 'binance' | 'manual';
+  currency: string;
+  shares: number;
+  weightPct: number;
+  currentPrice: number;
+  avgCost: number | null;
+  avgCostSource: string;
+  breakevenPrice: number | null;
+  distToAvgCostPct: number | null;
+  distToBreakevenPct: number | null;
+  marketValueUsd: number;
+  marketValueMad: number;
+  unrealizedPnlUsd: number;
+  unrealizedPnlMad: number;
+  unrealizedPnlPct: number | null;
+  netPnlAfterFeesUsd: number | null;
+  realizedPnlUsd: number;
+  feesPaidUsd: number;
+  estimatedExitFeeUsd: number;
+  feeDragPercent: number;
+  change24hPct: number;
+  periodChangePct: number | null;
+  rsi14: number | null;
+  rsiState: string;
+  trendState: string;
+  sma20: number | null;
+  sma50: number | null;
+  annualizedVolPct: number | null;
+  maxDrawdownPct: number | null;
+  rangePositionPct: number | null;
+  buyCount: number;
+  sellCount: number;
+  avgBuyPrice: number | null;
+  avgSellPrice: number | null;
+  holdingDays: number | null;
+  openOrdersCount: number;
+  openOrdersSummary: string[];
+  targetBuy: number | null;
+  takeProfit: number | null;
+  stopLoss: number | null;
+  hasPlan: boolean;
+  dividendYieldPct: number;
+  annualDividendUsd: number;
+  walletSplitLabel: string;
+  unsettledUsd: number;
+  dataQuality: 'binance_klines' | 'eod_cached' | 'estimated' | 'none';
+  convictionThesis: string | null;
+}
+
+export interface SpexPortfolioQuantitativeBrief {
+  asOf: string;
+  usdToMad: number;
+  eurToMad: number;
+  totalLiveValueMad: number;
+  totalLiveValueUsd: number;
+  netCapitalContributedMad: number;
+  netCapitalContributedUsd: number;
+  netTotalReturnMad: number;
+  netTotalReturnUsd: number;
+  netTotalReturnPct: number;
+  p2pFxGapMad: number;
+  p2pFxGapUsd: number;
+  p2pFxGapPct: number;
+  stablecoinGapUsd: number;
+  tradingPnlExGapMad: number | null;
+  tradingPnlExGapUsd: number | null;
+  tradingPnlExGapPct: number | null;
+  unrealizedPnlMad: number;
+  unrealizedPnlUsd: number;
+  realizedPnlMad: number;
+  realizedPnlUsd: number;
+  totalFeesPaidMad: number;
+  totalFeesPaidUsd: number;
+  estimatedExitFeesUsd: number;
+  feeDragPctOfCapital: number;
+  dividendsCollectedMad: number;
+  annualDividendMad: number;
+  portfolioYieldPct: number;
+  investableCashMad: number;
+  investableCashPct: number;
+  stocksValueMad: number;
+  stocksWeightPct: number;
+  cryptoValueMad: number;
+  cryptoWeightPct: number;
+  holdingsCount: number;
+  watchlistCount: number;
+  top1Ticker: string | null;
+  top1WeightPct: number;
+  top3WeightPct: number;
+  hhiIndex: number;
+  concentrationLabel: 'Diversified' | 'Moderate' | 'Concentrated';
+  breadth: {
+    aboveCost: number;
+    belowCost: number;
+    atOrUnknownCost: number;
+    aboveSma50: number;
+    belowSma50: number;
+    rsiOverbought: number;
+    rsiOversold: number;
+    missingPlan: number;
+    estimatedBars: number;
+  };
+  bestPerformer: { ticker: string; pct: number; pnlUsd: number } | null;
+  worstPerformer: { ticker: string; pct: number; pnlUsd: number } | null;
+  binance: {
+    connected: boolean;
+    lastSyncedAt: string | null;
+    totalTradesCount: number;
+    buyCount: number;
+    sellCount: number;
+    buyVolumeUsd: number;
+    sellVolumeUsd: number;
+    openOrdersCount: number;
+    unsettledUsd: number;
+    unitemizedUsd: number;
+    corporateActionsCount: number;
+    assetDividendsCount: number;
+    p2pOrderCount: number;
+    spotUsd: number;
+    fundingUsd: number;
+    earnUsd: number;
+    stablecoinReserveUsd: number;
+    lockedUsd: number;
+    feedWarnings: string[];
+  };
+  holdings: SpexQuantitativeHoldingRow[];
+  dataCoverageNote: string;
+}
+
+export interface SpexStockReportResponse {
+  focus: SpexStockReportFocus;
+  period: HoldingsChartPeriod;
+  displayCurrency: 'MAD' | 'USD';
+  includeCrypto: boolean;
+  quantitative: SpexPortfolioQuantitativeBrief;
+  aiReport: SpexStockReportAiNarrative | null;
+  aiStatus: 'ready' | 'error' | 'unavailable';
+  aiError?: string | null;
+  generatedAt: string;
+  cached: boolean;
+  modelUsed: string;
+  fingerprint: string;
+}
+
 export type RetrospectiveLetterGrade = 'A+' | 'A' | 'A-' | 'B+' | 'B' | 'B-' | 'C+' | 'C' | 'D' | 'F';
 
 export interface CycleCategoryPerformance {

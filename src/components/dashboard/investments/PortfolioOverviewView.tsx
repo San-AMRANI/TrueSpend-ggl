@@ -18,6 +18,7 @@ import {
   ArrowUpDown,
   BarChart3,
   Briefcase,
+  LayoutGrid,
   Pencil,
   Plus,
   Search,
@@ -544,6 +545,15 @@ export const PortfolioOverviewView: React.FC<PortfolioOverviewViewProps> = ({
                 <option value="ticker">Ticker</option>
               </select>
             </div>
+
+            <button
+              type="button"
+              onClick={() => onNavigateSubView('charts')}
+              className="inline-flex items-center gap-1 h-8 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+            >
+              <LayoutGrid className="h-3.5 w-3.5" />
+              Chart Grid
+            </button>
 
             <button
               type="button"
