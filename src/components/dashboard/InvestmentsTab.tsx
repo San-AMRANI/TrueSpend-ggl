@@ -5,6 +5,8 @@ import type {
   BinanceTradeHistoryPayload,
   DashboardTab,
   DividendEventRecord,
+  FundingChannel,
+  FundingReceivedAsset,
   InvestmentsData,
   StockCatalogItem,
   StockMarketType,
@@ -17,6 +19,7 @@ import { dashboardService } from '../../services/api/dashboardService';
 import { InstrumentDetailModal } from './InstrumentDetailModal';
 import {
   DisplayCurrency,
+  FundingReceiptModalDraft,
   HelperPrefill,
   OrderModalDraft,
   PositionModalDraft,
@@ -35,6 +38,7 @@ import { TradingHelpersView } from './investments/TradingHelpersView';
 import { AnalyticsAndJournalView } from './investments/AnalyticsAndJournalView';
 import {
   DividendEventModal,
+  FundingReceiptModal,
   NewBrokerageModal,
   OrderModal,
   PositionModal,
@@ -109,6 +113,13 @@ interface InvestmentsTabProps {
     investmentWalletId?: string;
     amountMad: number;
     notes?: string;
+    channel?: FundingChannel;
+    receivedAmount?: number;
+    receivedAsset?: FundingReceivedAsset;
+    spotUsdToMad?: number;
+    feeAmount?: number;
+    externalOrderId?: string;
+    receiptNotes?: string;
   }) => Promise<any>;
   onFetchBinanceTrades?: (params: {
     symbol: string;
@@ -172,6 +183,7 @@ export const InvestmentsTab: React.FC<InvestmentsTabProps> = ({
   const [positionDraft, setPositionDraft] = useState<PositionModalDraft | null>(null);
   const [orderDraft, setOrderDraft] = useState<OrderModalDraft | null>(null);
   const [transferDraft, setTransferDraft] = useState<TransferModalDraft | null>(null);
+  const [receiptDraft, setReceiptDraft] = useState<FundingReceiptModalDraft | null>(null);
   const [reconcileDraft, setReconcileDraft] = useState<ReconcileModalDraft | null>(null);
   const [showNewBrokerage, setShowNewBrokerage] = useState(false);
   const [showDividendModal, setShowDividendModal] = useState(false);
@@ -408,6 +420,7 @@ export const InvestmentsTab: React.FC<InvestmentsTabProps> = ({
               : undefined
           }
           onInspectSymbol={setInspectSymbol}
+          onEditFundingReceipt={(flow) => setReceiptDraft({ flow })}
           onOpenHistory={() => setSubView('history')}
         />
       )}
@@ -517,6 +530,8 @@ export const InvestmentsTab: React.FC<InvestmentsTabProps> = ({
           draft={transferDraft}
           wallets={wallets}
           safeToSpendMad={safeToSpendMad}
+          usdToMad={usdToMad}
+          eurToMad={investmentsData.rates?.EUR_TO_MAD}
           onClose={() => setTransferDraft(null)}
           onSubmit={async (payload) => {
             if (onLogWalletCapitalTransfer) {
@@ -534,6 +549,26 @@ export const InvestmentsTab: React.FC<InvestmentsTabProps> = ({
                 ? 'Capital deposited to investment account.'
                 : 'Capital withdrawn to bank wallet.'
             );
+          }}
+        />
+      )}
+
+      {receiptDraft && (
+        <FundingReceiptModal
+          draft={receiptDraft}
+          usdToMad={usdToMad}
+          eurToMad={investmentsData.rates?.EUR_TO_MAD}
+          unmatchedP2pOrders={investmentsData.fundingConversion?.unmatchedP2pOrders}
+          onClose={() => setReceiptDraft(null)}
+          onSave={async (transactionId, payload) => {
+            await dashboardService.upsertFundingReceipt(transactionId, payload);
+            await refreshAfterMutation();
+            emitStocksToast('P2P conversion receipt saved.');
+          }}
+          onClear={async (transactionId) => {
+            await dashboardService.deleteFundingReceipt(transactionId);
+            await refreshAfterMutation();
+            emitStocksToast('P2P receipt cleared.');
           }}
         />
       )}

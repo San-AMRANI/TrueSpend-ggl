@@ -34,6 +34,7 @@ import {
   maskIfPrivate,
   signedTextClass,
 } from './formatters';
+import { StockLogo, formatAssetPrimaryLabel } from './StockLogo';
 
 interface TradeHistoryViewProps {
   data: InvestmentsData;
@@ -124,6 +125,7 @@ export const TradeHistoryView: React.FC<TradeHistoryViewProps> = ({
   const binanceConnected = Boolean(data.binance?.connected);
   const binanceSyncing = Boolean(data.binance?.isSyncing);
 
+  const moneyDec = displayCurrency === 'USD' ? 2 : 0;
   const fmt = (mad: number, dec = 2) =>
     maskIfPrivate(formatDisplay(mad, displayCurrency, usdToMad, dec), isPrivacyMode);
   const fmtSigned = (mad: number, dec = 2) =>
@@ -221,6 +223,20 @@ export const TradeHistoryView: React.FC<TradeHistoryViewProps> = ({
     }
     return map;
   }, [data.binance?.balances]);
+
+  const companyNameByTicker = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const c of data.catalog || []) {
+      if (c.ticker && c.companyName) map.set(c.ticker.toUpperCase(), c.companyName);
+    }
+    for (const b of data.binance?.balances || []) {
+      if (b.asset && b.assetName) map.set(b.asset.toUpperCase(), b.assetName);
+    }
+    for (const p of [...(data.watchlistPositions || []), ...(data.positions || [])]) {
+      if (p.ticker && p.companyName) map.set(p.ticker.toUpperCase(), p.companyName);
+    }
+    return map;
+  }, [data.catalog, data.binance?.balances, data.watchlistPositions, data.positions]);
 
   const stockTickerSet = useMemo(() => {
     const set = new Set<string>();
@@ -382,12 +398,12 @@ export const TradeHistoryView: React.FC<TradeHistoryViewProps> = ({
         {[
           { label: 'Executions', value: String(summary.totalCount), sub: `${days}D window` },
           { label: 'Stock Trades', value: String(summary.stockCount), sub: assetFocus === 'stocks' ? 'Stocks focus' : 'In selection' },
-          { label: 'Buy Volume', value: fmt(summary.buyVolumeMad, 0) },
-          { label: 'Sell Volume', value: fmt(summary.sellVolumeMad, 0) },
+          { label: 'Buy Volume', value: fmt(summary.buyVolumeMad, moneyDec) },
+          { label: 'Sell Volume', value: fmt(summary.sellVolumeMad, moneyDec) },
           { label: 'Recorded Fees', value: fmt(summary.totalFeesMad, 2) },
           {
             label: 'Realized P&L',
-            value: fmtSigned(summary.realizedPnlMad, 0),
+            value: fmtSigned(summary.realizedPnlMad, moneyDec),
             tone: signedTextClass(summary.realizedPnlMad),
             sub:
               summary.unknownBasisSellCount > 0
@@ -679,18 +695,31 @@ export const TradeHistoryView: React.FC<TradeHistoryViewProps> = ({
                           )}
                         </td>
                         <td className="py-2.5 px-2 whitespace-nowrap">
-                          <button
-                            type="button"
-                            onClick={() => onInspectSymbol(row.ticker)}
-                            className="font-semibold text-slate-900 dark:text-slate-100 hover:text-indigo-600 dark:hover:text-indigo-400"
-                          >
-                            {row.ticker}
-                          </button>
-                          {showRaw && (
-                            <div className="text-[10px] text-slate-400 dark:text-slate-500">
-                              {row.rawSymbol}
-                            </div>
-                          )}
+                          {(() => {
+                            const cname = companyNameByTicker.get(row.ticker.toUpperCase());
+                            const lbl = formatAssetPrimaryLabel(cname, row.ticker);
+                            return (
+                              <button
+                                type="button"
+                                onClick={() => onInspectSymbol(row.ticker)}
+                                className="flex items-center gap-2 text-left group min-w-0"
+                              >
+                                <StockLogo symbol={row.ticker} companyName={cname} size="sm" />
+                                <div className="min-w-0">
+                                  <div className="font-semibold text-slate-900 dark:text-slate-100 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 truncate max-w-[150px]">
+                                    {lbl.primary}
+                                  </div>
+                                  {(lbl.secondary || showRaw) && (
+                                    <div className="text-[10px] text-slate-400 dark:text-slate-500 leading-tight">
+                                      {lbl.secondary || ''}
+                                      {lbl.secondary && showRaw ? ' · ' : ''}
+                                      {showRaw ? row.rawSymbol : ''}
+                                    </div>
+                                  )}
+                                </div>
+                              </button>
+                            );
+                          })()}
                         </td>
                         <td className="py-2.5 px-2 text-slate-600 dark:text-slate-300 whitespace-nowrap">
                           <div>{row.sourceLabel}</div>
@@ -841,18 +870,31 @@ export const TradeHistoryView: React.FC<TradeHistoryViewProps> = ({
                           {formatShortDateTime(ord.createdAt)}
                         </td>
                         <td className="py-2.5 px-2.5 whitespace-nowrap">
-                          <button
-                            type="button"
-                            onClick={() => onInspectSymbol(ord.symbol)}
-                            className="font-semibold text-slate-900 dark:text-slate-100 hover:text-indigo-600 dark:hover:text-indigo-400"
-                          >
-                            {ord.symbol}
-                          </button>
-                          {ord.rawSymbol && ord.rawSymbol !== ord.symbol && (
-                            <span className="ml-1.5 text-[11px] text-slate-400">
-                              {ord.rawSymbol}
-                            </span>
-                          )}
+                          {(() => {
+                            const cname = companyNameByTicker.get(ord.symbol.toUpperCase());
+                            const lbl = formatAssetPrimaryLabel(cname, ord.symbol);
+                            return (
+                              <button
+                                type="button"
+                                onClick={() => onInspectSymbol(ord.symbol)}
+                                className="flex items-center gap-2 text-left group min-w-0"
+                              >
+                                <StockLogo symbol={ord.symbol} companyName={cname} size="sm" />
+                                <div className="min-w-0">
+                                  <div className="font-semibold text-slate-900 dark:text-slate-100 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 truncate max-w-[150px]">
+                                    {lbl.primary}
+                                  </div>
+                                  {(lbl.secondary || (ord.rawSymbol && ord.rawSymbol !== ord.symbol)) && (
+                                    <div className="text-[10px] text-slate-400 leading-tight">
+                                      {lbl.secondary || ''}
+                                      {lbl.secondary && ord.rawSymbol && ord.rawSymbol !== ord.symbol ? ' · ' : ''}
+                                      {ord.rawSymbol && ord.rawSymbol !== ord.symbol ? ord.rawSymbol : ''}
+                                    </div>
+                                  )}
+                                </div>
+                              </button>
+                            );
+                          })()}
                         </td>
                         <td className="py-2.5 px-2.5 text-slate-600 dark:text-slate-300 whitespace-nowrap">
                           {ord.orderType}
@@ -925,13 +967,29 @@ export const TradeHistoryView: React.FC<TradeHistoryViewProps> = ({
                       {formatShortDate(a.dateIso)}
                     </td>
                     <td className="py-2.5 px-3 whitespace-nowrap">
-                      <button
-                        type="button"
-                        onClick={() => onInspectSymbol(a.ticker)}
-                        className="font-semibold text-slate-900 dark:text-slate-100 hover:text-indigo-600 dark:hover:text-indigo-400"
-                      >
-                        {a.ticker}
-                      </button>
+                      {(() => {
+                        const cname = companyNameByTicker.get(a.ticker.toUpperCase());
+                        const lbl = formatAssetPrimaryLabel(cname, a.ticker);
+                        return (
+                          <button
+                            type="button"
+                            onClick={() => onInspectSymbol(a.ticker)}
+                            className="flex items-center gap-2 text-left group min-w-0"
+                          >
+                            <StockLogo symbol={a.ticker} companyName={cname} size="sm" />
+                            <div className="min-w-0">
+                              <div className="font-semibold text-slate-900 dark:text-slate-100 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 truncate max-w-[150px]">
+                                {lbl.primary}
+                              </div>
+                              {lbl.secondary && (
+                                <div className="text-[10px] text-slate-400 leading-tight">
+                                  {lbl.secondary}
+                                </div>
+                              )}
+                            </div>
+                          </button>
+                        );
+                      })()}
                     </td>
                     <td className="py-2.5 px-3 font-medium text-slate-800 dark:text-slate-200 whitespace-nowrap">
                       {a.eventLabel}

@@ -806,6 +806,33 @@ const CORE_DDL_STATEMENTS: Array<{ sql: string; optional?: boolean; label: strin
       "updated_at" timestamp NOT NULL DEFAULT now()
     )`,
   },
+  {
+    label: 'table investment_funding_receipts',
+    sql: `CREATE TABLE IF NOT EXISTS "investment_funding_receipts" (
+      "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      "user_id" uuid NOT NULL REFERENCES "users"("id") ON DELETE CASCADE,
+      "transaction_id" uuid NOT NULL REFERENCES "transactions"("id") ON DELETE CASCADE,
+      "channel" text NOT NULL DEFAULT 'P2P',
+      "received_amount" numeric NOT NULL,
+      "received_asset" text NOT NULL DEFAULT 'USDT',
+      "effective_rate_mad" numeric,
+      "spot_usd_to_mad" numeric,
+      "fee_amount" numeric DEFAULT 0,
+      "fee_asset" text,
+      "external_order_id" text,
+      "notes" text,
+      "created_at" timestamp NOT NULL DEFAULT now(),
+      "updated_at" timestamp NOT NULL DEFAULT now()
+    )`,
+  },
+  {
+    label: 'idx investment_funding_receipts_user_tx_unique',
+    sql: `CREATE UNIQUE INDEX IF NOT EXISTS "investment_funding_receipts_user_tx_unique" ON "investment_funding_receipts"("user_id", "transaction_id")`,
+  },
+  {
+    label: 'idx investment_funding_receipts_user_id_idx',
+    sql: `CREATE INDEX IF NOT EXISTS "investment_funding_receipts_user_id_idx" ON "investment_funding_receipts"("user_id")`,
+  },
 
   // Security, Auth Sessions, Invitations, Templates, Email Outbox
   {
@@ -1446,7 +1473,7 @@ const CORE_DDL_STATEMENTS: Array<{ sql: string; optional?: boolean; label: strin
   },
 ];
 
-const CURRENT_SCHEMA_VERSION = 2026120801;
+const CURRENT_SCHEMA_VERSION = 2026121601;
 
 export async function ensureDatabaseSchema(): Promise<void> {
   if (!global._schemaReadyPromise) {

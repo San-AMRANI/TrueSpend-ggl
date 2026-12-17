@@ -1,5 +1,12 @@
 import { db } from '../../src/db/index.js';
-import { stockPositions, stockOrders, wallets, portfolioDailySnapshots } from '../../src/db/schema.js';
+import {
+  stockPositions,
+  stockOrders,
+  wallets,
+  portfolioDailySnapshots,
+  investmentFundingReceipts,
+  transactions,
+} from '../../src/db/schema.js';
 import { eq, desc, asc, and, sql } from 'drizzle-orm';
 import { resolveStockSectorCategory } from '../../src/lib/stockCategories.js';
 
@@ -233,6 +240,89 @@ export class InvestmentRepository {
     } catch {
       return [];
     }
+  }
+
+  async findTransactionOwnedByUser(transactionId: string, userId: string) {
+    const rows = await db
+      .select()
+      .from(transactions)
+      .where(and(eq(transactions.id, transactionId), eq(transactions.userId, userId)))
+      .limit(1);
+    return rows[0] || null;
+  }
+
+  async findFundingReceiptsByUserId(userId: string) {
+    try {
+      return await db
+        .select()
+        .from(investmentFundingReceipts)
+        .where(eq(investmentFundingReceipts.userId, userId))
+        .orderBy(desc(investmentFundingReceipts.updatedAt));
+    } catch {
+      return [];
+    }
+  }
+
+  async upsertFundingReceipt(data: {
+    userId: string;
+    transactionId: string;
+    channel: string;
+    receivedAmount: string;
+    receivedAsset: string;
+    effectiveRateMad?: string | null;
+    spotUsdToMad?: string | null;
+    feeAmount?: string | null;
+    feeAsset?: string | null;
+    externalOrderId?: string | null;
+    notes?: string | null;
+  }) {
+    const now = new Date();
+    const rows = await db
+      .insert(investmentFundingReceipts)
+      .values({
+        userId: data.userId,
+        transactionId: data.transactionId,
+        channel: data.channel,
+        receivedAmount: data.receivedAmount,
+        receivedAsset: data.receivedAsset,
+        effectiveRateMad: data.effectiveRateMad ?? null,
+        spotUsdToMad: data.spotUsdToMad ?? null,
+        feeAmount: data.feeAmount ?? '0',
+        feeAsset: data.feeAsset ?? null,
+        externalOrderId: data.externalOrderId ?? null,
+        notes: data.notes ?? null,
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: [investmentFundingReceipts.userId, investmentFundingReceipts.transactionId],
+        set: {
+          channel: data.channel,
+          receivedAmount: data.receivedAmount,
+          receivedAsset: data.receivedAsset,
+          effectiveRateMad: data.effectiveRateMad ?? null,
+          spotUsdToMad: data.spotUsdToMad ?? null,
+          feeAmount: data.feeAmount ?? '0',
+          feeAsset: data.feeAsset ?? null,
+          externalOrderId: data.externalOrderId ?? null,
+          notes: data.notes ?? null,
+          updatedAt: now,
+        },
+      })
+      .returning();
+    return rows[0];
+  }
+
+  async deleteFundingReceiptByTransactionId(transactionId: string, userId: string) {
+    const deleted = await db
+      .delete(investmentFundingReceipts)
+      .where(
+        and(
+          eq(investmentFundingReceipts.userId, userId),
+          eq(investmentFundingReceipts.transactionId, transactionId)
+        )
+      )
+      .returning({ id: investmentFundingReceipts.id });
+    return deleted.length > 0;
   }
 }
 

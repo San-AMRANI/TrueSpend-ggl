@@ -6,8 +6,10 @@ import type {
   BinanceCorporateActionRecord,
   BinanceEquityOrderRecord,
   BinanceFeedStatus,
+  BinanceP2pOrderRecord,
   BinancePersonalTrade,
   BinanceSpotAssetBalance,
+  BinanceStableConversionRecord,
   BinanceSymbolTradeSummary,
   BinanceTradeHistoryPayload,
   BinanceUnsettledBalance,
@@ -36,6 +38,11 @@ import {
   reconcileBinanceWallets,
   type RawNormalizedFill,
 } from '../../src/lib/binancePortfolioEngine.js';
+import {
+  extractBinanceC2cRows,
+  parseBinanceC2cOrderRow,
+  parseStablecoinConvertRow,
+} from '../../src/lib/p2pFundingEngine.js';
 
 /**
  * Official Binance Spot REST API base endpoints.
@@ -77,7 +84,8 @@ type AllowedSignedEndpoint =
   | '/sapi/v1/equity/order/open-orders'
   | '/sapi/v1/equity/unsettled-balance'
   | '/sapi/v1/equity/corp-action/history'
-  | '/sapi/v1/equity/tokenized/history';
+  | '/sapi/v1/equity/tokenized/history'
+  | '/sapi/v1/c2c/orderMatch/listUserOrderHistory';
 
 type AllowedMarketDataEndpoint =
   | '/sapi/v1/equity/market/quote'
@@ -103,6 +111,7 @@ const ALLOWED_SIGNED_ENDPOINTS = new Set<AllowedSignedEndpoint>([
   '/sapi/v1/equity/unsettled-balance',
   '/sapi/v1/equity/corp-action/history',
   '/sapi/v1/equity/tokenized/history',
+  '/sapi/v1/c2c/orderMatch/listUserOrderHistory',
 ]);
 
 const ALLOWED_MARKET_DATA_ENDPOINTS = new Set<AllowedMarketDataEndpoint>([
@@ -1070,9 +1079,14 @@ export class BinanceService {
     resolvePriceUsd: (asset: string) => number,
     eurToUsd: number,
     maxChunks = 3
-  ): Promise<{ data: RawNormalizedFill[]; feedStatus: BinanceFeedStatus }> {
+  ): Promise<{
+    data: RawNormalizedFill[];
+    stablecoinConversions: BinanceStableConversionRecord[];
+    feedStatus: BinanceFeedStatus;
+  }> {
     const windows = buildChunkedTimeWindows(startMs, endMs, 29 * 24 * 60 * 60 * 1000, maxChunks);
     const collected: RawNormalizedFill[] = [];
+    const stableMap = new Map<string, BinanceStableConversionRecord>();
     let hadError = false;
     let firstErr: any = null;
 
@@ -1087,6 +1101,10 @@ export class BinanceService {
         for (const c of list) {
           const parsed = parseConvertTradeRow(c, resolvePriceUsd, eurToUsd);
           if (parsed) collected.push(parsed);
+          const stableConv = parseStablecoinConvertRow(c, eurToUsd);
+          if (stableConv && !stableMap.has(stableConv.orderId)) {
+            stableMap.set(stableConv.orderId, stableConv);
+          }
         }
       } catch (err) {
         hadError = true;
@@ -1096,21 +1114,104 @@ export class BinanceService {
     }
 
     const deduped = dedupeNormalizedFills(collected);
-    if (hadError && deduped.length === 0) {
+    const stablecoinConversions = Array.from(stableMap.values()).sort(
+      (a, b) => b.createTime - a.createTime
+    );
+    if (hadError && deduped.length === 0 && stablecoinConversions.length === 0) {
       const cls = this.classifyFeedError(firstErr);
       return {
         data: [],
+        stablecoinConversions: [],
         feedStatus: { feed: 'convert', label: 'Convert history', status: cls.status, note: cls.note },
       };
     }
     return {
       data: deduped,
+      stablecoinConversions,
       feedStatus: {
         feed: 'convert',
         label: 'Convert history',
         status: hadError ? 'partial' : 'ok',
         count: deduped.length,
         note: hadError ? 'Partial Convert history fetched.' : undefined,
+      },
+    };
+  }
+
+  /**
+   * Read-only Binance C2C/P2P completed order history (BUY & SELL) across 29-day chunks (max ~6 months).
+   */
+  private async getP2pOrderHistory(
+    startMs: number,
+    endMs: number,
+    maxChunks = 6
+  ): Promise<{ data: BinanceP2pOrderRecord[]; feedStatus: BinanceFeedStatus }> {
+    // Binance C2C API restricts queries to the past 6 months (~180 days) and 30-day windows
+    const sixMonthsAgo = endMs - 179 * 24 * 60 * 60 * 1000;
+    const clampedStart = Math.max(startMs, sixMonthsAgo);
+    const windows = buildChunkedTimeWindows(clampedStart, endMs, 29 * 24 * 60 * 60 * 1000, maxChunks);
+    const byOrderNum = new Map<string, BinanceP2pOrderRecord>();
+    let hadError = false;
+    let firstErr: any = null;
+    let abortedUnauthorized = false;
+
+    for (const tradeType of ['BUY', 'SELL'] as const) {
+      if (abortedUnauthorized) break;
+      for (const w of windows) {
+        let windowFailed = false;
+        for (let page = 1; page <= 3; page += 1) {
+          try {
+            const res = await this.signedGet<any>('/sapi/v1/c2c/orderMatch/listUserOrderHistory', {
+              tradeType,
+              startTimestamp: w.startTime,
+              endTimestamp: w.endTime,
+              page,
+              rows: 100,
+            });
+            const rows = extractBinanceC2cRows(res);
+            for (const rawRow of rows) {
+              const parsed = parseBinanceC2cOrderRow(rawRow);
+              if (parsed && !byOrderNum.has(parsed.orderNumber)) {
+                byOrderNum.set(parsed.orderNumber, parsed);
+              }
+            }
+            if (rows.length < 100) break;
+          } catch (err: any) {
+            hadError = true;
+            windowFailed = true;
+            if (!firstErr) firstErr = err;
+            const cls = this.classifyFeedError(err);
+            if (cls.status === 'unavailable' && byOrderNum.size === 0) {
+              abortedUnauthorized = true;
+            }
+            break;
+          }
+        }
+        if (windowFailed) break;
+      }
+    }
+
+    const data = Array.from(byOrderNum.values()).sort((a, b) => b.createTime - a.createTime);
+    if (hadError && data.length === 0) {
+      const cls = this.classifyFeedError(firstErr);
+      return {
+        data: [],
+        feedStatus: {
+          feed: 'p2p_orders',
+          label: 'P2P order history',
+          status: cls.status,
+          note: cls.note,
+        },
+      };
+    }
+    return {
+      data,
+      feedStatus: {
+        feed: 'p2p_orders',
+        label: 'P2P order history',
+        status: hadError ? 'partial' : 'ok',
+        count: data.length,
+        note: hadError ? 'Partial P2P history fetched.' : undefined,
       },
     };
   }
@@ -2289,6 +2390,7 @@ export class BinanceService {
         unsettledRes,
         corpActionsRes,
         convertRes,
+        p2pOrdersRes,
         spotResults,
       ] = await Promise.all([
         this.getEquityTradeHistory(ninetyDaysAgo, syncStartMs, resolveAnyPriceUsd, undefined, 4),
@@ -2297,6 +2399,7 @@ export class BinanceService {
         this.getUnsettledEquityBalances(rates.USD_TO_MAD),
         this.getEquityCorporateActions(rates.USD_TO_MAD, resolveAnyPriceUsd, 4),
         this.getConvertTradeFlow(ninetyDaysAgo, syncStartMs, resolveAnyPriceUsd, eurToUsd, 3),
+        this.getP2pOrderHistory(syncStartMs - 179 * 24 * 60 * 60 * 1000, syncStartMs, 6),
         Promise.all(
           spotCandidateAssets.map(async (item) => {
             const norm = normalizeBinanceAssetSymbol(item.asset);
@@ -2320,6 +2423,7 @@ export class BinanceService {
       feedStatuses.push(
         { feed: 'spot_trades', label: 'Spot trades', status: 'ok', count: spotFills.length },
         convertRes.feedStatus,
+        p2pOrdersRes.feedStatus,
         equityTradesRes.feedStatus,
         equityOrdersRes.feedStatus,
         openEquityOrdersRes.feedStatus,
@@ -2740,6 +2844,8 @@ export class BinanceService {
         corporateActions,
         feedStatuses,
         assetDividends,
+        p2pOrders: p2pOrdersRes.data,
+        stablecoinConversions: convertRes.stablecoinConversions,
         recentTrades: allRecentTrades.slice(0, 150),
         symbolSummaries,
         availableSymbols,

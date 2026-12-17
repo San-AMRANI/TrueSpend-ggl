@@ -14,6 +14,7 @@ import {
   toNullableNumber,
   toneTextClass,
 } from './formatters';
+import { StockLogo, formatAssetPrimaryLabel } from './StockLogo';
 
 interface WatchlistAndMarketsViewProps {
   data: InvestmentsData;
@@ -169,6 +170,7 @@ export const WatchlistAndMarketsView: React.FC<WatchlistAndMarketsViewProps> = (
                 {watchlist.map((pos: StockPosition) => {
                   const signal = computeTradePlanSignal({ ...pos, isWatchlistOnly: true });
                   const targetNum = toNullableNumber(pos.targetPrice ?? pos.targetPriceNum);
+                  const label = formatAssetPrimaryLabel(pos.companyName, pos.ticker);
                   return (
                     <tr
                       key={pos.id}
@@ -178,13 +180,20 @@ export const WatchlistAndMarketsView: React.FC<WatchlistAndMarketsViewProps> = (
                         <button
                           type="button"
                           onClick={() => onInspectSymbol(pos.ticker)}
-                          className="text-left group"
+                          className="flex items-center gap-2.5 text-left group min-w-0"
                         >
-                          <div className="font-semibold text-slate-900 dark:text-slate-100 group-hover:text-indigo-600 dark:group-hover:text-indigo-400">
-                            {pos.ticker}
-                          </div>
-                          <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[180px]">
-                            {pos.companyName} · {pos.market}
+                          <StockLogo
+                            symbol={pos.rawHeldTicker || pos.ticker}
+                            companyName={pos.companyName}
+                            size="sm"
+                          />
+                          <div className="min-w-0">
+                            <div className="font-semibold text-slate-900 dark:text-slate-100 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 truncate max-w-[190px]">
+                              {label.primary}
+                            </div>
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[190px]">
+                              {label.secondary ? `${label.secondary} · ` : ''}{pos.market}
+                            </div>
                           </div>
                         </button>
                       </td>
@@ -362,6 +371,7 @@ export const WatchlistAndMarketsView: React.FC<WatchlistAndMarketsViewProps> = (
                   const key = item.ticker.toUpperCase();
                   const isHeld = heldSet.has(key);
                   const isWatched = watchSet.has(key);
+                  const label = formatAssetPrimaryLabel(item.companyName, item.ticker);
                   return (
                     <tr
                       key={`${item.ticker}-${item.market}`}
@@ -371,16 +381,16 @@ export const WatchlistAndMarketsView: React.FC<WatchlistAndMarketsViewProps> = (
                         <button
                           type="button"
                           onClick={() => onInspectSymbol(item.ticker)}
-                          className="text-left group"
+                          className="flex items-center gap-2.5 text-left group min-w-0"
                         >
-                          <div className="font-semibold text-slate-900 dark:text-slate-100 group-hover:text-indigo-600 dark:group-hover:text-indigo-400">
-                            {item.ticker}{' '}
-                            <span className="text-[11px] font-normal text-slate-400">
-                              · {item.market}
-                            </span>
-                          </div>
-                          <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[220px]">
-                            {item.companyName}
+                          <StockLogo symbol={item.ticker} companyName={item.companyName} size="sm" />
+                          <div className="min-w-0">
+                            <div className="font-semibold text-slate-900 dark:text-slate-100 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 truncate max-w-[220px]">
+                              {label.primary}
+                            </div>
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[220px]">
+                              {label.secondary ? `${label.secondary} · ` : ''}{item.market}
+                            </div>
                           </div>
                         </button>
                       </td>

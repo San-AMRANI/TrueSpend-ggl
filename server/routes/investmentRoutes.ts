@@ -36,6 +36,12 @@ router.post('/investments/binance/sync-wallet', requireFeature('binance.integrat
   investmentController.syncBinanceWallet(req as any, res)
 );
 router.post('/investments/wallet-transfer', (req, res) => investmentController.logWalletCapitalTransfer(req as any, res));
+router.put('/investments/funding-receipts/:transactionId', (req, res) =>
+  investmentController.upsertFundingReceipt(req as any, res)
+);
+router.delete('/investments/funding-receipts/:transactionId', (req, res) =>
+  investmentController.deleteFundingReceipt(req as any, res)
+);
 router.post('/investments/reconcile-wallet', (req, res) => investmentController.reconcileWallet(req as any, res));
 
 // Off-Exchange / Local Stock Positions Ledger

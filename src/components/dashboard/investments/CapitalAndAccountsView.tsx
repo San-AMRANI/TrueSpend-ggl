@@ -9,6 +9,7 @@ import {
   AlertTriangle,
 } from 'lucide-react';
 import type {
+  FundingReceivedAsset,
   InvestmentsData,
   InvestmentWalletSummary,
   WalletCapitalFlowEntry,
@@ -19,15 +20,19 @@ import {
   TransferModalDraft,
   costBasisSourceLabel,
   formatDisplay,
+  formatMad,
   formatQty,
   formatShortDate,
   formatSignedDisplay,
   formatSignedPct,
+  formatSignedUsdExact,
   formatUsd,
+  formatUsdExact,
   maskIfPrivate,
   priceSourceLabel,
   signedTextClass,
 } from './formatters';
+import { StockLogo, formatAssetPrimaryLabel } from './StockLogo';
 
 interface CapitalAndAccountsViewProps {
   data: InvestmentsData;
@@ -35,6 +40,7 @@ interface CapitalAndAccountsViewProps {
   isPrivacyMode: boolean;
   onOpenTransfer: (draft: TransferModalDraft) => void;
   onOpenReconcile: (draft: ReconcileModalDraft) => void;
+  onEditFundingReceipt?: (flow: WalletCapitalFlowEntry) => void;
   onOpenNewBrokerage: () => void;
   onSyncBinance?: (payload: {
     walletId?: string;
@@ -77,6 +83,7 @@ export const CapitalAndAccountsView: React.FC<CapitalAndAccountsViewProps> = ({
   isPrivacyMode,
   onOpenTransfer,
   onOpenReconcile,
+  onEditFundingReceipt,
   onOpenNewBrokerage,
   onSyncBinance,
   onInspectSymbol,
@@ -88,6 +95,8 @@ export const CapitalAndAccountsView: React.FC<CapitalAndAccountsViewProps> = ({
   const [syncingMode, setSyncingMode] = useState<string | null>(null);
 
   const usdToMad = data.rates?.USD_TO_MAD || 9.95;
+  const moneyDec = displayCurrency === 'USD' ? 2 : 0;
+  const madDec = (v: number) => (Math.abs(v % 1) > 0.004 ? 2 : 0);
   const fmt = (mad: number, dec = 2) =>
     maskIfPrivate(formatDisplay(mad, displayCurrency, usdToMad, dec), isPrivacyMode);
   const fmtSigned = (mad: number, dec = 2) =>
@@ -98,11 +107,91 @@ export const CapitalAndAccountsView: React.FC<CapitalAndAccountsViewProps> = ({
   const flows = data.walletCapitalFlows || [];
   const binance = data.binance;
   const bp = data.buyingPower;
+  const fc = data.fundingConversion;
 
   const filteredFlows = useMemo(() => {
     if (flowFilter === 'ALL') return flows;
     return flows.filter((f) => f.direction === flowFilter);
   }, [flows, flowFilter]);
+
+  const ledgerTotals = useMemo(() => {
+    let signedMad = 0;
+    let signedSpotUsd = 0;
+    let includedCount = 0;
+    let skippedInternalCount = 0;
+    let hasHistoricalSpot = false;
+    let signedMatchedUsd = 0;
+    let matchedCount = 0;
+    let eligibleCount = 0;
+    let totalGapUsd = 0;
+    let totalGapMad = 0;
+    let hasGap = false;
+    const matchedAssets = new Set<string>();
+    for (const f of filteredFlows) {
+      const isOut = f.direction === 'WITHDRAWAL_TO_BANK';
+      const isRecon = f.direction === 'RECONCILIATION_ADJUSTMENT';
+      const isReceiptEligible =
+        f.direction === 'DEPOSIT_TO_INVESTMENT' || f.direction === 'WITHDRAWAL_TO_BANK';
+      const skipInAll =
+        flowFilter === 'ALL' &&
+        (f.isExternal === false ||
+          f.direction === 'INTERNAL_INVESTMENT_TRANSFER' ||
+          f.direction === 'RECONCILIATION_ADJUSTMENT');
+      if (skipInAll) {
+        skippedInternalCount += 1;
+        continue;
+      }
+      includedCount += 1;
+      const rowSignedMad = isRecon ? f.amountMad : isOut ? -Math.abs(f.amountMad) : f.amountMad;
+      signedMad += rowSignedMad;
+      const hasReceipt =
+        isReceiptEligible &&
+        f.actualReceivedAmount !== null &&
+        f.actualReceivedAmount !== undefined;
+      const usesHistSpot = Boolean(
+        hasReceipt && f.spotRateUsed && Math.abs(f.spotRateUsed - usdToMad) > 0.005
+      );
+      if (usesHistSpot) hasHistoricalSpot = true;
+      const rowSpotUsd =
+        hasReceipt && f.spotExpectedUsd !== undefined
+          ? isOut
+            ? -f.spotExpectedUsd
+            : f.spotExpectedUsd
+          : rowSignedMad / usdToMad;
+      signedSpotUsd += rowSpotUsd;
+      if (isReceiptEligible) {
+        eligibleCount += 1;
+        if (f.actualReceivedUsd !== null && f.actualReceivedUsd !== undefined) {
+          matchedCount += 1;
+          signedMatchedUsd += isOut ? -f.actualReceivedUsd : f.actualReceivedUsd;
+          if (f.actualReceivedAsset) matchedAssets.add(f.actualReceivedAsset.toUpperCase());
+        }
+        if (f.fxGapUsd !== null && f.fxGapUsd !== undefined) {
+          totalGapUsd += f.fxGapUsd;
+          totalGapMad += f.fxGapMad ?? 0;
+          hasGap = true;
+        }
+      }
+    }
+    const matchedUnit =
+      matchedAssets.size === 1 && !matchedAssets.has('EUR')
+        ? Array.from(matchedAssets)[0]
+        : 'USD';
+    return {
+      signedMad,
+      signedSpotUsd,
+      includedCount,
+      skippedInternalCount,
+      hasHistoricalSpot,
+      signedMatchedUsd,
+      matchedCount,
+      eligibleCount,
+      matchedUnit,
+      totalGapUsd,
+      totalGapMad,
+      hasGap,
+    };
+  }, [filteredFlows, flowFilter, usdToMad]);
 
   const binanceCounts = useMemo(() => {
     const list = (binance?.connected ? binance.balances : []) || [];
@@ -233,38 +322,53 @@ export const CapitalAndAccountsView: React.FC<CapitalAndAccountsViewProps> = ({
                         <div className="text-[11px] text-slate-500 dark:text-slate-400">
                           {w.positionsCount} {w.positionsCount === 1 ? 'asset' : 'assets'}
                           {w.isBinanceConnected ? ' · Binance live linked' : ''}
-                          {Math.abs(gap) >= 1 && (
-                            <span className="ml-1.5 inline-flex items-center gap-0.5 text-amber-600 dark:text-amber-400 font-medium tabular-nums">
-                              <AlertTriangle className="h-3 w-3" />
-                              gap {fmtSigned(gap, 0)}
-                            </span>
-                          )}
+                          {Math.abs(gap) >= 1 && (() => {
+                            const explainedByP2p =
+                              w.isBinanceConnected &&
+                              Boolean(fc?.hasAnyTrackedReceipt) &&
+                              data.capitalReconciliation?.unexplainedCashGapMad !== undefined &&
+                              Math.abs(data.capitalReconciliation.unexplainedCashGapMad) <
+                                Math.abs(gap) - 0.5;
+                            return (
+                              <span
+                                className={`ml-1.5 inline-flex items-center gap-0.5 font-medium tabular-nums ${
+                                  explainedByP2p
+                                    ? 'text-slate-500 dark:text-slate-400'
+                                    : 'text-amber-600 dark:text-amber-400'
+                                }`}
+                              >
+                                {!explainedByP2p && <AlertTriangle className="h-3 w-3" />}
+                                gap {fmtSigned(gap, moneyDec)}
+                                {explainedByP2p ? ' (incl. P2P)' : ''}
+                              </span>
+                            );
+                          })()}
                         </div>
                       </td>
                       <td className="py-3 px-2.5 text-right tabular-nums whitespace-nowrap text-slate-600 dark:text-slate-400">
-                        {fmt(w.openingCapitalMad ?? 0, 0)}
+                        {fmt(w.openingCapitalMad ?? 0, moneyDec)}
                       </td>
                       <td className="py-3 px-2.5 text-right tabular-nums whitespace-nowrap text-slate-700 dark:text-slate-300">
-                        {fmt(w.depositsInMad ?? 0, 0)}
+                        {fmt(w.depositsInMad ?? 0, moneyDec)}
                       </td>
                       <td className="py-3 px-2.5 text-right tabular-nums whitespace-nowrap text-slate-700 dark:text-slate-300">
-                        {fmt(w.withdrawalsOutMad ?? 0, 0)}
+                        {fmt(w.withdrawalsOutMad ?? 0, moneyDec)}
                       </td>
                       <td className="py-3 px-2.5 text-right tabular-nums whitespace-nowrap text-slate-900 dark:text-slate-100">
-                        {fmt(w.uninvestedCashMad, 0)}
+                        {fmt(w.uninvestedCashMad, moneyDec)}
                       </td>
                       <td className="py-3 px-2.5 text-right tabular-nums whitespace-nowrap text-slate-900 dark:text-slate-100">
-                        <div>{fmt(equities, 0)}</div>
+                        <div>{fmt(equities, moneyDec)}</div>
                         {crypto > 0.5 && (
-                          <div className="text-[11px] text-slate-400">+{fmt(crypto, 0)} other</div>
+                          <div className="text-[11px] text-slate-400">+{fmt(crypto, moneyDec)} other</div>
                         )}
                       </td>
                       <td className="py-3 px-2.5 text-right tabular-nums whitespace-nowrap font-semibold text-slate-900 dark:text-slate-100">
-                        {fmt(w.liveValuationMad ?? w.totalAccountValueMad, 0)}
+                        {fmt(w.liveValuationMad ?? w.totalAccountValueMad, moneyDec)}
                       </td>
                       <td className="py-3 px-2.5 text-right tabular-nums whitespace-nowrap">
                         <div className={`font-medium ${signedTextClass(pnl)}`}>
-                          {fmtSigned(pnl, 0)}
+                          {fmtSigned(pnl, moneyDec)}
                         </div>
                         <div className={`text-[11px] ${signedTextClass(pnl)}`}>
                           {isPrivacyMode ? '••%' : formatSignedPct(pnlPct)}
@@ -339,11 +443,11 @@ export const CapitalAndAccountsView: React.FC<CapitalAndAccountsViewProps> = ({
                 )}
               </div>
               <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums mt-0.5">
-                Combined {fmt(binance.totalCombinedValueMad, 0)} (
+                Combined {fmt(binance.totalCombinedValueMad, moneyDec)} (
                 {isPrivacyMode ? '••••' : formatUsd(binance.totalCombinedValueUsd)}) · Stocks{' '}
-                {fmt(binance.stockEquityMad, 0)} · Cash{' '}
-                {fmt(binance.stablecoinReserveMad, 0)} · Crypto &amp; Earn{' '}
-                {fmt(binance.cryptoEquityMad, 0)}
+                {fmt(binance.stockEquityMad, moneyDec)} · Cash{' '}
+                {fmt(binance.stablecoinReserveMad, moneyDec)} · Crypto &amp; Earn{' '}
+                {fmt(binance.cryptoEquityMad, moneyDec)}
                 {binance.lastSyncedAt ? ` · Updated ${formatShortDate(binance.lastSyncedAt)}` : ''}
               </p>
             </div>
@@ -399,7 +503,7 @@ export const CapitalAndAccountsView: React.FC<CapitalAndAccountsViewProps> = ({
                     <span>
                       {w.walletName}{' '}
                       <span className="font-medium text-slate-800 dark:text-slate-200">
-                        {fmt(w.balanceMad, 0)}
+                        {fmt(w.balanceMad, moneyDec)}
                       </span>
                     </span>
                   </React.Fragment>
@@ -479,29 +583,33 @@ export const CapitalAndAccountsView: React.FC<CapitalAndAccountsViewProps> = ({
                     const walletStr =
                       walletParts.length > 0 ? walletParts.join(' · ') : b.walletType;
 
+                    const label = formatAssetPrimaryLabel(b.assetName, b.asset);
+
                     return (
                       <tr
                         key={`${b.asset}-${b.rawAsset || ''}-${b.walletType}`}
                         className="hover:bg-slate-50/60 dark:hover:bg-slate-800/30"
                       >
                         <td className="py-2 pl-4 pr-3">
-                          <div>
-                            <button
-                              type="button"
-                              onClick={() => onInspectSymbol(b.asset)}
-                              className="font-semibold text-slate-900 dark:text-slate-100 hover:text-indigo-600 dark:hover:text-indigo-400"
-                            >
-                              {b.asset}
-                            </button>
-                            {showRaw && (
-                              <span className="ml-1.5 text-[10px] text-slate-400 dark:text-slate-500">
-                                {b.rawAsset}
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[200px]">
-                            {b.assetName}
-                          </div>
+                          <button
+                            type="button"
+                            onClick={() => onInspectSymbol(b.asset)}
+                            className="flex items-center gap-2.5 text-left group min-w-0"
+                          >
+                            <StockLogo symbol={b.rawAsset || b.asset} companyName={b.assetName} size="sm" />
+                            <div className="min-w-0">
+                              <div className="font-semibold text-slate-900 dark:text-slate-100 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 truncate max-w-[190px]">
+                                {label.primary}
+                              </div>
+                              {(label.secondary || showRaw) && (
+                                <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[190px]">
+                                  {label.secondary || ''}
+                                  {label.secondary && showRaw ? ' · ' : ''}
+                                  {showRaw ? b.rawAsset : ''}
+                                </div>
+                              )}
+                            </div>
+                          </button>
                         </td>
                         <td className="py-2 px-3 text-slate-500 dark:text-slate-400 whitespace-nowrap">
                           {walletStr}
@@ -538,7 +646,7 @@ export const CapitalAndAccountsView: React.FC<CapitalAndAccountsViewProps> = ({
                           )}
                         </td>
                         <td className="py-2 px-3 text-right font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                          {b.priceUsd > 0 ? fmt(b.valueMad, 0) : '—'}
+                          {b.priceUsd > 0 ? fmt(b.valueMad, moneyDec) : '—'}
                         </td>
                         <td className="py-2 pl-3 pr-4 text-right whitespace-nowrap">
                           {b.isStablecoinOrFiat || b.unrealizedPnlMad === null ? (
@@ -546,7 +654,7 @@ export const CapitalAndAccountsView: React.FC<CapitalAndAccountsViewProps> = ({
                           ) : (
                             <>
                               <div className={`font-medium ${signedTextClass(b.unrealizedPnlMad)}`}>
-                                {fmtSigned(b.unrealizedPnlMad, 0)}
+                                {fmtSigned(b.unrealizedPnlMad, moneyDec)}
                               </div>
                               {b.unrealizedPnlPercent !== null && (
                                 <div
@@ -580,9 +688,12 @@ export const CapitalAndAccountsView: React.FC<CapitalAndAccountsViewProps> = ({
                 <div className="divide-y divide-slate-100 dark:divide-slate-800/60 tabular-nums">
                   {binance.unsettledBalances!.map((u) => (
                     <div key={u.asset} className="flex items-center justify-between py-1">
-                      <span className="text-slate-600 dark:text-slate-400">
-                        {u.asset} · {isPrivacyMode ? '••••' : formatQty(u.unsettledAmount)} pending
-                        settlement
+                      <span className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-400">
+                        <StockLogo symbol={u.asset} size="xs" />
+                        <span>
+                          {u.asset} · {isPrivacyMode ? '••••' : formatQty(u.unsettledAmount)} pending
+                          settlement
+                        </span>
                       </span>
                       <span className="font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
                         {fmt(u.unsettledMad, displayCurrency === 'USD' ? 2 : 0)}
@@ -619,7 +730,7 @@ export const CapitalAndAccountsView: React.FC<CapitalAndAccountsViewProps> = ({
                       </span>
                     </div>
                     <span className="font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap shrink-0">
-                      {fmt(u.valueMad, 0)} ({isPrivacyMode ? '••••' : formatUsd(u.valueUsd)})
+                      {fmt(u.valueMad, moneyDec)} ({isPrivacyMode ? '••••' : formatUsd(u.valueUsd)})
                     </span>
                   </div>
                 ))}
@@ -713,13 +824,13 @@ export const CapitalAndAccountsView: React.FC<CapitalAndAccountsViewProps> = ({
                         {b.walletName}
                       </td>
                       <td className="py-2.5 px-3 text-right text-slate-700 dark:text-slate-300">
-                        {fmt(b.depositedMad + b.directBuysMad, 0)}
+                        {fmt(b.depositedMad + b.directBuysMad, moneyDec)}
                       </td>
                       <td className="py-2.5 px-3 text-right text-slate-700 dark:text-slate-300">
-                        {fmt(b.withdrawnMad, 0)}
+                        {fmt(b.withdrawnMad, moneyDec)}
                       </td>
                       <td className="py-2.5 pl-3 pr-4 text-right font-semibold text-slate-900 dark:text-slate-100">
-                        {fmt(b.netContributedMad, 0)}
+                        {fmt(b.netContributedMad, moneyDec)}
                       </td>
                     </tr>
                   ))}
@@ -737,25 +848,25 @@ export const CapitalAndAccountsView: React.FC<CapitalAndAccountsViewProps> = ({
             <div className="flex justify-between py-2">
               <span className="text-slate-500 dark:text-slate-400">Live brokerage cash</span>
               <span className="font-medium text-slate-900 dark:text-slate-100">
-                {fmt(data.liveUninvestedCashMad ?? bp?.investmentWalletBalanceMad ?? 0, 0)}
+                {fmt(data.liveUninvestedCashMad ?? bp?.investmentWalletBalanceMad ?? 0, moneyDec)}
               </span>
             </div>
             <div className="flex justify-between py-2">
               <span className="text-slate-500 dark:text-slate-400">Safe-to-Spend (banks)</span>
               <span className="font-medium text-slate-900 dark:text-slate-100">
-                {fmt(bp?.safeToSpendMad ?? 0, 0)}
+                {fmt(bp?.safeToSpendMad ?? 0, moneyDec)}
               </span>
             </div>
             <div className="flex justify-between py-2">
               <span className="text-slate-500 dark:text-slate-400">Cycle investment budget</span>
               <span className="font-medium text-slate-900 dark:text-slate-100">
-                {fmt(bp?.monthlyInvestmentBudgetMad ?? 0, 0)}
+                {fmt(bp?.monthlyInvestmentBudgetMad ?? 0, moneyDec)}
               </span>
             </div>
             <div className="flex justify-between py-2">
               <span className="text-slate-500 dark:text-slate-400">Invested this cycle</span>
               <span className="font-medium text-slate-900 dark:text-slate-100">
-                {fmt(bp?.investedThisCycleMad ?? 0, 0)}
+                {fmt(bp?.investedThisCycleMad ?? 0, moneyDec)}
               </span>
             </div>
             <div className="flex justify-between py-2">
@@ -769,7 +880,7 @@ export const CapitalAndAccountsView: React.FC<CapitalAndAccountsViewProps> = ({
               >
                 {bp?.emergencyBufferIntact
                   ? 'Intact'
-                  : `Deficit ${fmt(bp?.emergencyDeficitMad ?? 0, 0)}`}
+                  : `Deficit ${fmt(bp?.emergencyDeficitMad ?? 0, moneyDec)}`}
               </span>
             </div>
           </div>
@@ -781,12 +892,319 @@ export const CapitalAndAccountsView: React.FC<CapitalAndAccountsViewProps> = ({
         </div>
       </div>
 
+      {/* P2P & FX Funding Reconciliation */}
+      {fc &&
+        (fc.totalDepositCount > 0 ||
+          fc.binanceP2pOrderCount > 0 ||
+          fc.stablecoinConversionCount > 0 ||
+          binance?.connected) && (
+          <div className="ts-card rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+            <div className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between px-4 py-3 border-b border-slate-200 dark:border-slate-800">
+              <div className="min-w-0">
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  P2P &amp; FX Funding Reconciliation
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                  {fc.matchedDepositCount}/{fc.totalDepositCount} deposits verified · Spot 1 USD ={' '}
+                  {fc.spotUsdToMad.toFixed(2)} MAD ·{' '}
+                  {fc.binanceP2pAvailable
+                    ? `${fc.binanceP2pOrderCount} Binance P2P ${
+                        fc.binanceP2pOrderCount === 1 ? 'order' : 'orders'
+                      } synced`
+                    : 'Record USDT receipts in the ledger below'}
+                </p>
+              </div>
+              {fc.unmatchedDepositCount > 0 && (
+                <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                  {fc.unmatchedDepositCount} using spot estimate (
+                  {maskIfPrivate(
+                    formatMad(fc.unmatchedDepositedMad, madDec(fc.unmatchedDepositedMad)),
+                    isPrivacyMode
+                  )}
+                  )
+                </span>
+              )}
+            </div>
+
+            <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-px bg-slate-100 dark:bg-slate-800/80 text-xs tabular-nums">
+              <div className="p-3.5 min-w-0 bg-white dark:bg-slate-900">
+                <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  Bank Paid (MAD)
+                </div>
+                <div className="mt-1 text-base font-semibold text-slate-900 dark:text-slate-100">
+                  {maskIfPrivate(
+                    formatMad(fc.totalBankDepositedMad, madDec(fc.totalBankDepositedMad)),
+                    isPrivacyMode
+                  )}
+                </div>
+                <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                  Spot equiv.{' '}
+                  {maskIfPrivate(formatUsdExact(fc.totalBankDepositedSpotUsd, 2), isPrivacyMode)}
+                </div>
+              </div>
+
+              <div className="p-3.5 min-w-0 bg-white dark:bg-slate-900">
+                <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  Actual Received
+                </div>
+                <div className="mt-1 text-base font-semibold text-slate-900 dark:text-slate-100">
+                  {fc.matchedDepositCount > 0
+                    ? maskIfPrivate(
+                        `${fc.matchedActualReceivedUsd.toLocaleString('en-US', {
+                          minimumFractionDigits: 2,
+                          maximumFractionDigits: 2,
+                        })} ${
+                          fc.primaryReceivedAsset &&
+                          fc.primaryReceivedAsset !== 'MIXED' &&
+                          fc.primaryReceivedAsset !== 'EUR'
+                            ? fc.primaryReceivedAsset
+                            : 'USD'
+                        }`,
+                        isPrivacyMode
+                      )
+                    : 'Not logged yet'}
+                </div>
+                <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                  {fc.matchedDepositCount > 0
+                    ? fc.unmatchedDepositCount > 0
+                      ? `on ${maskIfPrivate(
+                          formatMad(fc.matchedDepositedMad, madDec(fc.matchedDepositedMad)),
+                          isPrivacyMode
+                        )} · est. total ~${maskIfPrivate(
+                          formatUsdExact(fc.estimatedTotalReceivedUsd, 2),
+                          isPrivacyMode
+                        )}`
+                      : `on ${maskIfPrivate(
+                          formatMad(fc.matchedDepositedMad, madDec(fc.matchedDepositedMad)),
+                          isPrivacyMode
+                        )}`
+                    : 'Click Set P2P below'}
+                </div>
+              </div>
+
+              <div className="p-3.5 min-w-0 bg-white dark:bg-slate-900">
+                <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  Avg P2P Rate vs Spot
+                </div>
+                <div className="mt-1 text-base font-semibold text-slate-900 dark:text-slate-100">
+                  {fc.weightedEffectiveRateMadPerUsd !== null
+                    ? `${fc.weightedEffectiveRateMadPerUsd.toFixed(2)} MAD/$`
+                    : '—'}
+                </div>
+                <div
+                  className={`mt-0.5 text-[11px] ${
+                    fc.ratePremiumMadPerUsd !== null && fc.ratePremiumMadPerUsd > 0.005
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : fc.ratePremiumMadPerUsd !== null && fc.ratePremiumMadPerUsd < -0.005
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  {fc.ratePremiumMadPerUsd !== null
+                    ? fc.ratePremiumMadPerUsd >= 0
+                      ? `+${fc.ratePremiumMadPerUsd.toFixed(2)} MAD above spot`
+                      : `${fc.ratePremiumMadPerUsd.toFixed(2)} MAD below spot`
+                    : 'Awaiting receipt'}
+                </div>
+              </div>
+
+              <div className="p-3.5 min-w-0 bg-white dark:bg-slate-900">
+                <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  P2P / FX Gap
+                </div>
+                <div
+                  className={`mt-1 text-base font-semibold ${
+                    fc.matchedDepositCount === 0
+                      ? 'text-slate-400'
+                      : fc.p2pFxGapUsd < -0.005
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : fc.p2pFxGapUsd > 0.005
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-slate-900 dark:text-slate-100'
+                  }`}
+                >
+                  {fc.matchedDepositCount > 0
+                    ? maskIfPrivate(formatSignedUsdExact(fc.p2pFxGapUsd, 2), isPrivacyMode)
+                    : '—'}
+                </div>
+                <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                  {fc.matchedDepositCount > 0 ? (
+                    <>
+                      <span className="whitespace-nowrap">
+                        {maskIfPrivate(
+                          `${fc.p2pFxGapMad > 0 ? '+' : ''}${formatMad(fc.p2pFxGapMad, 2)}`,
+                          isPrivacyMode
+                        )}{' '}
+                        ({formatSignedPct(fc.p2pFxGapPercent, 1)})
+                      </span>
+                      {fc.unmatchedDepositCount > 0 && (
+                        <>
+                          {' '}
+                          <span className="whitespace-nowrap">
+                            · {fc.matchedDepositCount}/{fc.totalDepositCount} matched
+                          </span>
+                        </>
+                      )}
+                    </>
+                  ) : (
+                    'MAD → USDT spread'
+                  )}
+                </div>
+              </div>
+
+              <div className="p-3.5 min-w-0 col-span-2 xl:col-span-1 bg-white dark:bg-slate-900">
+                <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  USDT → USD Convert
+                </div>
+                <div
+                  className={`mt-1 text-base font-semibold ${
+                    fc.stablecoinConversionGapUsd < -0.005
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : fc.stablecoinConversionGapUsd > 0.005
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-slate-900 dark:text-slate-100'
+                  }`}
+                >
+                  {maskIfPrivate(
+                    formatSignedUsdExact(
+                      fc.stablecoinConversionGapUsd,
+                      Math.abs(fc.stablecoinConversionGapUsd) > 0 &&
+                        Math.abs(fc.stablecoinConversionGapUsd) < 0.01
+                        ? 4
+                        : 2
+                    ),
+                    isPrivacyMode
+                  )}
+                </div>
+                <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                  {fc.stablecoinConversionCount > 0
+                    ? `${fc.stablecoinConversionCount} stable ${
+                        fc.stablecoinConversionCount === 1 ? 'swap' : 'swaps'
+                      }${Math.abs(fc.stablecoinConversionGapUsd) < 0.005 ? ' · no spread' : ''}`
+                    : 'No stablecoin swaps'}
+                </div>
+              </div>
+            </div>
+
+            <div className="px-4 py-2 border-t border-slate-100 dark:border-slate-800/80 bg-slate-50/50 dark:bg-slate-950/40 text-[11px] text-slate-500 dark:text-slate-400">
+              Bank transfer amounts stay exact in MAD so your bank balance matches your bank app.
+              USDT stays ~1:1 with USD — the gap comes from the P2P MAD → USDT spread above the
+              official spot rate (plus any Convert spread above).
+            </div>
+
+            {fc.unmatchedP2pOrders.length > 0 && (
+              <div className="border-t border-slate-200 dark:border-slate-800">
+                <div className="px-4 py-2 bg-amber-50/40 dark:bg-amber-950/15 text-[11px] font-medium text-amber-800 dark:text-amber-300">
+                  Unmatched Binance P2P Orders ({fc.unmatchedP2pOrders.length}) — not yet linked to a
+                  bank transfer
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs tabular-nums">
+                    <thead>
+                      <tr className="bg-slate-50/80 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 text-[11px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                        <th className="py-2 pl-4 pr-3">Date</th>
+                        <th className="py-2 px-3">Side</th>
+                        <th className="py-2 px-3 text-right">Fiat (MAD)</th>
+                        <th className="py-2 px-3 text-right">Crypto</th>
+                        <th className="py-2 px-3 text-right">Rate</th>
+                        <th className="py-2 px-3 text-right">FX Gap</th>
+                        <th className="py-2 pl-3 pr-4 text-right">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                      {fc.unmatchedP2pOrders.map((u) => {
+                        const isBuy = u.order.tradeType === 'BUY';
+                        const validAsset = (
+                          ['USDT', 'USDC', 'FDUSD', 'USD', 'EUR'].includes(u.order.asset)
+                            ? u.order.asset
+                            : 'USDT'
+                        ) as FundingReceivedAsset;
+                        return (
+                          <tr key={u.order.orderNumber}>
+                            <td className="py-2 pl-4 pr-3 text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                              {formatShortDate(u.order.createdAt)}
+                            </td>
+                            <td
+                              className={`py-2 px-3 font-medium whitespace-nowrap ${
+                                isBuy
+                                  ? 'text-emerald-600 dark:text-emerald-400'
+                                  : 'text-rose-600 dark:text-rose-400'
+                              }`}
+                            >
+                              {u.order.tradeType}
+                            </td>
+                            <td className="py-2 px-3 text-right text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                              {maskIfPrivate(formatMad(u.order.fiatAmount, 2), isPrivacyMode)}
+                            </td>
+                            <td className="py-2 px-3 text-right text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                              <span className="inline-flex items-center justify-end gap-1.5">
+                                <StockLogo symbol={u.order.asset} size="xs" />
+                                <span>
+                                  {isPrivacyMode
+                                    ? '••••'
+                                    : `${u.order.netCryptoAmount.toLocaleString('en-US', {
+                                        minimumFractionDigits: 2,
+                                        maximumFractionDigits: 4,
+                                      })} ${u.order.asset}`}
+                                </span>
+                              </span>
+                            </td>
+                            <td className="py-2 px-3 text-right text-slate-600 dark:text-slate-400 whitespace-nowrap">
+                              {u.order.unitPrice.toFixed(2)} MAD
+                            </td>
+                            <td
+                              className={`py-2 px-3 text-right font-medium whitespace-nowrap ${
+                                u.fxGapUsd < -0.005
+                                  ? 'text-amber-600 dark:text-amber-400'
+                                  : 'text-emerald-600 dark:text-emerald-400'
+                              }`}
+                            >
+                              {maskIfPrivate(formatSignedUsdExact(u.fxGapUsd, 2), isPrivacyMode)} (
+                              {formatSignedPct(u.fxGapPercent, 1)})
+                            </td>
+                            <td className="py-2 pl-3 pr-4 text-right whitespace-nowrap">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onOpenTransfer({
+                                    direction: isBuy ? 'deposit' : 'withdrawal',
+                                    amountMad: u.order.fiatAmount,
+                                    receivedAmount: u.order.netCryptoAmount,
+                                    receivedAsset: validAsset,
+                                    channel: 'P2P',
+                                    externalOrderId: u.order.orderNumber,
+                                    notes: `Binance P2P ${u.order.payMethodName || u.order.orderNumber}`,
+                                  })
+                                }
+                                className="font-medium text-indigo-600 dark:text-indigo-400 hover:underline whitespace-nowrap"
+                              >
+                                {isBuy ? 'Log Deposit' : 'Log Withdrawal'}
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
       {/* Capital Movement Ledger */}
       <div className="ts-card rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between px-4 py-3 border-b border-slate-200 dark:border-slate-800">
-          <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-            Capital Movement Ledger ({filteredFlows.length})
-          </h2>
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              Capital Movement Ledger ({filteredFlows.length})
+            </h2>
+            {filteredFlows.length > 60 && (
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Showing latest 60 of {filteredFlows.length} entries (totals include all filtered rows)
+              </p>
+            )}
+          </div>
           <select
             value={flowFilter}
             onChange={(e) => setFlowFilter(e.target.value as FlowFilter)}
@@ -811,22 +1229,40 @@ export const CapitalAndAccountsView: React.FC<CapitalAndAccountsViewProps> = ({
             <table className="w-full text-left border-collapse text-xs">
               <thead>
                 <tr className="bg-slate-50/80 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 text-[11px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                  <th className="py-2 pl-4 pr-3">Date</th>
-                  <th className="py-2 px-3">Type</th>
-                  <th className="py-2 px-3">Route</th>
-                  <th className="py-2 px-3 text-right">Amount</th>
-                  <th className="py-2 pl-3 pr-4 hidden md:table-cell">Notes</th>
+                  <th className="py-2 pl-4 pr-3 whitespace-nowrap">Date</th>
+                  <th className="py-2 px-3 whitespace-nowrap">Type</th>
+                  <th className="py-2 px-3 whitespace-nowrap">Route</th>
+                  <th className="py-2 px-3 text-right whitespace-nowrap">Bank Amount</th>
+                  <th className="py-2 px-3 text-right whitespace-nowrap">Received (USDT/USD)</th>
+                  <th className="py-2 px-3 text-right whitespace-nowrap">FX Gap</th>
+                  <th className="py-2 px-3 text-right whitespace-nowrap">Receipt</th>
+                  <th className="py-2 pl-3 pr-4 hidden xl:table-cell whitespace-nowrap">Notes</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-                {filteredFlows.slice(0, 60).map((f) => {
+                {filteredFlows.slice(0, 60).map((f, rowIdx) => {
+                  const isDeposit = f.direction === 'DEPOSIT_TO_INVESTMENT';
                   const isOut = f.direction === 'WITHDRAWAL_TO_BANK';
                   const isRecon = f.direction === 'RECONCILIATION_ADJUSTMENT';
+                  const isReceiptEligible = isDeposit || isOut;
                   const signedVal = isRecon
                     ? f.amountMad
                     : isOut
                     ? -Math.abs(f.amountMad)
                     : f.amountMad;
+                  const hasReceipt =
+                    isReceiptEligible &&
+                    f.actualReceivedAmount !== null &&
+                    f.actualReceivedAmount !== undefined;
+                  const sourceTag =
+                    f.fundingSource === 'binance_p2p'
+                      ? 'Binance P2P'
+                      : f.fundingSource === 'manual_receipt'
+                      ? f.fundingChannel === 'P2P'
+                        ? 'P2P · Logged'
+                        : `${f.fundingChannel || 'Logged'}`
+                      : null;
+
                   return (
                     <tr key={f.id}>
                       <td className="py-2.5 pl-4 pr-3 text-slate-500 dark:text-slate-400 whitespace-nowrap tabular-nums">
@@ -835,28 +1271,218 @@ export const CapitalAndAccountsView: React.FC<CapitalAndAccountsViewProps> = ({
                       <td className="py-2.5 px-3 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
                         {flowDirectionLabel(f.direction)}
                       </td>
-                      <td className="py-2.5 px-3 text-slate-600 dark:text-slate-300">
+                      <td className="py-2.5 px-3 text-slate-600 dark:text-slate-300 whitespace-nowrap">
                         {f.sourceWalletName}
                         {f.destinationWalletName ? ` → ${f.destinationWalletName}` : ''}
                       </td>
-                      <td
-                        className={`py-2.5 px-3 text-right font-medium tabular-nums whitespace-nowrap ${
-                          isRecon
-                            ? 'text-amber-600 dark:text-amber-400'
-                            : isOut
-                            ? 'text-rose-600 dark:text-rose-400'
-                            : 'text-emerald-600 dark:text-emerald-400'
-                        }`}
-                      >
-                        {fmtSigned(signedVal, 0)}
+                      <td className="py-2.5 px-3 text-right tabular-nums whitespace-nowrap">
+                        {(() => {
+                          const usesHistSpot = Boolean(
+                            hasReceipt && f.spotRateUsed && Math.abs(f.spotRateUsed - usdToMad) > 0.005
+                          );
+                          const spotUsdVal =
+                            hasReceipt && f.spotExpectedUsd !== undefined
+                              ? f.spotExpectedUsd
+                              : Math.abs(f.amountMad) / usdToMad;
+                          return (
+                            <>
+                              <div
+                                className={`font-medium ${
+                                  isRecon
+                                    ? 'text-amber-600 dark:text-amber-400'
+                                    : isOut
+                                    ? 'text-rose-600 dark:text-rose-400'
+                                    : 'text-emerald-600 dark:text-emerald-400'
+                                }`}
+                              >
+                                {displayCurrency === 'USD' && hasReceipt && f.spotExpectedUsd !== undefined
+                                  ? maskIfPrivate(
+                                      formatSignedUsdExact(isOut ? -spotUsdVal : spotUsdVal, 2),
+                                      isPrivacyMode
+                                    )
+                                  : fmtSigned(
+                                      signedVal,
+                                      displayCurrency === 'USD' ? 2 : madDec(signedVal)
+                                    )}
+                              </div>
+                              {isReceiptEligible && (
+                                <div className="text-[10px] text-slate-400 dark:text-slate-500">
+                                  {displayCurrency === 'USD'
+                                    ? `${maskIfPrivate(
+                                        formatMad(Math.abs(f.amountMad), madDec(f.amountMad)),
+                                        isPrivacyMode
+                                      )} · ${
+                                        usesHistSpot ? `spot @ ${f.spotRateUsed!.toFixed(2)}` : 'spot'
+                                      }`
+                                    : `Spot ${maskIfPrivate(
+                                        formatUsdExact(spotUsdVal, 2),
+                                        isPrivacyMode
+                                      )}${usesHistSpot ? ` @ ${f.spotRateUsed!.toFixed(2)}` : ''}`}
+                                </div>
+                              )}
+                            </>
+                          );
+                        })()}
                       </td>
-                      <td className="py-2.5 pl-3 pr-4 hidden md:table-cell text-slate-500 dark:text-slate-400 max-w-[260px] truncate">
-                        {f.notes || '—'}
+                      <td className="py-2.5 px-3 text-right tabular-nums whitespace-nowrap">
+                        {hasReceipt ? (
+                          <>
+                            <div className="font-medium text-slate-900 dark:text-slate-100">
+                              {isPrivacyMode
+                                ? '••••'
+                                : `${Number(f.actualReceivedAmount).toLocaleString('en-US', {
+                                    minimumFractionDigits: 2,
+                                    maximumFractionDigits: 4,
+                                  })} ${f.actualReceivedAsset || 'USDT'}${isOut ? ' sold' : ''}`}
+                            </div>
+                            <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                              {f.effectiveRateMad ? `@ ${f.effectiveRateMad.toFixed(2)} MAD` : ''}
+                              {f.effectiveRateMad && sourceTag ? ' · ' : ''}
+                              {sourceTag || ''}
+                            </div>
+                          </>
+                        ) : isReceiptEligible ? (
+                          <span className="text-slate-400 dark:text-slate-500">
+                            Spot ~
+                            {maskIfPrivate(
+                              formatUsdExact(f.spotExpectedUsd ?? Math.abs(f.amountMad) / usdToMad, 2),
+                              isPrivacyMode
+                            )}
+                          </span>
+                        ) : (
+                          <span className="text-slate-400">—</span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 text-right tabular-nums whitespace-nowrap">
+                        {hasReceipt && f.fxGapUsd !== null && f.fxGapUsd !== undefined ? (
+                          <>
+                            <div
+                              className={`font-medium ${
+                                f.fxGapUsd < -0.005
+                                  ? 'text-amber-600 dark:text-amber-400'
+                                  : f.fxGapUsd > 0.005
+                                  ? 'text-emerald-600 dark:text-emerald-400'
+                                  : 'text-slate-600 dark:text-slate-400'
+                              }`}
+                            >
+                              {maskIfPrivate(formatSignedUsdExact(f.fxGapUsd, 2), isPrivacyMode)}
+                            </div>
+                            {f.fxGapPercent !== null && f.fxGapPercent !== undefined && (
+                              <div className="text-[10px] text-slate-400 dark:text-slate-500">
+                                {formatSignedPct(f.fxGapPercent, 1)}
+                              </div>
+                            )}
+                          </>
+                        ) : (
+                          <span className="text-slate-400">—</span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                        {isReceiptEligible && onEditFundingReceipt ? (
+                          <button
+                            type="button"
+                            onClick={() => onEditFundingReceipt(f)}
+                            aria-label={`${hasReceipt ? 'Edit' : 'Set'} P2P receipt for ${flowDirectionLabel(
+                              f.direction
+                            ).toLowerCase()} of ${formatMad(Math.abs(f.amountMad), 0)} on ${formatShortDate(
+                              f.createdAt
+                            )} (#${rowIdx + 1})`}
+                            className={`font-medium hover:underline whitespace-nowrap ${
+                              hasReceipt
+                                ? 'text-slate-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400'
+                                : 'text-indigo-600 dark:text-indigo-400'
+                            }`}
+                          >
+                            {hasReceipt ? 'Edit' : 'Set P2P'}
+                          </button>
+                        ) : (
+                          <span className="text-slate-400">—</span>
+                        )}
+                      </td>
+                      <td className="py-2.5 pl-3 pr-4 hidden xl:table-cell text-slate-500 dark:text-slate-400 max-w-[240px] truncate">
+                        {f.fundingNotes || f.notes || '—'}
                       </td>
                     </tr>
                   );
                 })}
               </tbody>
+              <tfoot>
+                <tr className="bg-slate-50/90 dark:bg-slate-950/70 border-t border-slate-200 dark:border-slate-800 text-xs font-semibold tabular-nums">
+                  <td colSpan={3} className="py-2.5 pl-4 pr-3 text-slate-700 dark:text-slate-200">
+                    {flowFilter === 'ALL' && ledgerTotals.skippedInternalCount > 0 ? (
+                      <>
+                        Net External ({ledgerTotals.includedCount})
+                        <span className="ml-1.5 text-[10px] font-normal text-slate-500 dark:text-slate-400">
+                          · excl. {ledgerTotals.skippedInternalCount} internal
+                        </span>
+                      </>
+                    ) : (
+                      `Total (${ledgerTotals.includedCount})`
+                    )}
+                  </td>
+                  <td className="py-2.5 px-3 text-right text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                    <div>
+                      {displayCurrency === 'USD'
+                        ? maskIfPrivate(
+                            formatSignedUsdExact(ledgerTotals.signedSpotUsd, 2),
+                            isPrivacyMode
+                          )
+                        : fmtSigned(ledgerTotals.signedMad, madDec(ledgerTotals.signedMad))}
+                    </div>
+                    {displayCurrency === 'USD' && (
+                      <div className="text-[10px] font-normal text-slate-500 dark:text-slate-400">
+                        {maskIfPrivate(
+                          formatMad(ledgerTotals.signedMad, madDec(ledgerTotals.signedMad)),
+                          isPrivacyMode
+                        )}{' '}
+                        · {ledgerTotals.hasHistoricalSpot ? 'at recorded spot' : 'spot'}
+                      </div>
+                    )}
+                  </td>
+                  <td className="py-2.5 px-3 text-right text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                    {ledgerTotals.matchedCount > 0 ? (
+                      <>
+                        <div>
+                          {maskIfPrivate(
+                            `${ledgerTotals.signedMatchedUsd.toLocaleString('en-US', {
+                              minimumFractionDigits: 2,
+                              maximumFractionDigits: 2,
+                            })} ${ledgerTotals.matchedUnit}`,
+                            isPrivacyMode
+                          )}
+                        </div>
+                        <div className="text-[10px] font-normal text-slate-500 dark:text-slate-400">
+                          {ledgerTotals.matchedCount}/{ledgerTotals.eligibleCount} matched
+                        </div>
+                      </>
+                    ) : (
+                      <span className="text-slate-400 font-normal">—</span>
+                    )}
+                  </td>
+                  <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                    {ledgerTotals.hasGap ? (
+                      <span
+                        className={
+                          ledgerTotals.totalGapUsd < -0.005
+                            ? 'text-amber-600 dark:text-amber-400'
+                            : ledgerTotals.totalGapUsd > 0.005
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-slate-700 dark:text-slate-300'
+                        }
+                      >
+                        {maskIfPrivate(
+                          formatSignedUsdExact(ledgerTotals.totalGapUsd, 2),
+                          isPrivacyMode
+                        )}
+                      </span>
+                    ) : (
+                      <span className="text-slate-400 font-normal">—</span>
+                    )}
+                  </td>
+                  <td className="py-2.5 px-3" />
+                  <td className="py-2.5 pl-3 pr-4 hidden xl:table-cell" />
+                </tr>
+              </tfoot>
             </table>
           </div>
         )}

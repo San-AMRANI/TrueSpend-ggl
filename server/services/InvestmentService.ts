@@ -9,6 +9,7 @@ import { userRepository } from '../repositories/UserRepository.js';
 import type {
   BinanceTradeHistoryPayload,
   CapitalReconciliationSnapshot,
+  InvestmentFundingReceipt,
   PriceFreshnessState,
   SmartInvestmentInsight,
   StockCatalogItem,
@@ -42,6 +43,10 @@ import {
   normalizeBinanceAssetSymbol,
   type RawNormalizedFill,
 } from '../../src/lib/binancePortfolioEngine.js';
+import {
+  normalizeFundingAsset,
+  normalizeFundingChannel,
+} from '../../src/lib/p2pFundingEngine.js';
 import { marketDataService } from './MarketDataService.js';
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -997,11 +1002,22 @@ export class InvestmentService {
   ) {
     const pre = options?.preloaded;
     const isFastMode = Boolean(options?.fastMode) && !options?.forceRefresh;
-    const [rawPositions, rawOrders, rawWallets, storedSnapshots, rates, dbUser, subscriptions, allTransactions] = await Promise.all([
+    const [
+      rawPositions,
+      rawOrders,
+      rawWallets,
+      storedSnapshots,
+      rawFundingReceipts,
+      rates,
+      dbUser,
+      subscriptions,
+      allTransactions,
+    ] = await Promise.all([
       investmentRepository.findAllPositionsByUserId(userId),
       investmentRepository.findAllOrdersByUserId(userId),
       walletRepository.findAllByUserId(userId),
       investmentRepository.findSnapshotsByUserId(userId, 180),
+      investmentRepository.findFundingReceiptsByUserId(userId),
       this.getExchangeRates(isFastMode),
       pre?.dbUser ? Promise.resolve(pre.dbUser) : userRepository.findById(userId),
       pre?.subscriptions ? Promise.resolve(pre.subscriptions) : subscriptionRepository.findAllByUserId(userId),
@@ -1911,11 +1927,34 @@ export class InvestmentService {
         balancesCount: (binanceOverview.balances || []).length,
       },
       rates,
+      fundingReceipts: rawFundingReceipts.map((r): InvestmentFundingReceipt => ({
+        id: r.id,
+        transactionId: r.transactionId,
+        channel: normalizeFundingChannel(r.channel),
+        receivedAmount: parseFloat(String(r.receivedAmount || '0')) || 0,
+        receivedAsset: normalizeFundingAsset(r.receivedAsset),
+        effectiveRateMad: r.effectiveRateMad ? parseFloat(String(r.effectiveRateMad)) || null : null,
+        spotUsdToMad: r.spotUsdToMad ? parseFloat(String(r.spotUsdToMad)) || null : null,
+        feeAmount: r.feeAmount ? parseFloat(String(r.feeAmount)) || 0 : 0,
+        feeAsset: r.feeAsset || null,
+        externalOrderId: r.externalOrderId || null,
+        notes: r.notes || null,
+        updatedAt: r.updatedAt ? new Date(r.updatedAt).toISOString() : undefined,
+      })),
+      p2pOrders: binanceOverview.connected ? binanceOverview.p2pOrders || [] : [],
+      stablecoinConversions: binanceOverview.connected ? binanceOverview.stablecoinConversions || [] : [],
+      binanceP2pAvailable: Boolean(
+        binanceOverview.connected &&
+          (binanceOverview.feedStatuses || []).some(
+            (fs) => fs.feed === 'p2p_orders' && (fs.status === 'ok' || fs.status === 'partial')
+          )
+      ),
     });
 
     const capitalReconciliation = reconciliationResult.snapshot;
     const investmentWallets = reconciliationResult.investmentWallets;
     const walletCapitalFlows = reconciliationResult.walletCapitalFlows;
+    const fundingConversion = reconciliationResult.fundingConversion;
     const bankFundingBreakdown = reconciliationResult.bankFundingBreakdown;
     const assetClassSummary = reconciliationResult.assetClassSummary;
     const totalPortfolioValueMad = reconciliationResult.totalPortfolioValueMad;
@@ -2131,6 +2170,7 @@ export class InvestmentService {
       investmentWallets,
       binance: binanceOverview,
       walletCapitalFlows: walletCapitalFlows.slice(0, 150),
+      fundingConversion,
       netCapitalContributedMad,
       capitalReconciliation,
       assetClassSummary,
@@ -2970,11 +3010,31 @@ export class InvestmentService {
       investmentWalletId?: string;
       amountMad: number;
       notes?: string;
+      channel?: string;
+      receivedAmount?: number;
+      receivedAsset?: string;
+      spotUsdToMad?: number;
+      feeAmount?: number;
+      externalOrderId?: string;
+      receiptNotes?: string;
     }
   ) {
     const amountMad = this.parsePositiveAmount(payload.amountMad, 'Transfer amount');
     const cleanNotes = (payload.notes || '').trim().slice(0, 300);
     const direction = payload.direction === 'withdrawal' ? 'withdrawal' : 'deposit';
+
+    const persistReceiptIfProvided = async (transactionId?: string | null) => {
+      if (!transactionId || !payload.receivedAmount || payload.receivedAmount <= 0) return null;
+      return await this.upsertFundingReceipt(userId, transactionId, {
+        channel: payload.channel || 'P2P',
+        receivedAmount: payload.receivedAmount,
+        receivedAsset: payload.receivedAsset || 'USDT',
+        spotUsdToMad: payload.spotUsdToMad,
+        feeAmount: payload.feeAmount,
+        externalOrderId: payload.externalOrderId,
+        notes: payload.receiptNotes,
+      });
+    };
 
     if (direction === 'deposit') {
       const funded = await this.fundInvestmentWallet(userId, {
@@ -2983,6 +3043,7 @@ export class InvestmentService {
         amountMad,
         notes: cleanNotes || 'Capital Deposit to Brokerage / Investment Wallet',
       });
+      await persistReceiptIfProvided((funded.transaction as any)?.id);
       return {
         success: true,
         direction: 'deposit' as const,
@@ -3032,6 +3093,7 @@ export class InvestmentService {
       category: '🔄 Transfer',
       notes: cleanNotes || `Capital Withdrawal: ${invWallet.name} → ${bankWallet.name}`,
     });
+    await persistReceiptIfProvided((tx as any)?.id);
 
     return {
       success: true,
@@ -3043,6 +3105,82 @@ export class InvestmentService {
       sourceWallet: invWallet,
       destinationWallet: bankWallet,
     };
+  }
+
+  async upsertFundingReceipt(
+    userId: string,
+    transactionId: string,
+    payload: {
+      channel?: string;
+      receivedAmount: number;
+      receivedAsset?: string;
+      spotUsdToMad?: number;
+      feeAmount?: number;
+      feeAsset?: string;
+      externalOrderId?: string;
+      notes?: string;
+    }
+  ): Promise<InvestmentFundingReceipt> {
+    if (!UUID_PATTERN.test(transactionId)) {
+      throw new Error('Invalid transaction ID.');
+    }
+    const ownedTx = await investmentRepository.findTransactionOwnedByUser(transactionId, userId);
+    if (!ownedTx) {
+      throw new Error('Capital transfer transaction not found.');
+    }
+    const receivedAmount = this.parsePositiveAmount(payload.receivedAmount, 'Received amount');
+    const channel = normalizeFundingChannel(payload.channel);
+    const receivedAsset = normalizeFundingAsset(payload.receivedAsset);
+    const rates = await this.getExchangeRates(true);
+    const spotUsdToMad =
+      payload.spotUsdToMad && Number.isFinite(payload.spotUsdToMad) && payload.spotUsdToMad > 0
+        ? payload.spotUsdToMad
+        : rates.USD_TO_MAD;
+    const txAmountMad = parseFloat(String(ownedTx.amount || '0')) || 0;
+    const effectiveRateMad = txAmountMad > 0 && receivedAmount > 0 ? txAmountMad / receivedAmount : null;
+    const feeAmount =
+      payload.feeAmount !== undefined && Number.isFinite(payload.feeAmount) && payload.feeAmount >= 0
+        ? payload.feeAmount
+        : 0;
+    const externalOrderId = payload.externalOrderId ? payload.externalOrderId.trim().slice(0, 80) : null;
+    const notes = payload.notes ? payload.notes.trim().slice(0, 300) : null;
+
+    const saved = await investmentRepository.upsertFundingReceipt({
+      userId,
+      transactionId,
+      channel,
+      receivedAmount: String(Math.round(receivedAmount * 1000000) / 1000000),
+      receivedAsset,
+      effectiveRateMad: effectiveRateMad ? String(Math.round(effectiveRateMad * 10000) / 10000) : null,
+      spotUsdToMad: String(Math.round(spotUsdToMad * 10000) / 10000),
+      feeAmount: String(Math.round(feeAmount * 1000000) / 1000000),
+      feeAsset: payload.feeAsset ? payload.feeAsset.trim().slice(0, 12) : receivedAsset,
+      externalOrderId,
+      notes,
+    });
+
+    return {
+      id: saved.id,
+      transactionId: saved.transactionId,
+      channel: normalizeFundingChannel(saved.channel),
+      receivedAmount: parseFloat(String(saved.receivedAmount)) || receivedAmount,
+      receivedAsset: normalizeFundingAsset(saved.receivedAsset),
+      effectiveRateMad: saved.effectiveRateMad ? parseFloat(String(saved.effectiveRateMad)) : null,
+      spotUsdToMad: saved.spotUsdToMad ? parseFloat(String(saved.spotUsdToMad)) : null,
+      feeAmount: saved.feeAmount ? parseFloat(String(saved.feeAmount)) : 0,
+      feeAsset: saved.feeAsset || null,
+      externalOrderId: saved.externalOrderId || null,
+      notes: saved.notes || null,
+      updatedAt: saved.updatedAt ? new Date(saved.updatedAt).toISOString() : undefined,
+    };
+  }
+
+  async deleteFundingReceipt(userId: string, transactionId: string) {
+    if (!UUID_PATTERN.test(transactionId)) {
+      throw new Error('Invalid transaction ID.');
+    }
+    const deleted = await investmentRepository.deleteFundingReceiptByTransactionId(transactionId, userId);
+    return { success: true, deleted };
   }
 
   async upsertStockPosition(

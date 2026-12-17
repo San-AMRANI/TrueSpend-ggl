@@ -1129,6 +1129,13 @@ export function useDashboardData(token: string | null, experienceTier?: Experien
     investmentWalletId?: string;
     amountMad: number;
     notes?: string;
+    channel?: 'P2P' | 'CARD' | 'WIRE' | 'CRYPTO' | 'OTHER';
+    receivedAmount?: number;
+    receivedAsset?: 'USDT' | 'USDC' | 'FDUSD' | 'USD' | 'EUR';
+    spotUsdToMad?: number;
+    feeAmount?: number;
+    externalOrderId?: string;
+    receiptNotes?: string;
   }) => {
     if (!token) return null;
     setIsSaving(true);

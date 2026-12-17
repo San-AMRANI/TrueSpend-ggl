@@ -530,6 +530,13 @@ export const dashboardService = {
       investmentWalletId?: string;
       amountMad: number;
       notes?: string;
+      channel?: 'P2P' | 'CARD' | 'WIRE' | 'CRYPTO' | 'OTHER';
+      receivedAmount?: number;
+      receivedAsset?: 'USDT' | 'USDC' | 'FDUSD' | 'USD' | 'EUR';
+      spotUsdToMad?: number;
+      feeAmount?: number;
+      externalOrderId?: string;
+      receiptNotes?: string;
     },
     token: string | null
   ) =>
@@ -541,6 +548,29 @@ export const dashboardService = {
       bankWallet: Wallet;
       investmentWallet: Wallet;
     }>('/api/investments/wallet-transfer', payload, token),
+  upsertFundingReceipt: (
+    transactionId: string,
+    payload: {
+      channel?: 'P2P' | 'CARD' | 'WIRE' | 'CRYPTO' | 'OTHER';
+      receivedAmount: number;
+      receivedAsset?: 'USDT' | 'USDC' | 'FDUSD' | 'USD' | 'EUR';
+      spotUsdToMad?: number;
+      feeAmount?: number;
+      externalOrderId?: string;
+      notes?: string;
+    },
+    token?: string | null
+  ) =>
+    apiClient.put<import('../../types').InvestmentFundingReceipt>(
+      `/api/investments/funding-receipts/${encodeURIComponent(transactionId)}`,
+      payload,
+      token ?? null
+    ),
+  deleteFundingReceipt: (transactionId: string, token?: string | null) =>
+    apiClient.delete<{ success: boolean }>(
+      `/api/investments/funding-receipts/${encodeURIComponent(transactionId)}`,
+      token ?? null
+    ),
   searchStocks: (q: string, token: string | null) =>
     apiClient.get<StockCatalogItem[]>(`/api/investments/stocks/search?q=${encodeURIComponent(q)}`, token),
   upsertStockPosition: (

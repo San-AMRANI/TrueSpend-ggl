@@ -708,11 +708,108 @@ export interface BinanceFeedStatus {
     | 'equity_open_orders'
     | 'equity_unsettled'
     | 'equity_corp_actions'
-    | 'equity_quotes';
+    | 'equity_quotes'
+    | 'p2p_orders';
   label: string;
   status: 'ok' | 'unavailable' | 'partial' | 'skipped' | 'error';
   count?: number;
   note?: string;
+}
+
+export type FundingChannel = 'P2P' | 'CARD' | 'WIRE' | 'CRYPTO' | 'OTHER';
+export type FundingReceiptSource = 'manual_receipt' | 'binance_p2p' | 'spot_estimate';
+export type FundingReceivedAsset = 'USDT' | 'USDC' | 'FDUSD' | 'USD' | 'EUR';
+
+export interface BinanceP2pOrderRecord {
+  orderNumber: string;
+  tradeType: 'BUY' | 'SELL';
+  asset: string;
+  fiat: string;
+  cryptoAmount: number;
+  commission: number;
+  netCryptoAmount: number;
+  fiatAmount: number;
+  unitPrice: number;
+  orderStatus: string;
+  createTime: number;
+  createdAt: string;
+  payMethodName?: string | null;
+  counterPartNickName?: string | null;
+}
+
+export interface BinanceStableConversionRecord {
+  orderId: string;
+  fromAsset: string;
+  toAsset: string;
+  fromAmount: number;
+  toAmount: number;
+  spreadUsd: number;
+  createTime: number;
+  createdAt: string;
+}
+
+export interface InvestmentFundingReceipt {
+  id?: string;
+  transactionId: string;
+  channel: FundingChannel;
+  receivedAmount: number;
+  receivedAsset: FundingReceivedAsset;
+  effectiveRateMad?: number | null;
+  spotUsdToMad?: number | null;
+  feeAmount?: number | null;
+  feeAsset?: string | null;
+  externalOrderId?: string | null;
+  notes?: string | null;
+  updatedAt?: string;
+}
+
+export interface UnmatchedP2pOrder {
+  order: BinanceP2pOrderRecord;
+  spotExpectedUsd: number;
+  fxGapUsd: number;
+  fxGapMad: number;
+  fxGapPercent: number;
+  ratePremiumMadPerUsd: number;
+}
+
+export interface FundingConversionSummary {
+  spotUsdToMad: number;
+  totalDepositCount: number;
+  matchedDepositCount: number;
+  unmatchedDepositCount: number;
+  totalBankDepositedMad: number;
+  matchedDepositedMad: number;
+  unmatchedDepositedMad: number;
+  totalBankDepositedSpotUsd: number;
+  matchedSpotExpectedUsd: number;
+  matchedActualReceivedUsd: number;
+  matchedActualReceivedMad: number;
+  p2pFxGapUsd: number;
+  p2pFxGapMad: number;
+  p2pFxGapPercent: number;
+  weightedEffectiveRateMadPerUsd: number | null;
+  ratePremiumMadPerUsd: number | null;
+  withdrawalCount: number;
+  matchedWithdrawalCount: number;
+  totalBankWithdrawnMad: number;
+  matchedWithdrawnMad: number;
+  matchedWithdrawnUsd: number;
+  withdrawalFxGapUsd: number;
+  withdrawalFxGapMad: number;
+  netFundingFxGapUsd: number;
+  netFundingFxGapMad: number;
+  stablecoinConversionCount: number;
+  stablecoinConversionGapUsd: number;
+  stablecoinConversionGapMad: number;
+  totalConversionGapUsd: number;
+  totalConversionGapMad: number;
+  estimatedTotalReceivedUsd: number;
+  estimatedTotalReceivedMad: number;
+  primaryReceivedAsset: string | null;
+  unmatchedP2pOrders: UnmatchedP2pOrder[];
+  binanceP2pOrderCount: number;
+  binanceP2pAvailable: boolean;
+  hasAnyTrackedReceipt: boolean;
 }
 
 export interface BinanceUnitemizedBalance {
@@ -990,6 +1087,8 @@ export interface BinanceAccountOverview {
   corporateActions?: BinanceCorporateActionRecord[];
   feedStatuses?: BinanceFeedStatus[];
   assetDividends?: BinanceAssetDividendRecord[];
+  p2pOrders?: BinanceP2pOrderRecord[];
+  stablecoinConversions?: BinanceStableConversionRecord[];
   recentTrades: BinancePersonalTrade[];
   symbolSummaries: BinanceSymbolTradeSummary[];
   availableSymbols: string[];
@@ -1019,6 +1118,22 @@ export interface WalletCapitalFlowEntry {
   category: string;
   notes: string;
   isExternal?: boolean;
+  spotExpectedUsd?: number;
+  actualReceivedAmount?: number | null;
+  actualReceivedAsset?: string | null;
+  actualReceivedUsd?: number | null;
+  effectiveRateMad?: number | null;
+  spotRateUsed?: number | null;
+  fxGapUsd?: number | null;
+  fxGapMad?: number | null;
+  fxGapPercent?: number | null;
+  fundingSource?: FundingReceiptSource;
+  fundingChannel?: FundingChannel | null;
+  externalOrderId?: string | null;
+  fundingFeeAmount?: number | null;
+  fundingNotes?: string | null;
+  payMethodName?: string | null;
+  counterPartNickName?: string | null;
 }
 
 export type HeldInstrumentType =
@@ -1419,6 +1534,16 @@ export interface CapitalReconciliationSnapshot {
   feeDragPercentOfCapital: number;
   fxAndFundingSpreadMad: number;
   fxAndFundingSpreadUsd: number;
+  p2pFxGapMad?: number;
+  p2pFxGapUsd?: number;
+  stablecoinConversionGapMad?: number;
+  stablecoinConversionGapUsd?: number;
+  netCapitalReceivedMad?: number;
+  netCapitalReceivedUsd?: number;
+  unexplainedCashGapMad?: number;
+  tradingPnlExFundingGapMad?: number;
+  tradingPnlExFundingGapUsd?: number;
+  tradingPnlExFundingGapPercent?: number;
   realizedSellFeesMad?: number;
   unexplainedDriftMad?: number;
   dividendsEarnedMad: number;
@@ -1532,6 +1657,7 @@ export interface InvestmentsData {
   investmentWallets?: InvestmentWalletSummary[];
   binance?: BinanceAccountOverview;
   walletCapitalFlows?: WalletCapitalFlowEntry[];
+  fundingConversion?: FundingConversionSummary;
   netCapitalContributedMad?: number;
   capitalReconciliation?: CapitalReconciliationSnapshot;
   assetClassSummary?: AssetClassSummary;

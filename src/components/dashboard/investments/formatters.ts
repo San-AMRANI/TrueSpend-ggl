@@ -1,9 +1,12 @@
 import type {
   BinancePriceSource,
+  FundingChannel,
+  FundingReceivedAsset,
   PriceFreshnessState,
   StockMarketType,
   StockOrderAction,
   StockPosition,
+  WalletCapitalFlowEntry,
 } from '../../../types';
 
 export type DisplayCurrency = 'MAD' | 'USD';
@@ -40,6 +43,15 @@ export interface TransferModalDraft {
   bankWalletId?: string;
   investmentWalletId?: string;
   amountMad?: number;
+  notes?: string;
+  channel?: FundingChannel;
+  receivedAmount?: number;
+  receivedAsset?: FundingReceivedAsset;
+  externalOrderId?: string;
+}
+
+export interface FundingReceiptModalDraft {
+  flow: WalletCapitalFlowEntry;
 }
 
 export interface ReconcileModalDraft {
@@ -72,6 +84,23 @@ export function formatUsd(value: number | undefined | null, decimals = 2): strin
     minimumFractionDigits: d,
     maximumFractionDigits: d,
   })}`;
+}
+
+export function formatUsdExact(value: number | undefined | null, decimals = 2): string {
+  const num = Number.isFinite(Number(value)) ? Number(value) : 0;
+  const abs = Math.abs(num);
+  const sign = num < 0 ? '-' : '';
+  return `${sign}$${abs.toLocaleString('en-US', {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  })}`;
+}
+
+export function formatSignedUsdExact(value: number | undefined | null, decimals = 2): string {
+  const num = Number.isFinite(Number(value)) ? Number(value) : 0;
+  const threshold = decimals >= 4 ? 0.00005 : 0.004;
+  const prefix = num > threshold ? '+' : '';
+  return `${prefix}${formatUsdExact(num, decimals)}`;
 }
 
 export function formatNative(

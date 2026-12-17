@@ -39,6 +39,7 @@ import {
   signedTextClass,
   toNullableNumber,
 } from './formatters';
+import { StockLogo, formatAssetPrimaryLabel } from './StockLogo';
 
 interface TradingHelpersViewProps {
   data: InvestmentsData;
@@ -1125,10 +1126,27 @@ export const TradingHelpersView: React.FC<TradingHelpersViewProps> = ({
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 tabular-nums">
                   {heldPositions.map((p) => {
                     const row = rebalancePlan.rows.find((r) => r.positionId === p.id);
+                    const label = formatAssetPrimaryLabel(p.companyName, p.ticker);
                     return (
                       <tr key={p.id}>
-                        <td className="py-2.5 pl-4 pr-3 font-semibold text-slate-900 dark:text-slate-100">
-                          {p.ticker}
+                        <td className="py-2.5 pl-4 pr-3">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <StockLogo
+                              symbol={p.rawHeldTicker || p.ticker}
+                              companyName={p.companyName}
+                              size="xs"
+                            />
+                            <div className="min-w-0">
+                              <div className="font-semibold text-slate-900 dark:text-slate-100 truncate max-w-[160px]">
+                                {label.primary}
+                              </div>
+                              {label.secondary && (
+                                <div className="text-[10px] text-slate-400 leading-tight">
+                                  {label.secondary}
+                                </div>
+                              )}
+                            </div>
+                          </div>
                         </td>
                         <td className="py-2.5 px-3 text-right text-slate-600 dark:text-slate-300">
                           {row ? `${row.currentWeightPct.toFixed(1)}%` : `${p.actualWeightPercent.toFixed(1)}%`}

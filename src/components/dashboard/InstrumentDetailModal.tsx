@@ -45,6 +45,7 @@ import {
   signedTextClass,
   toNullableNumber,
 } from './investments/formatters';
+import { StockLogo, formatAssetPrimaryLabel } from './investments/StockLogo';
 
 interface InstrumentDetailModalProps {
   symbol: string | null;
@@ -304,27 +305,42 @@ export const InstrumentDetailModal: React.FC<InstrumentDetailModalProps> = ({
       <div className="w-full max-w-4xl rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl my-auto overflow-hidden flex flex-col max-h-[90vh]">
         {/* Header */}
         <div className="flex items-start justify-between gap-3 px-5 py-4 border-b border-slate-200 dark:border-slate-800">
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-baseline gap-2">
-              <h2 className="text-lg sm:text-xl font-semibold text-slate-900 dark:text-slate-100">
-                {canonicalTicker}
-              </h2>
-              <span className="text-sm text-slate-500 dark:text-slate-400 truncate">
-                {displayName}
-              </span>
-            </div>
-            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-              {detail?.exchange || identity.exchange} · {detail?.sector || identity.sector} ·{' '}
-              {currency}
-              {position?.freshnessState === 'MANUAL' || detail?.freshnessState || position?.freshnessState
-                ? ` · ${freshnessLabel(
-                    position?.freshnessState === 'MANUAL'
-                      ? 'MANUAL'
-                      : detail?.freshnessState || position?.freshnessState
-                  )}`
-                : ''}
-            </p>
-          </div>
+          {(() => {
+            const headerLabel = formatAssetPrimaryLabel(displayName, canonicalTicker);
+            return (
+              <div className="flex items-start gap-3 min-w-0">
+                <StockLogo
+                  symbol={position?.rawHeldTicker || canonicalTicker}
+                  companyName={displayName}
+                  size="lg"
+                  className="mt-0.5"
+                />
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-baseline gap-2">
+                    <h2 className="text-lg sm:text-xl font-semibold text-slate-900 dark:text-slate-100 truncate">
+                      {headerLabel.primary}
+                    </h2>
+                    {headerLabel.secondary && (
+                      <span className="text-sm font-medium text-slate-500 dark:text-slate-400">
+                        {headerLabel.secondary}
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                    {detail?.exchange || identity.exchange} · {detail?.sector || identity.sector} ·{' '}
+                    {currency}
+                    {position?.freshnessState === 'MANUAL' || detail?.freshnessState || position?.freshnessState
+                      ? ` · ${freshnessLabel(
+                          position?.freshnessState === 'MANUAL'
+                            ? 'MANUAL'
+                            : detail?.freshnessState || position?.freshnessState
+                        )}`
+                      : ''}
+                  </p>
+                </div>
+              </div>
+            );
+          })()}
 
           <div className="flex items-center gap-2 shrink-0">
             <div className="text-right tabular-nums mr-2">

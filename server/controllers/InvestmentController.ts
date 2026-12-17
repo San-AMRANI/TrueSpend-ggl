@@ -151,6 +151,29 @@ export class InvestmentController {
       const investmentWalletId =
         typeof req.body?.investmentWalletId === 'string' ? req.body.investmentWalletId : undefined;
       const notes = typeof req.body?.notes === 'string' ? req.body.notes : undefined;
+      const receivedAmountRaw = req.body?.receivedAmount;
+      const receivedAmount =
+        receivedAmountRaw !== undefined && receivedAmountRaw !== null && receivedAmountRaw !== ''
+          ? Number(receivedAmountRaw)
+          : undefined;
+      if (
+        receivedAmount !== undefined &&
+        (!Number.isFinite(receivedAmount) || receivedAmount <= 0 || receivedAmount > 100_000_000)
+      ) {
+        return res.status(400).json({ error: 'Received amount must be a positive number.' });
+      }
+      const spotRaw = req.body?.spotUsdToMad;
+      const spotUsdToMad =
+        spotRaw !== undefined && spotRaw !== null && spotRaw !== '' ? Number(spotRaw) : undefined;
+      if (spotUsdToMad !== undefined && (!Number.isFinite(spotUsdToMad) || spotUsdToMad <= 0 || spotUsdToMad > 1000)) {
+        return res.status(400).json({ error: 'Spot exchange rate must be a valid positive number.' });
+      }
+      const feeRaw = req.body?.feeAmount;
+      const feeAmount =
+        feeRaw !== undefined && feeRaw !== null && feeRaw !== '' ? Number(feeRaw) : undefined;
+      if (feeAmount !== undefined && (!Number.isFinite(feeAmount) || feeAmount < 0 || feeAmount > 100_000_000)) {
+        return res.status(400).json({ error: 'Fee amount must be a valid non-negative number.' });
+      }
 
       const result = await investmentService.logWalletCapitalTransfer(req.dbUser.id, {
         direction,
@@ -158,11 +181,77 @@ export class InvestmentController {
         investmentWalletId,
         amountMad,
         notes,
+        channel: typeof req.body?.channel === 'string' ? req.body.channel : undefined,
+        receivedAmount,
+        receivedAsset: typeof req.body?.receivedAsset === 'string' ? req.body.receivedAsset : undefined,
+        spotUsdToMad,
+        feeAmount,
+        externalOrderId:
+          typeof req.body?.externalOrderId === 'string' ? req.body.externalOrderId.trim().slice(0, 80) : undefined,
+        receiptNotes:
+          typeof req.body?.receiptNotes === 'string' ? req.body.receiptNotes.trim().slice(0, 300) : undefined,
       });
-      res.status(201).json(result);
+      return res.status(201).json(result);
     } catch (e: any) {
       console.error('InvestmentController.logWalletCapitalTransfer error:', e?.message || 'Unknown error');
-      res.status(400).json({ error: e?.message || 'Failed to log capital transfer' });
+      return res.status(400).json({ error: e?.message || 'Failed to log capital transfer' });
+    }
+  }
+
+  async upsertFundingReceipt(req: AuthRequest, res: Response) {
+    applyPrivateNoCacheHeaders(res);
+    try {
+      const transactionId = String(req.params.transactionId || '').trim();
+      if (!isValidUuid(transactionId)) {
+        return res.status(400).json({ error: 'Invalid transaction ID.' });
+      }
+      const receivedAmount = Number(req.body?.receivedAmount);
+      if (!Number.isFinite(receivedAmount) || receivedAmount <= 0 || receivedAmount > 100_000_000) {
+        return res.status(400).json({ error: 'Please enter a positive received amount (e.g. 92.86).' });
+      }
+      const spotRaw = req.body?.spotUsdToMad;
+      const spotUsdToMad =
+        spotRaw !== undefined && spotRaw !== null && spotRaw !== '' ? Number(spotRaw) : undefined;
+      if (spotUsdToMad !== undefined && (!Number.isFinite(spotUsdToMad) || spotUsdToMad <= 0 || spotUsdToMad > 1000)) {
+        return res.status(400).json({ error: 'Spot exchange rate must be a valid positive number.' });
+      }
+      const feeRaw = req.body?.feeAmount;
+      const feeAmount =
+        feeRaw !== undefined && feeRaw !== null && feeRaw !== '' ? Number(feeRaw) : undefined;
+      if (feeAmount !== undefined && (!Number.isFinite(feeAmount) || feeAmount < 0 || feeAmount > 100_000_000)) {
+        return res.status(400).json({ error: 'Fee amount must be zero or positive.' });
+      }
+      const saved = await investmentService.upsertFundingReceipt(req.dbUser.id, transactionId, {
+        channel: typeof req.body?.channel === 'string' ? req.body.channel : 'P2P',
+        receivedAmount,
+        receivedAsset: typeof req.body?.receivedAsset === 'string' ? req.body.receivedAsset : 'USDT',
+        spotUsdToMad,
+        feeAmount,
+        feeAsset: typeof req.body?.feeAsset === 'string' ? req.body.feeAsset.trim().slice(0, 12) : undefined,
+        externalOrderId:
+          typeof req.body?.externalOrderId === 'string' ? req.body.externalOrderId.trim().slice(0, 80) : undefined,
+        notes: typeof req.body?.notes === 'string' ? req.body.notes.trim().slice(0, 300) : undefined,
+      });
+      return res.json(saved);
+    } catch (e: any) {
+      console.error('InvestmentController.upsertFundingReceipt error:', e?.message || 'Unknown error');
+      const status = e?.message?.includes('not found') ? 404 : 400;
+      return res.status(status).json({ error: e?.message || 'Failed to save funding receipt' });
+    }
+  }
+
+  async deleteFundingReceipt(req: AuthRequest, res: Response) {
+    applyPrivateNoCacheHeaders(res);
+    try {
+      const transactionId = String(req.params.transactionId || '').trim();
+      if (!isValidUuid(transactionId)) {
+        return res.status(400).json({ error: 'Invalid transaction ID.' });
+      }
+      const result = await investmentService.deleteFundingReceipt(req.dbUser.id, transactionId);
+      return res.json(result);
+    } catch (e: any) {
+      console.error('InvestmentController.deleteFundingReceipt error:', e?.message || 'Unknown error');
+      return res.status(400).json({ error: e?.message || 'Failed to clear funding receipt' });
     }
   }
 
