@@ -1,6 +1,7 @@
 import { Response } from 'express';
 import { AuthRequest } from '../../src/middleware/auth.js';
 import { investmentService } from '../services/InvestmentService.js';
+import { spexStockReportService, SpexRateLimitError } from '../services/SpexStockReportService.js';
 
 function applyPrivateNoCacheHeaders(res: Response) {
   res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate, max-age=0');
@@ -438,6 +439,76 @@ export class InvestmentController {
     } catch (e: any) {
       console.error('InvestmentController.refreshMarketData error:', e?.message || 'Unknown error');
       return res.status(400).json({ error: e?.message || 'Failed to refresh market data' });
+    }
+  }
+
+  async getChartBarsBatch(req: AuthRequest, res: Response) {
+    applyPrivateNoCacheHeaders(res);
+    try {
+      const rawSymbols = Array.isArray(req.body?.symbols) ? req.body.symbols : [];
+      if (rawSymbols.length === 0) {
+        return res.status(400).json({ error: 'Provide at least one ticker symbol to fetch chart history.' });
+      }
+      const cleaned = Array.from(
+        new Set<string>(
+          rawSymbols
+            .filter((s: unknown): s is string => typeof s === 'string')
+            .map((s: string) => s.trim().toUpperCase())
+            .filter((s: string) => SYMBOL_REGEX.test(s))
+        )
+      ).slice(0, 24);
+      if (cleaned.length === 0) {
+        return res.status(400).json({ error: 'No valid ticker symbols were provided.' });
+      }
+      const forceRefresh = req.body?.forceRefresh === true;
+      const result = await investmentService.getChartBarsBatch(req.dbUser.id, cleaned, forceRefresh);
+      return res.json(result);
+    } catch (e: any) {
+      console.error('InvestmentController.getChartBarsBatch error:', e?.message || 'Unknown error');
+      return res.status(500).json({ error: 'Unable to load chart history right now. Please try again.' });
+    }
+  }
+
+  async generateSpexReport(req: AuthRequest, res: Response) {
+    applyPrivateNoCacheHeaders(res);
+    try {
+      const allowedFocus = new Set(['full', 'risk', 'binance', 'capital'] as const);
+      const allowedPeriod = new Set(['1M', '3M', '6M', 'YTD', '1Y', 'ALL'] as const);
+      const rawFocus = typeof req.body?.focus === 'string' ? req.body.focus.trim().toLowerCase() : 'full';
+      const rawPeriod = typeof req.body?.period === 'string' ? req.body.period.trim().toUpperCase() : '3M';
+      const rawCurrency =
+        typeof req.body?.displayCurrency === 'string' ? req.body.displayCurrency.trim().toUpperCase() : 'MAD';
+
+      const focus = (allowedFocus.has(rawFocus as any) ? rawFocus : 'full') as
+        | 'full'
+        | 'risk'
+        | 'binance'
+        | 'capital';
+      const period = (allowedPeriod.has(rawPeriod as any) ? rawPeriod : '3M') as
+        | '1M'
+        | '3M'
+        | '6M'
+        | 'YTD'
+        | '1Y'
+        | 'ALL';
+      const displayCurrency: 'MAD' | 'USD' = rawCurrency === 'USD' ? 'USD' : 'MAD';
+      const includeCrypto = req.body?.includeCrypto === true;
+      const forceRefresh = req.body?.forceRefresh === true;
+
+      const report = await spexStockReportService.generateReport(req.dbUser.id, {
+        focus,
+        period,
+        displayCurrency,
+        includeCrypto,
+        forceRefresh,
+      });
+      return res.json(report);
+    } catch (e: any) {
+      if (e instanceof SpexRateLimitError || e?.statusCode === 429) {
+        return res.status(429).json({ error: e.message || 'Please wait before regenerating the report.' });
+      }
+      console.error('InvestmentController.generateSpexReport error:', e?.message || 'Unknown error');
+      return res.status(500).json({ error: 'Unable to generate the Spex stock report right now.' });
     }
   }
 }

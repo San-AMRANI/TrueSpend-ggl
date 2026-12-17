@@ -63,5 +63,7 @@ router.post('/investments/dividends', (req, res) => investmentController.createD
 router.delete('/investments/dividends/:id', (req, res) => investmentController.deleteDividendEvent(req as any, res));
 router.put('/investments/settings', (req, res) => investmentController.updateInvestmentSettings(req as any, res));
 router.post('/investments/market-data/refresh', (req, res) => investmentController.refreshMarketData(req as any, res));
+router.post('/investments/chart-bars', (req, res) => investmentController.getChartBarsBatch(req as any, res));
+router.post('/investments/spex-report', (req, res) => investmentController.generateSpexReport(req as any, res));
 
 export default router;
