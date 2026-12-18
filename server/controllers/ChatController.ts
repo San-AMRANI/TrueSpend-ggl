@@ -87,25 +87,51 @@ export const getChatModels = (_req: Request, res: Response) => {
     const models = getModelStatusList();
     const nvidiaConfigured = isNvidiaConfigured();
     const geminiConfigured = isGeminiConfigured();
+    const geminiCandidates = [MODEL_FLASH_DEEP, MODEL_FLASH_FAST, MODEL_FLASH_LITE_PREVIEW, MODEL_FLASH_LATEST];
 
     const orderedCandidates = [
       ...(nvidiaConfigured ? NVIDIA_FREE_TEXT_MODEL_IDS : []),
-      ...(geminiConfigured || !nvidiaConfigured
-        ? [MODEL_FLASH_DEEP, MODEL_FLASH_FAST, MODEL_FLASH_LITE_PREVIEW, MODEL_FLASH_LATEST]
-        : []),
+      ...(geminiConfigured || !nvidiaConfigured ? geminiCandidates : []),
     ];
 
     const currentAutoPrimary =
       orderedCandidates.find((id) => !isModelUnavailable(id)) || orderedCandidates[0] || MODEL_FLASH_DEEP;
 
+    const currentNvidiaPrimary =
+      (nvidiaConfigured
+        ? NVIDIA_FREE_TEXT_MODEL_IDS.find((id) => !isModelUnavailable(id)) || NVIDIA_FREE_TEXT_MODEL_IDS[0]
+        : null) || null;
+
+    const currentGeminiPrimary =
+      (geminiConfigured
+        ? geminiCandidates.find((id) => !isModelUnavailable(id)) || geminiCandidates[0]
+        : null) || null;
+
+    const nvidiaWorkingCount = nvidiaConfigured
+      ? NVIDIA_FREE_TEXT_MODEL_IDS.filter((id) => !isModelUnavailable(id)).length
+      : 0;
+    const geminiWorkingCount = geminiConfigured
+      ? geminiCandidates.filter((id) => !isModelUnavailable(id)).length
+      : 0;
+
     const isAutoFallenBack = nvidiaConfigured
       ? isModelUnavailable(MODEL_NVIDIA_NEMOTRON_ULTRA)
       : isModelUnavailable(MODEL_FLASH_DEEP);
+    const isNvidiaFallenBack = nvidiaConfigured ? isModelUnavailable(MODEL_NVIDIA_NEMOTRON_ULTRA) : false;
+    const isGeminiFallenBack = geminiConfigured ? isModelUnavailable(MODEL_FLASH_DEEP) : false;
 
     res.json({
       models,
       currentAutoPrimary,
+      currentNvidiaPrimary,
+      currentGeminiPrimary,
+      nvidiaWorkingCount,
+      nvidiaTotalCount: NVIDIA_FREE_TEXT_MODEL_IDS.length,
+      geminiWorkingCount,
+      geminiTotalCount: geminiCandidates.length,
       isAutoFallenBack,
+      isNvidiaFallenBack,
+      isGeminiFallenBack,
       nvidiaConfigured,
       geminiConfigured,
     });

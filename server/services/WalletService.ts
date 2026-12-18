@@ -37,6 +37,7 @@ export interface UpdateWalletDTO {
   paymentDueDay?: number;
   minimumPayment?: number;
   valuationStatus?: 'verified' | 'manual' | 'synced' | 'stale' | 'exact';
+  markReconciled?: boolean;
 }
 
 export class WalletService {
@@ -152,6 +153,12 @@ export class WalletService {
     if (dto.paymentDueDay !== undefined) updateData.paymentDueDay = dto.paymentDueDay;
     if (dto.minimumPayment !== undefined) updateData.minimumPayment = String(dto.minimumPayment);
     if (dto.valuationStatus !== undefined) updateData.valuationStatus = dto.valuationStatus;
+    if (dto.markReconciled) {
+      updateData.lastReconciledAt = new Date();
+      if (dto.valuationStatus === undefined) {
+        updateData.valuationStatus = 'exact';
+      }
+    }
 
     // Smart Primary Wallet Switching:
     // When promoting a non-main wallet to Primary (isMain: true):

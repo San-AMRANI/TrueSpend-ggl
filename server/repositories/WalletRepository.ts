@@ -37,7 +37,18 @@ export class WalletRepository {
     return result[0];
   }
 
-  async update(id: string, userId: string, data: Partial<{ name: string; type: 'Bank' | 'Cash' | 'Savings' | 'Investment'; isMain?: boolean; initialBalance?: string }>) {
+  async update(
+    id: string,
+    userId: string,
+    data: Partial<{
+      name: string;
+      type: 'Bank' | 'Cash' | 'Savings' | 'Investment';
+      isMain?: boolean;
+      initialBalance?: string;
+      valuationStatus?: string;
+      lastReconciledAt?: Date | null;
+    }>
+  ) {
     if (data.isMain) {
       await this.unsetOtherMain(userId, id);
     }

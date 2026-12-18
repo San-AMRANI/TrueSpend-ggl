@@ -34,7 +34,7 @@ export function useAccountAuditWorkbench(
 
   const loadSection = useCallback(
     async (section: WalletsWorkbenchSection) => {
-      if (!token || section === 'wallets' || section === 'review_inbox') return;
+      if (!token || section === 'wallets' || section === 'reconcile_studio' || section === 'review_inbox') return;
       setLoadingSection(section);
       setError(null);
       try {

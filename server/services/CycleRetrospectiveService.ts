@@ -660,27 +660,19 @@ export class CycleRetrospectiveService {
     fallbackReason?: string;
   }> {
     const { preferredModel = 'auto', allowFallback = true } = options;
-
-    const configuredModels: string[] = [];
-    if (isNvidiaConfigured()) {
-      configuredModels.push(...NVIDIA_FREE_TEXT_MODEL_IDS);
-    }
-    if (isGeminiConfigured() || configuredModels.length === 0) {
-      configuredModels.push(MODEL_FLASH_DEEP, MODEL_FLASH_LITE, MODEL_FLASH_LATEST);
-    }
-    let modelsToTry: string[] = [];
-
-    if (preferredModel && preferredModel !== 'auto') {
-      if (allowFallback) {
-        const remaining = configuredModels.filter((m) => m !== preferredModel && !isModelUnavailable(m));
-        modelsToTry = [preferredModel, ...remaining];
-      } else {
-        modelsToTry = [preferredModel];
-      }
-    } else {
-      const available = configuredModels.filter((m) => !isModelUnavailable(m));
-      modelsToTry = available.length > 0 ? available : configuredModels;
-    }
+    const { buildAiFailoverPlan } = await import('../../src/lib/aiModels.js');
+    const failoverPlan = buildAiFailoverPlan({
+      preferredModel,
+      hasImages: false,
+      allowFallback,
+      nvidiaConfigured: isNvidiaConfigured(),
+      geminiConfigured: isGeminiConfigured(),
+      nvidiaTextIds: NVIDIA_FREE_TEXT_MODEL_IDS,
+      nvidiaVisionIds: NVIDIA_FREE_TEXT_MODEL_IDS,
+      geminiIds: [MODEL_FLASH_DEEP, MODEL_FLASH_LITE, MODEL_FLASH_LATEST],
+      isModelUnavailable,
+    });
+    const modelsToTry = failoverPlan.modelsToTry;
 
     const systemPrompt = `You are TrueSpend's Principal Financial Strategist and Payday Auditor.
 Your task is to conduct an elite, empowering, and rigorous Financial Cycle Wrap-Up & Payday Retrospective (Report Card).

@@ -19,6 +19,11 @@ import { useVoiceSettings } from '../../../hooks/useVoiceSettings';
 import { getMesmVoiceById } from '../../../lib/voiceSettings';
 import {
   AVAILABLE_AI_MODELS,
+  MODEL_AUTO,
+  MODEL_GEMINI_AUTO,
+  MODEL_NVIDIA_AUTO,
+  getAiProviderCategory,
+  getProviderModels,
   getSavedPreferredAiModel,
   savePreferredAiModel,
   AI_MODEL_CHANGED_EVENT,
@@ -422,34 +427,79 @@ export const SettingsGeneralSection: React.FC<SettingsGeneralSectionProps> = ({
           )}
         </div>
 
-        <div className="p-4 sm:px-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-start gap-3">
-            <Cpu className="h-4 w-4 text-indigo-600 dark:text-indigo-400 mt-0.5 shrink-0" />
-            <div>
-              <h4 className="text-sm font-medium text-gray-900 dark:text-white">
-                AI Copilot Engine (NVIDIA Build &amp; Gemini)
-              </h4>
-              <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
-                {activeAiModelMeta.description}
-              </p>
+        <div className="p-4 sm:px-6 flex flex-col gap-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <Cpu className="h-4 w-4 text-indigo-600 dark:text-indigo-400 mt-0.5 shrink-0" />
+              <div>
+                <h4 className="text-sm font-medium text-gray-900 dark:text-white">
+                  AI Copilot Engine (NVIDIA NIM &amp; Google Gemini)
+                </h4>
+                <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+                  {activeAiModelMeta.description}
+                </p>
+              </div>
+            </div>
+            <div className="shrink-0 sm:w-72">
+              <label htmlFor="settings-ai-model" className="sr-only">
+                Preferred AI Copilot Engine
+              </label>
+              <select
+                id="settings-ai-model"
+                value={selectedAiModel}
+                onChange={(e) => setSelectedAiModel(savePreferredAiModel(e.target.value))}
+                className="w-full h-9 px-3 text-xs font-medium rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
+              >
+                <optgroup label="Automatic Provider Routing">
+                  <option value={MODEL_AUTO}>Smart Auto (All Providers)</option>
+                  <option value={MODEL_NVIDIA_AUTO}>NVIDIA Auto (Working Model Failover)</option>
+                  <option value={MODEL_GEMINI_AUTO}>Gemini Auto (Working Model Failover)</option>
+                </optgroup>
+                <optgroup label="NVIDIA NIM Models (NVIDIA-Only Failover)">
+                  {getProviderModels('nvidia').models.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name}
+                    </option>
+                  ))}
+                </optgroup>
+                <optgroup label="Google Gemini Models (Gemini-Only Failover)">
+                  {getProviderModels('gemini').models.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name}
+                    </option>
+                  ))}
+                </optgroup>
+              </select>
             </div>
           </div>
-          <div className="shrink-0 sm:w-64">
-            <label htmlFor="settings-ai-model" className="sr-only">
-              Preferred AI Copilot Engine
-            </label>
-            <select
-              id="settings-ai-model"
-              value={selectedAiModel}
-              onChange={(e) => setSelectedAiModel(savePreferredAiModel(e.target.value))}
-              className="w-full h-9 px-3 text-xs font-medium rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
-            >
-              {AVAILABLE_AI_MODELS.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.name}
-                </option>
-              ))}
-            </select>
+
+          <div className="pl-7 flex flex-wrap items-center gap-1.5">
+            {([
+              { id: MODEL_AUTO, label: 'Smart Auto (All)', category: 'auto' as const },
+              { id: MODEL_NVIDIA_AUTO, label: 'NVIDIA Section (Auto Failover)', category: 'nvidia' as const },
+              { id: MODEL_GEMINI_AUTO, label: 'Gemini Section (Auto Failover)', category: 'gemini' as const },
+            ]).map((opt) => {
+              const activeCat = getAiProviderCategory(selectedAiModel);
+              const isSelected = activeCat === opt.category;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setSelectedAiModel(savePreferredAiModel(opt.id))}
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors ${
+                    isSelected
+                      ? opt.category === 'nvidia'
+                        ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                        : opt.category === 'gemini'
+                          ? 'bg-indigo-50 dark:bg-indigo-950/50 border-indigo-300 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300'
+                          : 'bg-gray-900 dark:bg-white border-gray-900 dark:border-white text-white dark:text-gray-900'
+                      : 'bg-white dark:bg-gray-900 border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-300 hover:border-gray-300 dark:hover:border-gray-600'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
           </div>
         </div>
 
