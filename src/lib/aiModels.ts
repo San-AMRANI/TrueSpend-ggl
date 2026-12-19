@@ -1,11 +1,18 @@
 export const SELECTED_AI_MODEL_STORAGE_KEY = 'truespend_selected_model';
 export const AI_MODEL_CHANGED_EVENT = 'truespend:aiModelChanged';
 
+export const MODEL_AUTO = 'auto';
+export const MODEL_NVIDIA_AUTO = 'nvidia:auto';
+export const MODEL_GEMINI_AUTO = 'gemini:auto';
 export const MODEL_NVIDIA_NEMOTRON_ULTRA = 'nvidia/nemotron-3-ultra-550b-a55b';
+
+export type AiProviderCategory = 'auto' | 'nvidia' | 'gemini';
+export type AiProviderScope = 'all' | 'nvidia' | 'gemini';
 
 export interface AiModelOption {
   id: string;
-  provider: 'auto' | 'nvidia' | 'gemini';
+  provider: AiProviderCategory;
+  isCategoryAuto?: boolean;
   name: string;
   shortName: string;
   badge: string;
@@ -16,22 +23,35 @@ export interface AiModelOption {
 
 export const AVAILABLE_AI_MODELS: AiModelOption[] = [
   {
-    id: 'auto',
+    id: MODEL_AUTO,
     provider: 'auto',
-    name: 'Auto (Smart Multi-Provider)',
+    isCategoryAuto: true,
+    name: 'Smart Auto (All Providers)',
     shortName: 'Smart Auto',
-    badge: 'Recommended',
-    quotaSummary: '12 NVIDIA Free + 4 Gemini failover',
+    badge: 'All Providers',
+    quotaSummary: '12 NVIDIA NIM + 4 Gemini failover',
     supportsVision: true,
     description:
-      'Prioritizes verified NVIDIA NIM free endpoints (Nemotron 3 Ultra, Mistral Large 4, Super VL, Kimi K3.1 Pro…) and cascades cleanly across Gemini models.',
+      'Prioritizes healthy NVIDIA NIM free endpoints and cascades seamlessly to Google Gemini whenever a provider is busy or unavailable.',
+  },
+  {
+    id: MODEL_NVIDIA_AUTO,
+    provider: 'nvidia',
+    isCategoryAuto: true,
+    name: 'NVIDIA Auto (Working Model Failover)',
+    shortName: 'NVIDIA Auto',
+    badge: 'Auto Failover',
+    quotaSummary: '12 NVIDIA NIM Free · NVIDIA-Only Pool',
+    supportsVision: true,
+    description:
+      'Automatically routes to the best working NVIDIA NIM model and fails over strictly across NVIDIA models (VLMs for images, full pool for text).',
   },
   {
     id: 'nvidia/nemotron-3-ultra-550b-a55b',
     provider: 'nvidia',
     name: 'NVIDIA Nemotron 3 Ultra (550B)',
     shortName: 'Nemotron 3 Ultra',
-    badge: 'NVIDIA NIM · 550B',
+    badge: '550B MoE',
     quotaSummary: '1M Context · NVIDIA Free',
     supportsVision: false,
     description:
@@ -42,7 +62,7 @@ export const AVAILABLE_AI_MODELS: AiModelOption[] = [
     provider: 'nvidia',
     name: 'Mistral Large 4 (1T MoE)',
     shortName: 'Mistral Large 4',
-    badge: 'NVIDIA NIM · 1T VLM',
+    badge: '1T VLM',
     quotaSummary: '1M Context · Vision + Text',
     supportsVision: true,
     description:
@@ -53,7 +73,7 @@ export const AVAILABLE_AI_MODELS: AiModelOption[] = [
     provider: 'nvidia',
     name: 'Moonshot Kimi K3.1 Pro',
     shortName: 'Kimi K3.1 Pro',
-    badge: 'NVIDIA NIM · 1M VLM',
+    badge: '1M VLM',
     quotaSummary: '1M Context · Vision + Text',
     supportsVision: true,
     description:
@@ -64,7 +84,7 @@ export const AVAILABLE_AI_MODELS: AiModelOption[] = [
     provider: 'nvidia',
     name: 'NVIDIA Nemotron 3.5 Super VL (120B)',
     shortName: 'Nemotron 3.5 Super VL',
-    badge: 'NVIDIA NIM · 120B VLM',
+    badge: '120B VLM',
     quotaSummary: '256K Context · Vision + Text',
     supportsVision: true,
     description:
@@ -75,7 +95,7 @@ export const AVAILABLE_AI_MODELS: AiModelOption[] = [
     provider: 'nvidia',
     name: 'StepFun Step 5 Preview (600B)',
     shortName: 'Step 5 Preview',
-    badge: 'NVIDIA NIM · 600B',
+    badge: '600B VLM',
     quotaSummary: '1M Context · Vision + Text',
     supportsVision: true,
     description:
@@ -86,7 +106,7 @@ export const AVAILABLE_AI_MODELS: AiModelOption[] = [
     provider: 'nvidia',
     name: 'Z.AI GLM 5.3 Flash (320B)',
     shortName: 'GLM 5.3 Flash',
-    badge: 'NVIDIA NIM · Flash',
+    badge: '320B Flash',
     quotaSummary: '128K Context · NVIDIA Free',
     supportsVision: false,
     description:
@@ -97,7 +117,7 @@ export const AVAILABLE_AI_MODELS: AiModelOption[] = [
     provider: 'nvidia',
     name: 'MiniMax M3.1 Flash',
     shortName: 'MiniMax M3.1 Flash',
-    badge: 'NVIDIA NIM · Flash',
+    badge: 'Flash VLM',
     quotaSummary: '256K Context · Vision + Text',
     supportsVision: true,
     description:
@@ -108,7 +128,7 @@ export const AVAILABLE_AI_MODELS: AiModelOption[] = [
     provider: 'nvidia',
     name: 'NVIDIA Nemotron 3.5 Lightning (30B)',
     shortName: 'Nemotron 3.5 Lightning',
-    badge: 'NVIDIA NIM · Fast 30B',
+    badge: 'Fast 30B',
     quotaSummary: '128K Context · NVIDIA Free',
     supportsVision: false,
     description:
@@ -119,7 +139,7 @@ export const AVAILABLE_AI_MODELS: AiModelOption[] = [
     provider: 'nvidia',
     name: 'NVIDIA Nemotron 3 Nano Omni (30B)',
     shortName: 'Nemotron 3 Omni',
-    badge: 'NVIDIA NIM · Omni',
+    badge: '30B Omni',
     quotaSummary: '256K Context · Vision + Text',
     supportsVision: true,
     description:
@@ -130,7 +150,7 @@ export const AVAILABLE_AI_MODELS: AiModelOption[] = [
     provider: 'nvidia',
     name: 'Thinking Machines Inkling 2 Small',
     shortName: 'Inkling 2 Small',
-    badge: 'NVIDIA NIM · 1M',
+    badge: '1M VLM',
     quotaSummary: '1M Context · Vision + Text',
     supportsVision: true,
     description:
@@ -141,7 +161,7 @@ export const AVAILABLE_AI_MODELS: AiModelOption[] = [
     provider: 'nvidia',
     name: 'Poolside Laguna XS 2.1 (33B)',
     shortName: 'Laguna XS 2.1',
-    badge: 'NVIDIA NIM · 33B MoE',
+    badge: '33B MoE',
     quotaSummary: '128K Context · NVIDIA Free',
     supportsVision: false,
     description:
@@ -152,11 +172,23 @@ export const AVAILABLE_AI_MODELS: AiModelOption[] = [
     provider: 'nvidia',
     name: 'NVIDIA Nemotron 3.5 Bolt (8B)',
     shortName: 'Nemotron 3.5 Bolt',
-    badge: 'NVIDIA NIM · Ultra Fast',
+    badge: 'Ultra Fast 8B',
     quotaSummary: '128K Context · NVIDIA Free',
     supportsVision: false,
     description:
       'Ultra-low-latency 8B (4B active) assistant model for instant replies and voice turns.',
+  },
+  {
+    id: MODEL_GEMINI_AUTO,
+    provider: 'gemini',
+    isCategoryAuto: true,
+    name: 'Gemini Auto (Working Model Failover)',
+    shortName: 'Gemini Auto',
+    badge: 'Auto Failover',
+    quotaSummary: '4 Gemini Models · Gemini-Only Pool',
+    supportsVision: true,
+    description:
+      'Automatically answers from the best working Google Gemini model and fails over strictly across Gemini models on rate limits or congestion.',
   },
   {
     id: 'gemini-4-hydrogen',
@@ -204,9 +236,220 @@ export const AVAILABLE_AI_MODELS: AiModelOption[] = [
   },
 ];
 
+export function getAiProviderCategory(modelId?: string | null): AiProviderCategory {
+  if (!modelId || modelId === MODEL_AUTO) return 'auto';
+  if (modelId === MODEL_NVIDIA_AUTO) return 'nvidia';
+  if (modelId === MODEL_GEMINI_AUTO) return 'gemini';
+  const match = AVAILABLE_AI_MODELS.find((m) => m.id === modelId);
+  if (match) return match.provider;
+  if (modelId.includes('/')) return 'nvidia';
+  if (modelId.toLowerCase().startsWith('gemini')) return 'gemini';
+  return 'auto';
+}
+
+export function getAiProviderScope(modelId?: string | null): AiProviderScope {
+  const category = getAiProviderCategory(modelId);
+  return category === 'auto' ? 'all' : category;
+}
+
+export function isProviderAutoSelection(modelId?: string | null): boolean {
+  return !modelId || modelId === MODEL_AUTO || modelId === MODEL_NVIDIA_AUTO || modelId === MODEL_GEMINI_AUTO;
+}
+
+export function getProviderModels(provider: 'nvidia' | 'gemini'): {
+  autoOption: AiModelOption;
+  models: AiModelOption[];
+} {
+  const autoId = provider === 'nvidia' ? MODEL_NVIDIA_AUTO : MODEL_GEMINI_AUTO;
+  const autoOption = AVAILABLE_AI_MODELS.find((m) => m.id === autoId)!;
+  const models = AVAILABLE_AI_MODELS.filter((m) => m.provider === provider && !m.isCategoryAuto);
+  return { autoOption, models };
+}
+
+export interface AiFailoverPlanInput {
+  preferredModel?: string | null;
+  hasImages: boolean;
+  allowFallback: boolean;
+  nvidiaConfigured: boolean;
+  geminiConfigured: boolean;
+  nvidiaTextIds: string[];
+  nvidiaVisionIds: string[];
+  geminiIds: string[];
+  isModelUnavailable: (modelId: string) => boolean;
+  isNvidiaVision?: (modelId: string) => boolean;
+}
+
+export interface AiFailoverPlanResult {
+  modelsToTry: string[];
+  scope: AiProviderScope;
+  isCategoryAuto: boolean;
+  isExplicitManual: boolean;
+  visionRedirected: boolean;
+  fallbackNotice?: string;
+  providerUnavailableError?: string;
+}
+
+/**
+ * Pure, deterministic provider-scoped failover planner.
+ * - `auto`: Cascades NVIDIA NIM -> Google Gemini.
+ * - `nvidia:auto` or any NVIDIA model: Fails over STRICTLY within NVIDIA NIM working models.
+ * - `gemini:auto` or any Gemini model: Fails over STRICTLY within Google Gemini working models.
+ */
+export function buildAiFailoverPlan(input: AiFailoverPlanInput): AiFailoverPlanResult {
+  const normalizedPref = (input.preferredModel || MODEL_AUTO).trim() || MODEL_AUTO;
+  const scope = getAiProviderScope(normalizedPref);
+  const isCategoryAuto = isProviderAutoSelection(normalizedPref);
+  const isExplicitManual = !isCategoryAuto;
+  const isVisionCheck =
+    input.isNvidiaVision ||
+    ((id: string) => input.nvidiaVisionIds.includes(id));
+
+  const orderByHealth = (pool: string[]): string[] => {
+    const unique = Array.from(new Set(pool));
+    const healthy = unique.filter((id) => !input.isModelUnavailable(id));
+    const cooling = unique.filter((id) => input.isModelUnavailable(id));
+    return [...healthy, ...cooling];
+  };
+
+  if (scope === 'nvidia') {
+    if (!input.nvidiaConfigured) {
+      return {
+        modelsToTry: [],
+        scope,
+        isCategoryAuto,
+        isExplicitManual,
+        visionRedirected: false,
+        providerUnavailableError:
+          'NVIDIA NIM is not configured on the server (NVIDIA_API_KEY missing). Switch to Gemini or Smart Auto.',
+      };
+    }
+
+    const nvidiaPool = input.hasImages ? input.nvidiaVisionIds : input.nvidiaTextIds;
+
+    if (isCategoryAuto) {
+      return {
+        modelsToTry: orderByHealth(nvidiaPool),
+        scope,
+        isCategoryAuto: true,
+        isExplicitManual: false,
+        visionRedirected: false,
+      };
+    }
+
+    // Specific NVIDIA model selected
+    if (input.hasImages && !isVisionCheck(normalizedPref)) {
+      if (!input.allowFallback) {
+        return {
+          modelsToTry: [],
+          scope,
+          isCategoryAuto: false,
+          isExplicitManual: true,
+          visionRedirected: false,
+          providerUnavailableError: `Model ${normalizedPref} is text-only and does not support receipt image analysis. Enable auto-fallback or pick an NVIDIA Vision (VLM) model.`,
+        };
+      }
+      return {
+        modelsToTry: orderByHealth(input.nvidiaVisionIds),
+        scope,
+        isCategoryAuto: false,
+        isExplicitManual: true,
+        visionRedirected: true,
+        fallbackNotice: `Image/receipt vision routed within NVIDIA NIM away from text-only ${normalizedPref}.`,
+      };
+    }
+
+    if (!input.allowFallback) {
+      return {
+        modelsToTry: [normalizedPref],
+        scope,
+        isCategoryAuto: false,
+        isExplicitManual: true,
+        visionRedirected: false,
+      };
+    }
+
+    const others = orderByHealth(nvidiaPool.filter((id) => id !== normalizedPref));
+    return {
+      modelsToTry: [normalizedPref, ...others],
+      scope,
+      isCategoryAuto: false,
+      isExplicitManual: true,
+      visionRedirected: false,
+    };
+  }
+
+  if (scope === 'gemini') {
+    if (!input.geminiConfigured) {
+      return {
+        modelsToTry: [],
+        scope,
+        isCategoryAuto,
+        isExplicitManual,
+        visionRedirected: false,
+        providerUnavailableError:
+          'Google Gemini is not configured on the server (GEMINI_API_KEY missing). Switch to NVIDIA NIM or Smart Auto.',
+      };
+    }
+
+    if (isCategoryAuto) {
+      return {
+        modelsToTry: orderByHealth(input.geminiIds),
+        scope,
+        isCategoryAuto: true,
+        isExplicitManual: false,
+        visionRedirected: false,
+      };
+    }
+
+    if (!input.allowFallback) {
+      return {
+        modelsToTry: [normalizedPref],
+        scope,
+        isCategoryAuto: false,
+        isExplicitManual: true,
+        visionRedirected: false,
+      };
+    }
+
+    const others = orderByHealth(input.geminiIds.filter((id) => id !== normalizedPref));
+    return {
+      modelsToTry: [normalizedPref, ...others],
+      scope,
+      isCategoryAuto: false,
+      isExplicitManual: true,
+      visionRedirected: false,
+    };
+  }
+
+  // Scope === 'all' (Smart Auto — All Providers)
+  const crossProviderPool = Array.from(
+    new Set(
+      input.hasImages
+        ? [
+            ...(input.nvidiaConfigured ? input.nvidiaVisionIds : []),
+            ...(input.geminiConfigured || !input.nvidiaConfigured ? input.geminiIds : []),
+          ]
+        : [
+            ...(input.nvidiaConfigured ? input.nvidiaTextIds : []),
+            ...(input.geminiConfigured || !input.nvidiaConfigured ? input.geminiIds : []),
+          ],
+    ),
+  );
+
+  return {
+    modelsToTry: orderByHealth(crossProviderPool),
+    scope: 'all',
+    isCategoryAuto: true,
+    isExplicitManual: false,
+    visionRedirected: false,
+  };
+}
+
 export function formatAiModelDisplayName(modelId?: string | null): string {
   if (!modelId) return 'Spex AI';
-  if (modelId === 'auto') return 'Smart Auto';
+  if (modelId === MODEL_AUTO) return 'Smart Auto (All Providers)';
+  if (modelId === MODEL_NVIDIA_AUTO) return 'NVIDIA Auto';
+  if (modelId === MODEL_GEMINI_AUTO) return 'Gemini Auto';
   if (modelId === 'TrueSpend Financial Engine (High-Availability Fallback)') {
     return 'TrueSpend Local Engine';
   }
@@ -217,7 +460,9 @@ export function formatAiModelDisplayName(modelId?: string | null): string {
 
 export function formatAiModelShortName(modelId?: string | null): string {
   if (!modelId) return 'Spex AI';
-  if (modelId === 'auto') return 'Smart Auto';
+  if (modelId === MODEL_AUTO) return 'Smart Auto';
+  if (modelId === MODEL_NVIDIA_AUTO) return 'NVIDIA Auto';
+  if (modelId === MODEL_GEMINI_AUTO) return 'Gemini Auto';
   if (modelId === 'TrueSpend Financial Engine (High-Availability Fallback)') {
     return 'Local Engine';
   }
@@ -231,17 +476,17 @@ export function formatAiModelShortName(modelId?: string | null): string {
 }
 
 export function getSavedPreferredAiModel(): string {
-  if (typeof window === 'undefined') return 'auto';
+  if (typeof window === 'undefined') return MODEL_AUTO;
   try {
-    const saved = localStorage.getItem(SELECTED_AI_MODEL_STORAGE_KEY) || 'auto';
-    return AVAILABLE_AI_MODELS.some((m) => m.id === saved) ? saved : 'auto';
+    const saved = localStorage.getItem(SELECTED_AI_MODEL_STORAGE_KEY) || MODEL_AUTO;
+    return AVAILABLE_AI_MODELS.some((m) => m.id === saved) ? saved : MODEL_AUTO;
   } catch {
-    return 'auto';
+    return MODEL_AUTO;
   }
 }
 
 export function savePreferredAiModel(modelId: string): string {
-  const valid = AVAILABLE_AI_MODELS.some((m) => m.id === modelId) ? modelId : 'auto';
+  const valid = AVAILABLE_AI_MODELS.some((m) => m.id === modelId) ? modelId : MODEL_AUTO;
   if (typeof window !== 'undefined') {
     try {
       localStorage.setItem(SELECTED_AI_MODEL_STORAGE_KEY, valid);

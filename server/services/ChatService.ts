@@ -23,6 +23,7 @@ import {
 import { callNvidiaChatCompletion, stripNvidiaThinkingTags } from './NvidiaClient.js';
 import { generateLocalFinancialResponse } from './LocalFinancialEngine.js';
 import { parseStructuredAiContent } from '../../src/lib/chatJsonParser.js';
+import { buildAiFailoverPlan } from '../../src/lib/aiModels.js';
 
 dotenv.config();
 
@@ -632,8 +633,9 @@ export async function getChatCompletion(
 
   const hasImages = Boolean(normalizedImageInput || chatMessages.some((m) => Boolean(m.image)));
 
-  // ── Smart & Resilient Multi-Provider Model Sequencing ───────────────────────
+  // ── Smart & Resilient Provider-Scoped Model Sequencing ─────────────────────
   const nvidiaAvailable = isNvidiaConfigured();
+  const geminiAvailable = isGeminiConfigured();
   const geminiModels = [
     MODEL_FLASH_DEEP,          // 'gemini-4-hydrogen' - deep reasoning
     MODEL_FLASH_FAST,          // 'gemini-3-flash-preview' - fast multimodal
@@ -641,71 +643,30 @@ export async function getChatCompletion(
     MODEL_FLASH_LATEST,        // 'gemini-2.5-flash' - reliable fallback
   ];
 
-  // Prioritize verified free NVIDIA endpoints first (VLMs for images, full 12-model pool for text),
-  // with Gemini models right behind as cross-provider failover so slow/failing Gemini keys never block uploads.
-  const autoPool: string[] = Array.from(
-    new Set(
-      hasImages
-        ? [
-            ...(nvidiaAvailable ? NVIDIA_FREE_VISION_MODEL_IDS : []),
-            ...(isGeminiConfigured() || !nvidiaAvailable ? geminiModels : []),
-          ]
-        : [
-            ...(nvidiaAvailable ? NVIDIA_FREE_TEXT_MODEL_IDS : []),
-            ...(isGeminiConfigured() || !nvidiaAvailable ? geminiModels : []),
-          ],
-    ),
-  );
+  const failoverPlan = buildAiFailoverPlan({
+    preferredModel,
+    hasImages,
+    allowFallback,
+    nvidiaConfigured: nvidiaAvailable,
+    geminiConfigured: geminiAvailable,
+    nvidiaTextIds: NVIDIA_FREE_TEXT_MODEL_IDS,
+    nvidiaVisionIds: NVIDIA_FREE_VISION_MODEL_IDS,
+    geminiIds: geminiModels,
+    isModelUnavailable,
+    isNvidiaVision: isNvidiaVisionModel,
+  });
 
-  let modelsToTry: string[] = [];
-  const isExplicitManual = Boolean(preferredModel && preferredModel !== 'auto');
-
-  if (isExplicitManual) {
-    const manualModel = preferredModel!;
-    if (isNvidiaModel(manualModel) && !isNvidiaVisionModel(manualModel) && hasImages) {
-      // Text-only NVIDIA model selected with an image upload: route to vision-capable models when fallback is allowed
-      if (allowFallback) {
-        const visionPool = Array.from(
-          new Set([
-            ...(nvidiaAvailable ? NVIDIA_FREE_VISION_MODEL_IDS : []),
-            ...(isGeminiConfigured() ? geminiModels : []),
-            ...geminiModels,
-          ]),
-        );
-        const availableVision = visionPool.filter((m) => !isModelUnavailable(m));
-        const cooldownVision = visionPool.filter((m) => isModelUnavailable(m));
-        modelsToTry = [...availableVision, ...cooldownVision];
-      } else {
-        throw new Error(
-          `Model ${manualModel} is text-only and does not support receipt image analysis. Enable auto-fallback or pick a multimodal VLM / Gemini model.`,
-        );
-      }
-    } else if (allowFallback) {
-      const availableFallbacks = autoPool.filter((m) => m !== manualModel && !isModelUnavailable(m));
-      const remainingFallbacks = autoPool.filter((m) => m !== manualModel && isModelUnavailable(m));
-      modelsToTry = [manualModel, ...availableFallbacks, ...remainingFallbacks];
-    } else {
-      modelsToTry = [manualModel];
-    }
-  } else {
-    const available = autoPool.filter((m) => !isModelUnavailable(m));
-    modelsToTry = available.length > 0 ? available : autoPool;
+  if (failoverPlan.providerUnavailableError && failoverPlan.modelsToTry.length === 0) {
+    throw new Error(failoverPlan.providerUnavailableError);
   }
+
+  const modelsToTry = failoverPlan.modelsToTry;
+  const isExplicitManual = failoverPlan.isExplicitManual;
 
   const startTime = Date.now();
   let lastError: any = null;
-  let quotaFallbackHappened = false;
-  let fallbackReason = '';
-  if (
-    isExplicitManual &&
-    isNvidiaModel(preferredModel) &&
-    !isNvidiaVisionModel(preferredModel) &&
-    hasImages &&
-    allowFallback
-  ) {
-    quotaFallbackHappened = true;
-    fallbackReason = `Image/receipt vision routed away from text-only ${preferredModel}.`;
-  }
+  let quotaFallbackHappened = failoverPlan.visionRedirected;
+  let fallbackReason = failoverPlan.fallbackNotice || '';
 
   const temperature =
     responseDepth === 'deep_creative' ? 0.8 : responseDepth === 'concise' ? 0.45 : 0.65;

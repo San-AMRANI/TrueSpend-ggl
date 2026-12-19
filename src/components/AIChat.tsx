@@ -59,10 +59,15 @@ import { getMesmVoiceById } from '../lib/voiceSettings';
 import { mesmTts } from '../lib/mesmTtsEngine';
 import {
   AVAILABLE_AI_MODELS as AVAILABLE_MODELS,
+  MODEL_AUTO,
+  MODEL_GEMINI_AUTO,
+  MODEL_NVIDIA_AUTO,
   type AiModelOption as ModelOption,
   formatAiModelDisplayName,
   formatAiModelShortName,
+  getAiProviderCategory,
   getSavedPreferredAiModel,
+  isProviderAutoSelection,
   savePreferredAiModel,
   AI_MODEL_CHANGED_EVENT,
 } from '../lib/aiModels';
@@ -75,6 +80,11 @@ import type { AiActionImpactSimulation } from '../types';
 import { getApiUrl } from '../lib/capacitorBridge';
 import { generateProactiveSpexRoutines } from '../lib/spexRoutines';
 import { LiveVoiceSessionModal } from './chat/LiveVoiceSessionModal';
+import {
+  AiModelRoutingPanel,
+  DEFAULT_AI_PROVIDER_META,
+  type AiProviderRoutingMeta,
+} from './chat/AiModelRoutingPanel';
 
 /**
  * Ensures Markdown tables have a blank line before the header row and valid GFM separator rows
@@ -1309,6 +1319,27 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
   const [isResettingCooldowns, setIsResettingCooldowns] = useState(false);
   const [isAutoFallenBack, setIsAutoFallenBack] = useState(false);
   const [currentAutoPrimary, setCurrentAutoPrimary] = useState<string>('');
+  const [providerMeta, setProviderMeta] = useState<AiProviderRoutingMeta>(DEFAULT_AI_PROVIDER_META);
+
+  const selectedProviderCategory = getAiProviderCategory(selectedModel);
+  const activeModelButtonLabel = useMemo(() => {
+    if (selectedModel === MODEL_AUTO) {
+      return isAutoFallenBack && currentAutoPrimary
+        ? `Auto (${formatAiModelShortName(currentAutoPrimary)})`
+        : 'Smart Auto';
+    }
+    if (selectedModel === MODEL_NVIDIA_AUTO) {
+      return providerMeta.isNvidiaFallenBack && providerMeta.currentNvidiaPrimary
+        ? `NVIDIA (${formatAiModelShortName(providerMeta.currentNvidiaPrimary)})`
+        : 'NVIDIA Auto';
+    }
+    if (selectedModel === MODEL_GEMINI_AUTO) {
+      return providerMeta.isGeminiFallenBack && providerMeta.currentGeminiPrimary
+        ? `Gemini (${formatAiModelShortName(providerMeta.currentGeminiPrimary)})`
+        : 'Gemini Auto';
+    }
+    return AVAILABLE_MODELS.find((m) => m.id === selectedModel)?.shortName || selectedModel;
+  }, [selectedModel, isAutoFallenBack, currentAutoPrimary, providerMeta]);
 
   const modelDropdownRef = useRef<HTMLDivElement>(null);
   const desktopFocusPopoverRef = useRef<HTMLDivElement>(null);
@@ -1379,6 +1410,20 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
         if (typeof data.currentAutoPrimary === 'string') {
           setCurrentAutoPrimary(data.currentAutoPrimary);
         }
+        setProviderMeta({
+          currentAutoPrimary: typeof data.currentAutoPrimary === 'string' ? data.currentAutoPrimary : '',
+          currentNvidiaPrimary: typeof data.currentNvidiaPrimary === 'string' ? data.currentNvidiaPrimary : '',
+          currentGeminiPrimary: typeof data.currentGeminiPrimary === 'string' ? data.currentGeminiPrimary : '',
+          isAutoFallenBack: Boolean(data.isAutoFallenBack),
+          isNvidiaFallenBack: Boolean(data.isNvidiaFallenBack),
+          isGeminiFallenBack: Boolean(data.isGeminiFallenBack),
+          nvidiaConfigured: data.nvidiaConfigured !== false,
+          geminiConfigured: data.geminiConfigured !== false,
+          nvidiaWorkingCount: typeof data.nvidiaWorkingCount === 'number' ? data.nvidiaWorkingCount : 0,
+          nvidiaTotalCount: typeof data.nvidiaTotalCount === 'number' ? data.nvidiaTotalCount : 12,
+          geminiWorkingCount: typeof data.geminiWorkingCount === 'number' ? data.geminiWorkingCount : 0,
+          geminiTotalCount: typeof data.geminiTotalCount === 'number' ? data.geminiTotalCount : 4,
+        });
       }
     } catch {}
   }, [token]);
@@ -2545,14 +2590,9 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
                       <Cpu className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
                       <div className="min-w-0">
                         <p className="text-xs font-semibold text-gray-900 dark:text-white truncate">
-                          {selectedModel === 'auto'
-                            ? isAutoFallenBack && currentAutoPrimary
-                              ? `Auto (${formatAiModelShortName(currentAutoPrimary)})`
-                              : 'Smart Auto'
-                            : AVAILABLE_MODELS.find((m) => m.id === selectedModel)?.shortName ||
-                              selectedModel}
+                          {activeModelButtonLabel}
                         </p>
-                        <p className="text-[10px] text-gray-400 truncate">Model &amp; Quotas</p>
+                        <p className="text-[10px] text-gray-400 truncate">NVIDIA &amp; Gemini Routing</p>
                       </div>
                     </button>
 
@@ -2811,6 +2851,7 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
             <div className="relative" ref={modelDropdownRef}>
               <button
                 type="button"
+                data-testid="ai-model-selector-btn"
                 onClick={() => {
                   setShowDesktopFocusPopover(false);
                   setShowModelDropdown((prev) => !prev);
@@ -2818,23 +2859,25 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
                 }}
                 className={cn(
                   'inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors border whitespace-nowrap shrink-0',
-                  selectedModel === 'auto'
-                    ? isAutoFallenBack
-                      ? 'bg-amber-50 dark:bg-amber-950/60 hover:bg-amber-100 border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200'
-                      : 'bg-gray-50 dark:bg-gray-800 hover:bg-gray-100 dark:hover:bg-gray-700 border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200'
-                    : 'bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-200',
+                  selectedProviderCategory === 'nvidia'
+                    ? 'bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100/80 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+                    : selectedProviderCategory === 'gemini'
+                      ? 'bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-200'
+                      : isAutoFallenBack
+                        ? 'bg-amber-50 dark:bg-amber-950/60 hover:bg-amber-100 border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200'
+                        : 'bg-gray-50 dark:bg-gray-800 hover:bg-gray-100 dark:hover:bg-gray-700 border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200',
                 )}
-                title="Select AI Model Routing"
+                title="Select AI Provider (NVIDIA NIM, Google Gemini, or Smart Auto)"
               >
-                <Cpu className="w-3.5 h-3.5 text-indigo-500 dark:text-indigo-400 shrink-0" />
-                <span className="max-w-[140px] truncate">
-                  {selectedModel === 'auto'
-                    ? isAutoFallenBack && currentAutoPrimary
-                      ? `Auto (${formatAiModelShortName(currentAutoPrimary)})`
-                      : 'Smart Auto'
-                    : AVAILABLE_MODELS.find((m) => m.id === selectedModel)?.shortName ||
-                      selectedModel}
-                </span>
+                <Cpu
+                  className={cn(
+                    'w-3.5 h-3.5 shrink-0',
+                    selectedProviderCategory === 'nvidia'
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-indigo-500 dark:text-indigo-400',
+                  )}
+                />
+                <span className="max-w-[150px] truncate">{activeModelButtonLabel}</span>
                 <ChevronDown
                   className={cn(
                     'w-3 h-3 text-gray-400 transition-transform shrink-0',
@@ -2844,14 +2887,14 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
               </button>
 
               {showModelDropdown && (
-                <div className="absolute right-0 top-full mt-2 w-80 sm:w-96 rounded-xl bg-white dark:bg-gray-900 shadow-2xl border border-gray-200 dark:border-gray-700 py-2.5 px-3 z-50 text-gray-900 dark:text-gray-100 animate-fadeIn">
-                  <div className="flex items-center justify-between pb-2 mb-2 border-b border-gray-100 dark:border-gray-800">
+                <div className="absolute right-0 top-full mt-2 w-[350px] sm:w-[410px] rounded-xl bg-white dark:bg-gray-900 shadow-2xl border border-gray-200 dark:border-gray-700 py-3 px-3.5 z-50 text-gray-900 dark:text-gray-100 animate-fadeIn">
+                  <div className="flex items-center justify-between pb-2 mb-2.5 border-b border-gray-100 dark:border-gray-800">
                     <div>
                       <p className="text-xs font-bold text-gray-900 dark:text-white">
-                        AI Model Routing ({AVAILABLE_MODELS.length - 1} Cloud Engines)
+                        AI Provider &amp; Model Routing
                       </p>
                       <p className="text-[11px] text-gray-500 dark:text-gray-400">
-                        12 NVIDIA NIM free endpoints + 4 Gemini models
+                        Separate NVIDIA NIM &amp; Google Gemini pools with automatic failover
                       </p>
                     </div>
                     <button
@@ -2860,79 +2903,22 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
                         setShowModelDropdown(false);
                         setShowQuotaModal(true);
                       }}
-                      className="text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline font-medium flex items-center gap-1"
+                      className="text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline font-medium flex items-center gap-1 shrink-0"
                     >
                       <Info className="w-3 h-3" />
                       Quotas
                     </button>
                   </div>
 
-                  <div className="space-y-1.5 max-h-72 overflow-y-auto pr-1">
-                    {AVAILABLE_MODELS.map((model) => {
-                      const isSelected = selectedModel === model.id;
-                      const status = modelStatuses.find((s) => s.id === model.id);
-                      const isExhausted = status?.isExhausted;
-                      const isMissingKey = Boolean(status && !status.isAvailable);
-
-                      return (
-                        <button
-                          key={model.id}
-                          type="button"
-                          onClick={() => handleModelChange(model.id)}
-                          className={cn(
-                            'w-full text-left p-2 rounded-lg text-xs transition-colors border',
-                            isSelected
-                              ? 'bg-indigo-50 dark:bg-indigo-950/70 border-indigo-200 dark:border-indigo-800/80 text-indigo-900 dark:text-indigo-100'
-                              : 'bg-transparent hover:bg-gray-50 dark:hover:bg-gray-800 border-transparent text-gray-700 dark:text-gray-300',
-                          )}
-                        >
-                          <div className="flex items-center justify-between mb-0.5">
-                            <span className="font-semibold flex items-center gap-1.5">
-                              {model.name}
-                              {isSelected && (
-                                <Check className="w-3 h-3 text-indigo-600 dark:text-indigo-400 inline" />
-                              )}
-                            </span>
-                            <span
-                              className={cn(
-                                'text-[10px] font-mono tabular-nums',
-                                isMissingKey
-                                  ? 'text-gray-400 dark:text-gray-500 font-semibold'
-                                  : isExhausted
-                                    ? 'text-amber-600 dark:text-amber-400 font-semibold'
-                                    : 'text-gray-400 dark:text-gray-500',
-                              )}
-                            >
-                              {isMissingKey ? 'Env Key Not Set' : isExhausted ? 'Rate Limited' : model.badge}
-                            </span>
-                          </div>
-                          <p className="text-[11px] text-gray-500 dark:text-gray-400 leading-tight">
-                            {model.description}
-                          </p>
-                          <p className="text-[10px] text-indigo-600 dark:text-indigo-400 font-mono mt-1">
-                            {model.quotaSummary}
-                          </p>
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  <div className="mt-2.5 pt-2 border-t border-gray-100 dark:border-gray-800">
-                    <label className="flex items-start gap-2 cursor-pointer select-none text-[11px] text-gray-700 dark:text-gray-300">
-                      <input
-                        type="checkbox"
-                        checked={allowFallback}
-                        onChange={(e) => handleToggleFallback(e.target.checked)}
-                        className="mt-0.5 rounded border-gray-300 text-indigo-600 focus:ring-indigo-500 h-3.5 w-3.5"
-                      />
-                      <div>
-                        <span className="font-semibold block">Auto-fallback on errors &amp; rate limits</span>
-                        <span className="text-[10px] text-gray-400 dark:text-gray-500 block leading-tight">
-                          Automatically fails over across NVIDIA Nemotron 3 Ultra &amp; Gemini models (and routes image uploads to multimodal Gemini).
-                        </span>
-                      </div>
-                    </label>
-                  </div>
+                  <AiModelRoutingPanel
+                    selectedModel={selectedModel}
+                    onSelectModel={handleModelChange}
+                    allowFallback={allowFallback}
+                    onToggleFallback={handleToggleFallback}
+                    modelStatuses={modelStatuses}
+                    providerMeta={providerMeta}
+                    compact
+                  />
                 </div>
               )}
             </div>
@@ -3365,7 +3351,7 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
                     Image Ready{selectedImage.sizeLabel ? ` · ${selectedImage.sizeLabel}` : ''}
                   </span>
                   <span className="text-[10px] text-indigo-600 dark:text-indigo-400">
-                    {selectedModel !== 'auto' &&
+                    {!isProviderAutoSelection(selectedModel) &&
                     AVAILABLE_MODELS.find((m) => m.id === selectedModel)?.supportsVision === false
                       ? allowFallback
                         ? 'Auto-routing through Vision VLM model'
@@ -3546,138 +3532,117 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
             </div>
 
             <div className="flex-1 overflow-y-auto p-6 space-y-6 text-sm text-gray-700 dark:text-gray-300">
-              <div className="rounded-xl p-4 bg-indigo-50/80 dark:bg-indigo-950/50 border border-indigo-100 dark:border-indigo-900/50 space-y-2">
-                <div className="flex items-center gap-2 text-indigo-900 dark:text-indigo-200 font-bold text-xs">
+              <div className="rounded-xl p-4 bg-gray-50 dark:bg-gray-800/60 border border-gray-200 dark:border-gray-700 space-y-2">
+                <div className="flex items-center gap-2 text-gray-900 dark:text-white font-bold text-xs">
                   <Sparkles className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
-                  <span>Multi-Provider Failover: NVIDIA NIM + Google Gemini</span>
+                  <span>Dedicated Provider Pools: NVIDIA NIM &amp; Google Gemini</span>
                 </div>
-                <p className="text-xs leading-relaxed text-indigo-800 dark:text-indigo-300">
-                  <strong>Smart Auto</strong> routes across all <strong>12 verified NVIDIA Build / NIM free endpoints</strong>{' '}
-                  (starting with Nemotron 3 Ultra, Mistral Large 4, Nemotron 3.5 Super VL, Kimi K3.1 Pro, Step 5 &amp; GLM 5.3 Flash)
-                  when <code className="font-mono">NVIDIA_API_KEY</code> is set, and fails over cleanly across{' '}
-                  <strong>Gemini 4 Flash, 3 Flash, 3.1 Flash Lite &amp; 2.5 Flash</strong>. Every message header shows the exact responding model if failover triggers.
+                <p className="text-xs leading-relaxed text-gray-600 dark:text-gray-400">
+                  Choose <strong>NVIDIA Auto</strong> to stay strictly on working NVIDIA NIM models with automatic NVIDIA-only failover,{' '}
+                  <strong>Gemini Auto</strong> to answer automatically from working Google Gemini models, or{' '}
+                  <strong>Smart Auto</strong> to cascade across both providers.
                 </p>
               </div>
 
               <div>
                 <h4 className="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400 mb-3">
-                  Select Routing Strategy
+                  Select Provider &amp; Routing Strategy
                 </h4>
-                <div className="space-y-2">
-                  {AVAILABLE_MODELS.map((model) => {
-                    const isSelected = selectedModel === model.id;
-                    const status = modelStatuses.find((s) => s.id === model.id);
-                    const isExhausted = status?.isExhausted;
-                    const isMissingKey = Boolean(status && !status.isAvailable);
+                <AiModelRoutingPanel
+                  selectedModel={selectedModel}
+                  onSelectModel={handleModelChange}
+                  allowFallback={allowFallback}
+                  onToggleFallback={handleToggleFallback}
+                  modelStatuses={modelStatuses}
+                  providerMeta={providerMeta}
+                />
+              </div>
 
-                    return (
-                      <div
-                        key={model.id}
-                        onClick={() => handleModelChange(model.id)}
-                        className={cn(
-                          'flex items-start justify-between p-3 rounded-xl border cursor-pointer transition-all',
-                          isSelected
-                            ? 'bg-indigo-50/70 dark:bg-indigo-950/50 border-indigo-300 dark:border-indigo-700 shadow-xs'
-                            : 'bg-gray-50 dark:bg-gray-800/60 border-gray-200 dark:border-gray-700/60 hover:bg-gray-100/70 dark:hover:bg-gray-800',
-                        )}
-                      >
-                        <div className="flex items-start gap-3">
-                          <input
-                            type="radio"
-                            name="ai-routing-model"
-                            checked={isSelected}
-                            onChange={() => handleModelChange(model.id)}
-                            className="mt-1 text-indigo-600 focus:ring-indigo-500"
-                          />
-                          <div>
-                            <div className="flex items-center gap-2">
-                              <span className="font-bold text-gray-900 dark:text-white text-xs">
-                                {model.name}
-                              </span>
+              <div>
+                <div className="flex items-center justify-between mb-3">
+                  <h4 className="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400">
+                    Live Provider Health Monitor
+                  </h4>
+                  <button
+                    type="button"
+                    onClick={handleResetCooldowns}
+                    disabled={isResettingCooldowns}
+                    className="inline-flex items-center gap-1.5 text-xs text-indigo-600 dark:text-indigo-400 hover:text-indigo-700 font-semibold transition-colors disabled:opacity-50"
+                  >
+                    <RefreshCw className={cn('w-3.5 h-3.5', isResettingCooldowns && 'animate-spin')} />
+                    Clear Cooldown Timers
+                  </button>
+                </div>
+
+                {(['nvidia', 'gemini'] as const).map((providerKey) => {
+                  const groupModels = modelStatuses.filter((m) =>
+                    providerKey === 'nvidia' ? m.provider === 'nvidia' : m.provider !== 'nvidia',
+                  );
+                  if (groupModels.length === 0) return null;
+                  const readyCount = groupModels.filter((m) => m.isAvailable && !m.isExhausted).length;
+                  return (
+                    <div key={providerKey} className="mb-4 last:mb-0">
+                      <div className="flex items-center justify-between mb-1.5 px-1">
+                        <span
+                          className={cn(
+                            'text-[11px] font-bold uppercase tracking-wider',
+                            providerKey === 'nvidia'
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : 'text-indigo-700 dark:text-indigo-400',
+                          )}
+                        >
+                          {providerKey === 'nvidia' ? 'NVIDIA NIM Pool' : 'Google Gemini Pool'}
+                        </span>
+                        <span className="text-[11px] font-mono tabular-nums text-gray-500 dark:text-gray-400">
+                          {readyCount}/{groupModels.length} ready
+                        </span>
+                      </div>
+                      <div className="space-y-1.5">
+                        {groupModels.map((m) => (
+                          <div
+                            key={m.id}
+                            className="flex items-center justify-between p-2.5 rounded-lg bg-gray-50 dark:bg-gray-800/80 border border-gray-200 dark:border-gray-700 text-xs"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
                               <span
-                                  className={cn(
-                                    'text-[10px] font-mono font-medium',
-                                    isMissingKey
-                                      ? 'text-gray-400 dark:text-gray-500'
-                                      : isExhausted
-                                        ? 'text-amber-600 dark:text-amber-400'
-                                        : 'text-indigo-600 dark:text-indigo-400',
-                                  )}
-                                >
-                                  {isMissingKey ? 'Env Key Not Set' : isExhausted ? 'Quota Cooldown' : model.badge}
-                                </span>
-                              </div>
-                              <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5 leading-snug">
-                                {model.description}
-                              </p>
-                              <span className="inline-block text-[10px] text-indigo-600 dark:text-indigo-400 font-mono mt-1">
-                                Quota: {model.quotaSummary}
+                                className={cn(
+                                  'h-2 w-2 rounded-full shrink-0',
+                                  !m.isAvailable
+                                    ? 'bg-gray-400'
+                                    : m.isExhausted
+                                      ? 'bg-amber-500'
+                                      : 'bg-emerald-500',
+                                )}
+                              />
+                              <span className="font-semibold text-gray-900 dark:text-white truncate">
+                                {m.name}
+                              </span>
+                              <span className="text-[11px] text-gray-400 font-mono tabular-nums shrink-0">
+                                ({typeof m.dailyQuota === 'number' ? `${m.dailyQuota} req/day` : m.dailyQuota})
                               </span>
                             </div>
+                            <div className="shrink-0 ml-2">
+                              {!m.isAvailable ? (
+                                <span className="text-[11px] font-mono text-gray-500 dark:text-gray-400">
+                                  Env Key Not Set
+                                </span>
+                              ) : m.isExhausted ? (
+                                <span className="text-[11px] font-mono tabular-nums text-amber-600 dark:text-amber-400">
+                                  Cooldown: {Math.ceil(m.cooldownRemainingSeconds / 60)}m left
+                                </span>
+                              ) : (
+                                <span className="text-[11px] font-mono text-emerald-600 dark:text-emerald-400">
+                                  Ready
+                                </span>
+                              )}
+                            </div>
                           </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                <div>
-                  <div className="flex items-center justify-between mb-3">
-                    <h4 className="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400">
-                      Live System Monitor
-                    </h4>
-                    <button
-                      type="button"
-                      onClick={handleResetCooldowns}
-                      disabled={isResettingCooldowns}
-                      className="inline-flex items-center gap-1.5 text-xs text-indigo-600 dark:text-indigo-400 hover:text-indigo-700 font-semibold transition-colors disabled:opacity-50"
-                    >
-                      <RefreshCw className={cn('w-3.5 h-3.5', isResettingCooldowns && 'animate-spin')} />
-                      Clear Cooldown Timers
-                    </button>
-                  </div>
-
-                  <div className="space-y-2">
-                    {modelStatuses.map((m) => (
-                      <div
-                        key={m.id}
-                        className="flex items-center justify-between p-2.5 rounded-lg bg-gray-50 dark:bg-gray-800/80 border border-gray-200 dark:border-gray-700 text-xs"
-                      >
-                        <div className="flex items-center gap-2">
-                          <span
-                            className={cn(
-                              'h-2 w-2 rounded-full',
-                              !m.isAvailable
-                                ? 'bg-gray-400'
-                                : m.isExhausted
-                                  ? 'bg-amber-500'
-                                  : 'bg-emerald-500',
-                            )}
-                          />
-                          <span className="font-semibold text-gray-900 dark:text-white">{m.name}</span>
-                          <span className="text-[11px] text-gray-400 font-mono tabular-nums">
-                            ({typeof m.dailyQuota === 'number' ? `${m.dailyQuota} req/day` : m.dailyQuota})
-                          </span>
-                        </div>
-                        <div>
-                          {!m.isAvailable ? (
-                            <span className="text-[11px] font-mono text-gray-500 dark:text-gray-400">
-                              Env Key Not Set
-                            </span>
-                          ) : m.isExhausted ? (
-                            <span className="text-[11px] font-mono tabular-nums text-amber-600 dark:text-amber-400">
-                              Cooldown: {Math.ceil(m.cooldownRemainingSeconds / 60)}m left
-                            </span>
-                          ) : (
-                            <span className="text-[11px] font-mono text-emerald-600 dark:text-emerald-400">
-                              Ready
-                            </span>
-                          )}
-                        </div>
+                        ))}
                       </div>
-                    ))}
-                  </div>
-                </div>
+                    </div>
+                  );
+                })}
+              </div>
 
               <div className="pt-2 border-t border-gray-200 dark:border-gray-800 flex flex-wrap items-center gap-3">
                 <a

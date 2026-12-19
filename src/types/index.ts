@@ -598,6 +598,7 @@ export type DashboardTab =
 
 export type WalletsWorkbenchSection =
   | 'wallets'
+  | 'reconcile_studio'
   | 'statement_import'
   | 'review_inbox'
   | 'journal_audit'
