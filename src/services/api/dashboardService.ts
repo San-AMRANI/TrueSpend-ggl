@@ -730,6 +730,7 @@ export const dashboardService = {
       displayCurrency?: 'MAD' | 'USD';
       includeCrypto?: boolean;
       forceRefresh?: boolean;
+      preferredModel?: string;
     },
     token?: string | null
   ) =>

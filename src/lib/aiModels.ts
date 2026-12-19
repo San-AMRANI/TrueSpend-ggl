@@ -256,6 +256,16 @@ export function isProviderAutoSelection(modelId?: string | null): boolean {
   return !modelId || modelId === MODEL_AUTO || modelId === MODEL_NVIDIA_AUTO || modelId === MODEL_GEMINI_AUTO;
 }
 
+export function normalizeAiModelChoice(raw?: string | null): string {
+  const cleaned = String(raw || '').trim();
+  if (!cleaned) return MODEL_AUTO;
+  const lower = cleaned.toLowerCase();
+  if (lower === 'auto' || lower === 'all') return MODEL_AUTO;
+  if (lower === 'nvidia' || lower === 'nvidia:auto') return MODEL_NVIDIA_AUTO;
+  if (lower === 'gemini' || lower === 'gemini:auto') return MODEL_GEMINI_AUTO;
+  return cleaned;
+}
+
 export function getProviderModels(provider: 'nvidia' | 'gemini'): {
   autoOption: AiModelOption;
   models: AiModelOption[];

@@ -11,6 +11,7 @@ import {
   getAiProviderScope,
   getProviderModels,
   isProviderAutoSelection,
+  normalizeAiModelChoice,
 } from '../src/lib/aiModels.ts';
 import {
   analyzeReconciliationVariance,
@@ -215,6 +216,52 @@ test('missing provider API key returns explicit providerUnavailableError for sco
   });
   assert.equal(noGemini.modelsToTry.length, 0);
   assert.ok(noGemini.providerUnavailableError?.includes('GEMINI_API_KEY'));
+});
+
+test('normalizeAiModelChoice maps provider shorthand aliases cleanly for stock reports', () => {
+  assert.equal(normalizeAiModelChoice(undefined), MODEL_AUTO);
+  assert.equal(normalizeAiModelChoice(''), MODEL_AUTO);
+  assert.equal(normalizeAiModelChoice('all'), MODEL_AUTO);
+  assert.equal(normalizeAiModelChoice('AUTO'), MODEL_AUTO);
+  assert.equal(normalizeAiModelChoice('nvidia'), MODEL_NVIDIA_AUTO);
+  assert.equal(normalizeAiModelChoice('NVIDIA:AUTO'), MODEL_NVIDIA_AUTO);
+  assert.equal(normalizeAiModelChoice('gemini'), MODEL_GEMINI_AUTO);
+  assert.equal(normalizeAiModelChoice('Gemini:Auto'), MODEL_GEMINI_AUTO);
+  assert.equal(
+    normalizeAiModelChoice('nvidia/nemotron-3-ultra-550b-a55b'),
+    'nvidia/nemotron-3-ultra-550b-a55b'
+  );
+  assert.equal(normalizeAiModelChoice('gemini-3-flash-preview'), 'gemini-3-flash-preview');
+
+  // Stock report with 'gemini' shorthand strictly uses Gemini pool
+  const geminiPlan = buildAiFailoverPlan({
+    preferredModel: normalizeAiModelChoice('gemini'),
+    hasImages: false,
+    allowFallback: true,
+    nvidiaConfigured: true,
+    geminiConfigured: true,
+    nvidiaTextIds: NVIDIA_TEXT_IDS,
+    nvidiaVisionIds: NVIDIA_VISION_IDS,
+    geminiIds: GEMINI_IDS,
+    isModelUnavailable: () => false,
+  });
+  assert.equal(geminiPlan.scope, 'gemini');
+  assert.deepEqual(geminiPlan.modelsToTry, GEMINI_IDS);
+
+  // Stock report with 'nvidia' shorthand strictly uses NVIDIA pool
+  const nvidiaPlan = buildAiFailoverPlan({
+    preferredModel: normalizeAiModelChoice('nvidia'),
+    hasImages: false,
+    allowFallback: true,
+    nvidiaConfigured: true,
+    geminiConfigured: true,
+    nvidiaTextIds: NVIDIA_TEXT_IDS,
+    nvidiaVisionIds: NVIDIA_VISION_IDS,
+    geminiIds: GEMINI_IDS,
+    isModelUnavailable: () => false,
+  });
+  assert.equal(nvidiaPlan.scope, 'nvidia');
+  assert.deepEqual(nvidiaPlan.modelsToTry, NVIDIA_TEXT_IDS);
 });
 
 test('Reconciliation engine computes signed impacts, freshness health, and overall coverage', () => {
