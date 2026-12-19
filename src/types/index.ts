@@ -1953,6 +1953,8 @@ export interface SpexStockReportResponse {
   generatedAt: string;
   cached: boolean;
   modelUsed: string;
+  providerUsed?: 'nvidia' | 'gemini' | null;
+  preferredModel?: string;
   fingerprint: string;
 }
 

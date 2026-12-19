@@ -21,6 +21,13 @@ import type {
 import { SpexAvatar } from '../../common/SpexAvatar';
 import type { SpexAnimationState } from '../../common/SpexSprite';
 import {
+  MODEL_AUTO,
+  MODEL_GEMINI_AUTO,
+  MODEL_NVIDIA_AUTO,
+  formatAiModelShortName,
+  getAiProviderCategory,
+} from '../../../lib/aiModels';
+import {
   DisplayCurrency,
   emitStocksToast,
   formatDisplay,
@@ -36,6 +43,7 @@ interface SpexStockReportPanelProps {
   report: SpexStockReportResponse | null;
   fallbackQuantitative: SpexPortfolioQuantitativeBrief;
   focus: SpexStockReportFocus;
+  aiModel: string;
   period: HoldingsChartPeriod;
   isLoading: boolean;
   requestError: string | null;
@@ -43,6 +51,7 @@ interface SpexStockReportPanelProps {
   displayCurrency: DisplayCurrency;
   isPrivacyMode: boolean;
   onChangeFocus: (focus: SpexStockReportFocus) => void;
+  onChangeAiModel: (modelId: string) => void;
   onToggleCollapse: () => void;
   onRegenerate: (forceRefresh: boolean) => void;
   onFocusHoldingChart: (ticker: string) => void;
@@ -54,6 +63,32 @@ const FOCUS_OPTIONS: { id: SpexStockReportFocus; label: string }[] = [
   { id: 'risk', label: 'Risk & timing' },
   { id: 'binance', label: 'Binance & fees' },
   { id: 'capital', label: 'P2P & capital' },
+];
+
+const AI_ENGINE_OPTIONS: {
+  id: string;
+  label: string;
+  category: 'auto' | 'nvidia' | 'gemini';
+  title: string;
+}[] = [
+  {
+    id: MODEL_AUTO,
+    label: 'Auto',
+    category: 'auto',
+    title: 'Smart Auto — NVIDIA NIM with Google Gemini failover',
+  },
+  {
+    id: MODEL_NVIDIA_AUTO,
+    label: 'NVIDIA',
+    category: 'nvidia',
+    title: 'NVIDIA NIM only — automatic failover across working NVIDIA models',
+  },
+  {
+    id: MODEL_GEMINI_AUTO,
+    label: 'Gemini',
+    category: 'gemini',
+    title: 'Google Gemini only — automatic failover across working Gemini models',
+  },
 ];
 
 function moodToSpexState(
@@ -139,8 +174,11 @@ function buildMarkdownExport(
   const fmtSigned = (mad: number) => formatSignedDisplay(mad, displayCurrency, q.usdToMad, 2);
   const dateStr = (report?.generatedAt || q.asOf).slice(0, 16).replace('T', ' ');
 
+  const modelLabel = report?.modelUsed ? ` · Model: ${formatAiModelShortName(report.modelUsed)}` : '';
   lines.push(`# TrueSpend — Spex Portfolio Report`);
-  lines.push(`Generated: ${dateStr} UTC · Window: ${report?.period || '3M'} · Currency: ${displayCurrency}`);
+  lines.push(
+    `Generated: ${dateStr} UTC · Window: ${report?.period || '3M'} · Currency: ${displayCurrency}${modelLabel}`
+  );
   lines.push('');
 
   if (report?.aiReport) {
@@ -221,6 +259,7 @@ export const SpexStockReportPanel: React.FC<SpexStockReportPanelProps> = ({
   report,
   fallbackQuantitative,
   focus,
+  aiModel,
   period,
   isLoading,
   requestError,
@@ -228,6 +267,7 @@ export const SpexStockReportPanel: React.FC<SpexStockReportPanelProps> = ({
   displayCurrency,
   isPrivacyMode,
   onChangeFocus,
+  onChangeAiModel,
   onToggleCollapse,
   onRegenerate,
   onFocusHoldingChart,
@@ -239,6 +279,7 @@ export const SpexStockReportPanel: React.FC<SpexStockReportPanelProps> = ({
   const ai = report?.aiReport || null;
   const hasError = Boolean(requestError || (report && report.aiStatus === 'error'));
   const spexState = moodToSpexState(isLoading, hasError, ai?.mood);
+  const activeEngineCategory = getAiProviderCategory(aiModel);
 
   const holdingNameByTicker = useMemo(() => {
     const map = new Map<string, string>();
@@ -290,9 +331,16 @@ export const SpexStockReportPanel: React.FC<SpexStockReportPanelProps> = ({
   const periodDrifted = Boolean(report && report.period !== period);
   const subtitleParts: string[] = [];
   if (isLoading) {
-    subtitleParts.push('Analyzing holdings, chart levels, and Binance history…');
+    if (activeEngineCategory === 'nvidia') {
+      subtitleParts.push('Writing with NVIDIA NIM (working-model failover)…');
+    } else if (activeEngineCategory === 'gemini') {
+      subtitleParts.push('Writing with Google Gemini (working-model failover)…');
+    } else {
+      subtitleParts.push('Analyzing holdings, chart levels, and Binance history…');
+    }
   } else if (ai?.verdictLabel) {
     subtitleParts.push(ai.verdictLabel);
+    if (report?.modelUsed) subtitleParts.push(formatAiModelShortName(report.modelUsed));
     if (generatedLabel) subtitleParts.push(`Updated ${generatedLabel}`);
     if (report?.cached) subtitleParts.push('Cached');
     subtitleParts.push(
@@ -303,35 +351,137 @@ export const SpexStockReportPanel: React.FC<SpexStockReportPanelProps> = ({
     if (q.binance.connected) subtitleParts.push(`${q.binance.totalTradesCount} Binance fills`);
   }
 
+  const engineButtonClass = (category: 'auto' | 'nvidia' | 'gemini', isActive: boolean) => {
+    if (!isActive) {
+      return 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200';
+    }
+    if (category === 'nvidia') {
+      return 'bg-emerald-50 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300';
+    }
+    if (category === 'gemini') {
+      return 'bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300';
+    }
+    return 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100';
+  };
+
   return (
     <section
       aria-label="Spex auto-generated portfolio report"
       className="ts-card rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden"
     >
       {/* Header Row */}
-      <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between px-4 py-3.5 border-b border-slate-200 dark:border-slate-800">
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="shrink-0">
-            <SpexAvatar size={48} state={spexState} clickable />
-          </div>
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-              <h2 className="text-sm sm:text-base font-semibold text-slate-900 dark:text-slate-100">
-                Spex Portfolio Report
-              </h2>
-              {ai && !isLoading && (
-                <span className={`text-xs font-medium ${moodTextClass(ai.mood)}`}>
-                  {ai.verdictLabel}
-                </span>
-              )}
+      <div className="px-4 py-3.5 border-b border-slate-200 dark:border-slate-800 space-y-2.5">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="shrink-0">
+              <SpexAvatar size={44} state={spexState} clickable />
             </div>
-            <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-              {subtitleParts.join(' · ')}
-            </p>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                <h2 className="text-sm sm:text-base font-semibold text-slate-900 dark:text-slate-100">
+                  Spex Portfolio Report
+                </h2>
+                {ai && !isLoading && (
+                  <span className={`text-xs font-medium ${moodTextClass(ai.mood)}`}>
+                    {ai.verdictLabel}
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                {subtitleParts.join(' · ')}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => onRegenerate(true)}
+              disabled={isLoading}
+              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+              {isLoading ? 'Writing…' : 'Regenerate'}
+            </button>
+
+            {!isPrivacyMode && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyMarkdown()}
+                  title="Copy report as Markdown"
+                  aria-label="Copy report as Markdown"
+                  className="inline-flex items-center justify-center h-8 w-8 rounded-lg border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 shrink-0"
+                >
+                  {copied ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDownloadMarkdown}
+                  title="Download Markdown report"
+                  aria-label="Download Markdown report"
+                  className="inline-flex items-center justify-center h-8 w-8 rounded-lg border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 shrink-0"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                </button>
+              </>
+            )}
+
+            <button
+              type="button"
+              onClick={onToggleCollapse}
+              aria-expanded={!isCollapsed}
+              aria-label={isCollapsed ? 'Expand Spex report' : 'Collapse Spex report'}
+              className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+            >
+              {isCollapsed ? (
+                <>
+                  <ChevronDown className="h-3.5 w-3.5" />
+                  Read report
+                </>
+              ) : (
+                <>
+                  <ChevronUp className="h-3.5 w-3.5" />
+                  Collapse
+                </>
+              )}
+            </button>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800/80">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap">
+              AI Engine
+            </span>
+            <div
+              role="group"
+              aria-label="Report AI engine"
+              data-testid="spex-report-provider-switcher"
+              className="inline-flex rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-0.5 text-xs shrink-0"
+            >
+              {AI_ENGINE_OPTIONS.map((eng) => {
+                const isActive = activeEngineCategory === eng.category;
+                return (
+                  <button
+                    key={eng.id}
+                    type="button"
+                    title={eng.title}
+                    aria-pressed={isActive}
+                    disabled={isLoading && isActive}
+                    onClick={() => onChangeAiModel(eng.id)}
+                    className={`px-2.5 py-1 rounded-md font-medium whitespace-nowrap shrink-0 transition-colors disabled:opacity-70 ${engineButtonClass(
+                      eng.category,
+                      isActive
+                    )}`}
+                  >
+                    {eng.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-0.5 text-xs overflow-x-auto max-w-full">
             {FOCUS_OPTIONS.map((opt) => (
               <button
@@ -349,59 +499,6 @@ export const SpexStockReportPanel: React.FC<SpexStockReportPanelProps> = ({
               </button>
             ))}
           </div>
-
-          <button
-            type="button"
-            onClick={() => onRegenerate(true)}
-            disabled={isLoading}
-            className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${isLoading ? 'animate-spin' : ''}`} />
-            {isLoading ? 'Writing…' : 'Regenerate'}
-          </button>
-
-          {!isPrivacyMode && (
-            <>
-              <button
-                type="button"
-                onClick={() => void handleCopyMarkdown()}
-                title="Copy report as Markdown"
-                aria-label="Copy report as Markdown"
-                className="inline-flex items-center justify-center h-8 w-8 rounded-lg border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 shrink-0"
-              >
-                {copied ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
-              </button>
-              <button
-                type="button"
-                onClick={handleDownloadMarkdown}
-                title="Download Markdown report"
-                aria-label="Download Markdown report"
-                className="inline-flex items-center justify-center h-8 w-8 rounded-lg border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 shrink-0"
-              >
-                <Download className="h-3.5 w-3.5" />
-              </button>
-            </>
-          )}
-
-          <button
-            type="button"
-            onClick={onToggleCollapse}
-            aria-expanded={!isCollapsed}
-            aria-label={isCollapsed ? 'Expand Spex report' : 'Collapse Spex report'}
-            className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
-          >
-            {isCollapsed ? (
-              <>
-                <ChevronDown className="h-3.5 w-3.5" />
-                Read report
-              </>
-            ) : (
-              <>
-                <ChevronUp className="h-3.5 w-3.5" />
-                Collapse
-              </>
-            )}
-          </button>
         </div>
       </div>
 
@@ -522,23 +619,51 @@ export const SpexStockReportPanel: React.FC<SpexStockReportPanelProps> = ({
             )}
 
             {!isLoading && (requestError || (report && report.aiStatus !== 'ready')) && (
-              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 py-3 px-3.5 rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/25 text-xs text-amber-900 dark:text-amber-200">
+              <div className="flex flex-col gap-3 py-3 px-3.5 rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/25 text-xs text-amber-900 dark:text-amber-200">
                 <div className="flex items-start gap-2">
                   <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
-                  <span>
+                  <span className="leading-relaxed">
                     {requestError ||
                       report?.aiError ||
                       'Spex AI narrative is temporarily unavailable. Your verified figures are shown above.'}
                   </span>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => onRegenerate(true)}
-                  className="inline-flex items-center gap-1 h-8 px-3 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-medium whitespace-nowrap shrink-0 self-start sm:self-auto"
-                >
-                  <RefreshCw className="h-3.5 w-3.5" />
-                  Retry
-                </button>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div
+                    role="group"
+                    aria-label="Switch report AI engine"
+                    data-testid="spex-report-error-provider-switcher"
+                    className="inline-flex rounded-lg border border-amber-300/80 dark:border-amber-800/70 bg-white/80 dark:bg-slate-950/70 p-0.5 text-xs shrink-0"
+                  >
+                    {AI_ENGINE_OPTIONS.map((eng) => {
+                      const isActive = activeEngineCategory === eng.category;
+                      return (
+                        <button
+                          key={eng.id}
+                          type="button"
+                          title={eng.title}
+                          aria-pressed={isActive}
+                          onClick={() => onChangeAiModel(eng.id)}
+                          className={`px-2.5 py-1 rounded-md font-medium whitespace-nowrap shrink-0 transition-colors ${engineButtonClass(
+                            eng.category,
+                            isActive
+                          )}`}
+                        >
+                          {eng.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => onRegenerate(true)}
+                    className="inline-flex items-center gap-1 h-8 px-3 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-medium whitespace-nowrap shrink-0"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    Retry
+                  </button>
+                </div>
               </div>
             )}
 

@@ -494,6 +494,12 @@ export class InvestmentController {
       const displayCurrency: 'MAD' | 'USD' = rawCurrency === 'USD' ? 'USD' : 'MAD';
       const includeCrypto = req.body?.includeCrypto === true;
       const forceRefresh = req.body?.forceRefresh === true;
+      const rawModel =
+        typeof req.body?.preferredModel === 'string'
+          ? req.body.preferredModel.trim()
+          : typeof req.body?.aiProvider === 'string'
+          ? req.body.aiProvider.trim()
+          : 'auto';
 
       const report = await spexStockReportService.generateReport(req.dbUser.id, {
         focus,
@@ -501,6 +507,7 @@ export class InvestmentController {
         displayCurrency,
         includeCrypto,
         forceRefresh,
+        preferredModel: rawModel || 'auto',
       });
       return res.json(report);
     } catch (e: any) {
