@@ -36,17 +36,26 @@ export interface CashRecoveryPlanItem {
   sourceBankWalletName: string;
   destinationCashWalletId: string;
   destinationCashWalletName: string;
+  destinationWalletType?: string;
   amountMad: number;
 }
 
 export interface MonthlyPocketSweepPlan {
   sweepMode: PocketSweepMode;
+  depositWalletId: string | null;
+  depositWalletName: string | null;
+  protectedPayablesMad: number;
   sweeps: SweepTransferPlanItem[];
+  /** All Phase 3 spendable-wallet recoveries (Cash + any swept secondary Bank wallets). */
+  walletRecoveries: CashRecoveryPlanItem[];
+  /** Backward-compatible alias for `walletRecoveries`. */
   cashRecoveries: CashRecoveryPlanItem[];
   sweptBankAmountMad: number;
   sweptCashAmountMad: number;
   totalSweptAmountMad: number;
   recoveredCashAmountMad: number;
+  /** Guaranteed >= 0 resulting balance on the deposit wallet after Phase 1 + Phase 2 + Phase 3. */
+  projectedDepositWalletBalanceMad: number;
 }
 
 export interface ClosingPeriodInfo {
@@ -57,6 +66,18 @@ export interface ClosingPeriodInfo {
   incomingMonth: number;
   isYearEnd: boolean;
   closingCalendarYear: number;
+}
+
+export interface DueBeforePaydayResult {
+  totalMad: number;
+  billCount: number;
+  items: Array<{
+    id: string;
+    title: string;
+    amountMad: number;
+    dueDate: string;
+    source: 'payable' | 'occurrence' | 'subscription';
+  }>;
 }
 
 export interface YearlyMonthMetric {
@@ -143,33 +164,204 @@ const round2 = (value: number): number => Math.round((value + Number.EPSILON) * 
 const isCreditLiabilityWallet = (w: CloseoutWalletInput): boolean =>
   w.accountSubtype === 'CreditCard' || w.accountSubtype === 'Overdraft' || w.accountSubtype === 'BNPL';
 
+const isSpendableWallet = (w: CloseoutWalletInput): boolean =>
+  !isCreditLiabilityWallet(w) && (w.type === 'Bank' || w.type === 'Cash');
+
+const toIsoDateDay = (value: Date | string | null | undefined): string | null => {
+  if (!value) return null;
+  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value.trim())) {
+    return value.trim();
+  }
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return null;
+  return d.toISOString().slice(0, 10);
+};
+
 /**
- * Returns a timestamp strictly inside the closing financial period (the calendar day
- * BEFORE the incoming payroll date) across UTC-12..UTC+1 so both `isInFinancialMonth`
- * and `financialEngine.ts` opening-balance calculations isolate closing sweeps from
- * the incoming cycle.
+ * Returns a timestamp strictly BEFORE `receivedDate` (same calendar day, right before
+ * the salary deposit lands) so:
+ *  - Pre-salary expenses on payday stay in the closing financial month.
+ *  - Pre-deposit sweeps land right after those morning expenses and strictly inside the closing month.
+ *  - Salary deposit at `receivedDate` starts the new financial month cleanly.
  */
 export function computeClosingSweepTimestamp(receivedDate: Date, offsetSeconds = 0): Date {
-  const prevDay = new Date(
-    Date.UTC(
-      receivedDate.getUTCFullYear(),
-      receivedDate.getUTCMonth(),
-      receivedDate.getUTCDate() - 1,
-      22,
-      55,
-      offsetSeconds,
-      0
-    )
-  );
-  return prevDay;
+  const secondsBefore = Math.max(2, 30 - Math.max(0, Math.min(28, offsetSeconds)));
+  return new Date(receivedDate.getTime() - secondsBefore * 1000);
 }
 
 /**
- * Returns a timestamp strictly inside the incoming financial period (1 minute after
- * salary deposit) so Cash Pocket Recovery is attributed to the incoming payroll.
+ * Returns a timestamp strictly AFTER `receivedDate` (a few seconds after salary lands)
+ * so post-deposit spendable wallet recoveries belong cleanly to the incoming financial month.
  */
 export function computeCashRecoveryTimestamp(receivedDate: Date, index = 0): Date {
-  return new Date(receivedDate.getTime() + (60 + index * 10) * 1000);
+  return new Date(receivedDate.getTime() + (2 + index * 2) * 1000);
+}
+
+/**
+ * Computes unpaid payables & pending bill/commitment occurrences whose due date is
+ * strictly BEFORE the planned payday date (`dueDate < plannedPaydayDate`).
+ * Bills due ON or AFTER the planned payday are paid from the new month's salary and
+ * are intentionally NOT held back from the closing sweep.
+ */
+export function computeObligationsDueBeforePayday(params: {
+  plannedPaydayDate: Date | string;
+  debts?: Array<{
+    id: string;
+    type?: string | null;
+    status?: string | null;
+    personName?: string | null;
+    remainingBalance?: string | number | null;
+    dueDate?: Date | string | null;
+  }>;
+  occurrences?: Array<{
+    id: string;
+    sourceType?: string | null;
+    sourceId?: string | null;
+    kind?: string | null;
+    title?: string | null;
+    status?: string | null;
+    expectedAmount?: string | number | null;
+    amountExpected?: string | number | null;
+    paidAmount?: string | number | null;
+    expectedDate?: Date | string | null;
+    dueDate?: Date | string | null;
+    linkedDebtId?: string | null;
+    isNonCashEvent?: boolean | null;
+  }>;
+  subscriptions?: Array<{
+    id: string;
+    name?: string | null;
+    amount?: string | number | null;
+    nextBillingDate?: Date | string | null;
+    status?: string | null;
+  }>;
+}): DueBeforePaydayResult {
+  const cutoffDay = toIsoDateDay(params.plannedPaydayDate);
+  if (!cutoffDay) {
+    return { totalMad: 0, billCount: 0, items: [] };
+  }
+
+  const items: DueBeforePaydayResult['items'] = [];
+  const coveredDebtIds = new Set<string>();
+  const coveredSubIds = new Set<string>();
+
+  for (const occ of params.occurrences || []) {
+    if (occ.isNonCashEvent) continue;
+    const status = String(occ.status || '').toLowerCase();
+    if (status !== 'scheduled' && status !== 'pending' && status !== 'overdue' && status !== 'partial') {
+      continue;
+    }
+    const kind = String(occ.sourceType || occ.kind || '').toLowerCase();
+    // Only protect outgoing obligations (bills, subscriptions, payable installments)
+    if (
+      kind === 'income' ||
+      kind === 'recurring_income' ||
+      kind === 'payroll' ||
+      kind === 'debt_receivable' ||
+      kind === 'receivable'
+    ) {
+      continue;
+    }
+    const dueDay = toIsoDateDay(occ.expectedDate ?? occ.dueDate);
+    if (!dueDay || dueDay >= cutoffDay) continue;
+    const expected = Number(occ.expectedAmount ?? occ.amountExpected ?? 0);
+    const paid = status === 'partial' ? Number(occ.paidAmount ?? 0) : 0;
+    const amt = round2(Math.max(0, expected - paid));
+    if (!Number.isFinite(amt) || amt < 0.01) continue;
+    if (occ.linkedDebtId) {
+      coveredDebtIds.add(occ.linkedDebtId);
+    }
+    if (occ.sourceId) {
+      if (kind === 'debt_installment' || kind === 'debt' || kind === 'payable') {
+        coveredDebtIds.add(occ.sourceId);
+      } else if (kind === 'subscription') {
+        coveredSubIds.add(occ.sourceId);
+      }
+    }
+    items.push({
+      id: occ.id,
+      title: occ.title || 'Scheduled bill',
+      amountMad: amt,
+      dueDate: dueDay,
+      source: 'occurrence',
+    });
+  }
+
+  for (const sub of params.subscriptions || []) {
+    const status = String(sub.status || '').toLowerCase();
+    if (status !== 'active') continue;
+    if (coveredSubIds.has(sub.id)) continue;
+    const dueDay = toIsoDateDay(sub.nextBillingDate);
+    if (!dueDay || dueDay >= cutoffDay) continue;
+    const amt = round2(Number(sub.amount || 0));
+    if (!Number.isFinite(amt) || amt < 0.01) continue;
+    items.push({
+      id: sub.id,
+      title: sub.name || 'Recurring bill',
+      amountMad: amt,
+      dueDate: dueDay,
+      source: 'subscription',
+    });
+  }
+
+  for (const debt of params.debts || []) {
+    if (debt.type !== 'Payable' || debt.status !== 'Pending') continue;
+    if (coveredDebtIds.has(debt.id)) continue;
+    const dueDay = toIsoDateDay(debt.dueDate);
+    // Only hold back payables explicitly due strictly BEFORE the planned payday
+    if (!dueDay || dueDay >= cutoffDay) continue;
+    const amt = round2(Number(debt.remainingBalance || 0));
+    if (!Number.isFinite(amt) || amt < 0.01) continue;
+    items.push({
+      id: debt.id,
+      title: debt.personName ? `Payable: ${debt.personName}` : 'Unpaid payable',
+      amountMad: amt,
+      dueDate: dueDay,
+      source: 'payable',
+    });
+  }
+
+  const totalMad = round2(items.reduce((sum, item) => sum + item.amountMad, 0));
+  return {
+    totalMad,
+    billCount: items.length,
+    items,
+  };
+}
+
+/**
+ * Matches an incoming manual Income transaction against an `'expected'` payroll within ±12 days
+ * so the user can 1-click confirm the planned payroll instead of creating a duplicate deposit.
+ */
+export function findMatchingExpectedPayroll<
+  T extends { id: string; scheduledFor: string | Date; amount: string | number; status?: string | null; walletId?: string | null }
+>(
+  payrolls: T[],
+  txDate: Date | string,
+  txAmountMad: number,
+  txWalletId?: string | null,
+  windowDays = 12
+): T | null {
+  const target = new Date(txDate);
+  if (Number.isNaN(target.getTime()) || !Number.isFinite(txAmountMad) || txAmountMad <= 0) {
+    return null;
+  }
+  const windowMs = windowDays * 86_400_000;
+
+  const candidates = payrolls
+    .filter((p) => (p.status || 'expected') === 'expected')
+    .map((p) => {
+      const pDate = new Date(p.scheduledFor);
+      const diffMs = Math.abs(pDate.getTime() - target.getTime());
+      const pAmt = Number(p.amount || 0);
+      const amountRatio = pAmt > 0 ? Math.abs(txAmountMad - pAmt) / pAmt : 1;
+      const sameWallet = Boolean(txWalletId && p.walletId && txWalletId === p.walletId);
+      return { payroll: p, diffMs, amountRatio, sameWallet };
+    })
+    .filter((c) => c.diffMs <= windowMs && (c.amountRatio <= 0.3 || (c.sameWallet && c.amountRatio <= 0.5)))
+    .sort((a, b) => a.diffMs - b.diffMs);
+
+  return candidates[0]?.payroll ?? null;
 }
 
 /**
@@ -215,7 +407,7 @@ export function resolveClosingPeriodInfo(
   const incomingYear = Number(nextYearStr);
   const incomingMonth = Number(nextMonthStr);
 
-  // The closing period ends the day BEFORE the payroll date.
+  // The closing period ends right before the payroll date.
   // For Dec 25 payday -> closingEnd is Dec 24 (month 11, year Y).
   // For Jan 1 payday -> closingEnd is Dec 31 (month 11, year Y-1).
   const closingEnd = new Date(
@@ -236,21 +428,29 @@ export function resolveClosingPeriodInfo(
 }
 
 /**
- * Pure planner for end-of-cycle pocket sweeps & incoming-payroll Cash recovery.
+ * Pure planner for end-of-cycle pocket sweeps & post-deposit spendable-wallet recovery.
  *
- * In default `bank_and_cash_recover` mode:
- *  1. 100% of positive Main Bank balance is swept to Savings (dated end of closing cycle).
- *  2. 100% of positive Cash wallet balance(s) is swept to Savings (dated end of closing cycle),
- *     giving 100% accurate end-of-cycle saved analytics across Bank + Cash.
- *  3. Immediately after the new salary lands in Main Bank, the exact Cash balance that
- *     physically remains in the user's pocket is transferred from Main Bank -> Cash
- *     (dated inside the incoming cycle), so Cash stays accurate AND is funded out of the
- *     incoming payroll rather than inflating the new cycle above the salary!
+ * Key invariants:
+ *  1. `depositWallet` (the exact wallet receiving the salary in Phase 2) protects unpaid
+ *     obligations due strictly BEFORE the planned payday (`dueBeforePaydayObligationsMad`),
+ *     plus `pendingPayablesMad` in `safe_surplus_only` mode. Bills due on/after the planned
+ *     payday are NOT held back from the sweep.
+ *  2. In `bank_and_cash_recover` mode:
+ *     - Phase 1 sweeps excess balance from `depositWallet` AND 100% of all other spendable
+ *       wallets (Cash wallets + secondary non-deposit Bank wallets) to Savings at the close
+ *       of the ending cycle.
+ *     - Phase 2 deposits `incomingSalaryMad` into `depositWallet`.
+ *     - Phase 3 restores EVERY non-deposit spendable wallet that was swept back to its exact
+ *       pre-sweep physical balance strictly FROM `depositWallet` (because the virtual savings
+ *       sweep does not move money in real banks/pockets), capped at `depositWallet`'s available
+ *       post-deposit balance (`>= 0`) so NO bank wallet can EVER go negative.
  */
 export function planMonthlyPocketSweep(params: {
   wallets: CloseoutWalletInput[];
   walletBalances: Record<string, number>;
   pendingPayablesMad: number;
+  /** Unpaid payables & bills due strictly BEFORE the originally planned payday. */
+  dueBeforePaydayObligationsMad?: number;
   sweepMode: PocketSweepMode;
   depositWalletId?: string | null;
   destinationSavingsWalletId?: string | null;
@@ -260,88 +460,124 @@ export function planMonthlyPocketSweep(params: {
     wallets,
     walletBalances,
     pendingPayablesMad,
+    dueBeforePaydayObligationsMad = 0,
     sweepMode,
     depositWalletId,
     destinationSavingsWalletId,
     incomingSalaryMad,
   } = params;
 
+  const eligibleWallets = wallets.filter(
+    (w) => isSpendableWallet(w) && w.id !== destinationSavingsWalletId
+  );
+
+  // Resolve the exact wallet that receives the incoming payroll deposit in Phase 2
+  const depositWallet =
+    eligibleWallets.find((w) => w.id === depositWalletId) ||
+    wallets.find((w) => w.id === depositWalletId && !isCreditLiabilityWallet(w) && w.id !== destinationSavingsWalletId) ||
+    eligibleWallets.find((w) => w.type === 'Bank' && w.isMain) ||
+    eligibleWallets.find((w) => w.type === 'Bank') ||
+    eligibleWallets[0] ||
+    null;
+
+  const depositRawBal = depositWallet ? Number(walletBalances[depositWallet.id] ?? 0) : 0;
+
   if (sweepMode === 'disabled') {
     return {
       sweepMode,
+      depositWalletId: depositWallet?.id ?? null,
+      depositWalletName: depositWallet?.name ?? null,
+      protectedPayablesMad: 0,
       sweeps: [],
+      walletRecoveries: [],
       cashRecoveries: [],
       sweptBankAmountMad: 0,
       sweptCashAmountMad: 0,
       totalSweptAmountMad: 0,
       recoveredCashAmountMad: 0,
+      projectedDepositWalletBalanceMad: round2(depositRawBal + Math.max(0, incomingSalaryMad)),
     };
   }
 
-  const eligibleWallets = wallets.filter(
-    (w) => !isCreditLiabilityWallet(w) && w.id !== destinationSavingsWalletId
-  );
-
-  const mainBankWallet =
-    eligibleWallets.find((w) => w.id === depositWalletId && w.type === 'Bank') ||
-    eligibleWallets.find((w) => w.type === 'Bank' && w.isMain) ||
-    eligibleWallets.find((w) => w.type === 'Bank') ||
-    null;
-
-  const cashWallets = eligibleWallets.filter((w) => w.type === 'Cash');
+  const protectedAmountMad =
+    sweepMode === 'safe_surplus_only'
+      ? round2(Math.max(0, pendingPayablesMad, dueBeforePaydayObligationsMad))
+      : round2(Math.max(0, dueBeforePaydayObligationsMad));
 
   const sweeps: SweepTransferPlanItem[] = [];
-  const cashRecoveries: CashRecoveryPlanItem[] = [];
+  const walletRecoveries: CashRecoveryPlanItem[] = [];
 
-  if (mainBankWallet) {
-    const rawBankBal = Number(walletBalances[mainBankWallet.id] ?? 0);
-    let bankSweep = 0;
-    if (sweepMode === 'safe_surplus_only') {
-      bankSweep = Math.max(0, rawBankBal - Math.max(0, pendingPayablesMad));
-    } else {
-      bankSweep = Math.max(0, rawBankBal);
-    }
-    bankSweep = round2(bankSweep);
-    if (bankSweep >= 0.01) {
+  let depositSweptMad = 0;
+
+  // 1) Sweep the deposit wallet (protecting obligations due strictly before planned payday)
+  if (depositWallet) {
+    const rawBal = Number(walletBalances[depositWallet.id] ?? 0);
+    const sweepAmt = round2(Math.max(0, rawBal - protectedAmountMad));
+    if (sweepAmt >= 0.01) {
+      depositSweptMad = sweepAmt;
       sweeps.push({
-        sourceWalletId: mainBankWallet.id,
-        sourceWalletName: mainBankWallet.name,
-        sourceWalletType: mainBankWallet.type,
-        amountMad: bankSweep,
-        kind: 'bank_sweep',
+        sourceWalletId: depositWallet.id,
+        sourceWalletName: depositWallet.name,
+        sourceWalletType: depositWallet.type,
+        amountMad: sweepAmt,
+        kind: depositWallet.type === 'Cash' ? 'cash_sweep' : 'bank_sweep',
       });
     }
   }
 
-  const shouldSweepCash =
+  // Remaining obligations not covered by depositWallet can still be protected across other spendable wallets
+  let remainingProtectionMad = round2(
+    Math.max(0, protectedAmountMad - Math.max(0, depositRawBal - depositSweptMad))
+  );
+
+  // 2) Sweep other spendable wallets (Cash + any secondary Bank wallets)
+  const shouldSweepOtherSpendable =
     sweepMode === 'bank_and_cash_recover' || sweepMode === 'all_pocket_no_recover';
 
-  if (shouldSweepCash) {
-    let remainingSalaryCapacity = Math.max(0, round2(incomingSalaryMad));
+  // Phase 3 recovery MUST come strictly from `depositWallet` after salary lands,
+  // and NEVER exceed `depositWallet`'s post-deposit spendable balance (excluding protected bills).
+  const depositPostSweepBal = round2(depositRawBal - depositSweptMad);
+  const depositAvailableAfterSalary = round2(
+    Math.max(0, depositPostSweepBal + Math.max(0, incomingSalaryMad) - Math.min(protectedAmountMad, Math.max(0, depositPostSweepBal)))
+  );
+  // Absolute ceiling so depositWallet balance itself can NEVER drop below 0
+  const hardCeilingAfterSalary = round2(Math.max(0, depositPostSweepBal + Math.max(0, incomingSalaryMad)));
+  let remainingRecoveryCapacity = Math.min(depositAvailableAfterSalary, hardCeilingAfterSalary);
 
-    for (const cashWallet of cashWallets) {
-      const rawCashBal = round2(Math.max(0, Number(walletBalances[cashWallet.id] ?? 0)));
-      if (rawCashBal < 0.01) continue;
+  if (shouldSweepOtherSpendable) {
+    const otherSpendableWallets = eligibleWallets.filter((w) => w.id !== depositWallet?.id);
+
+    for (const wallet of otherSpendableWallets) {
+      const rawBal = round2(Math.max(0, Number(walletBalances[wallet.id] ?? 0)));
+      if (rawBal < 0.01) continue;
+
+      const keptForObligations = round2(Math.min(rawBal, remainingProtectionMad));
+      remainingProtectionMad = round2(remainingProtectionMad - keptForObligations);
+
+      const sweepAmt = round2(Math.max(0, rawBal - keptForObligations));
+      if (sweepAmt < 0.01) continue;
 
       sweeps.push({
-        sourceWalletId: cashWallet.id,
-        sourceWalletName: cashWallet.name,
-        sourceWalletType: cashWallet.type,
-        amountMad: rawCashBal,
-        kind: 'cash_sweep',
+        sourceWalletId: wallet.id,
+        sourceWalletName: wallet.name,
+        sourceWalletType: wallet.type,
+        amountMad: sweepAmt,
+        kind: wallet.type === 'Cash' ? 'cash_sweep' : 'bank_sweep',
       });
 
-      if (sweepMode === 'bank_and_cash_recover' && mainBankWallet && remainingSalaryCapacity >= 0.01) {
-        const recoverAmt = round2(Math.min(rawCashBal, remainingSalaryCapacity));
+      // Phase 3: restore exact swept amount back to this spendable wallet from the incoming payroll in depositWallet
+      if (sweepMode === 'bank_and_cash_recover' && depositWallet && remainingRecoveryCapacity >= 0.01) {
+        const recoverAmt = round2(Math.min(sweepAmt, remainingRecoveryCapacity));
         if (recoverAmt >= 0.01) {
-          cashRecoveries.push({
-            sourceBankWalletId: mainBankWallet.id,
-            sourceBankWalletName: mainBankWallet.name,
-            destinationCashWalletId: cashWallet.id,
-            destinationCashWalletName: cashWallet.name,
+          walletRecoveries.push({
+            sourceBankWalletId: depositWallet.id,
+            sourceBankWalletName: depositWallet.name,
+            destinationCashWalletId: wallet.id,
+            destinationCashWalletName: wallet.name,
+            destinationWalletType: wallet.type,
             amountMad: recoverAmt,
           });
-          remainingSalaryCapacity = round2(remainingSalaryCapacity - recoverAmt);
+          remainingRecoveryCapacity = round2(remainingRecoveryCapacity - recoverAmt);
         }
       }
     }
@@ -355,17 +591,25 @@ export function planMonthlyPocketSweep(params: {
   );
   const totalSweptAmountMad = round2(sweptBankAmountMad + sweptCashAmountMad);
   const recoveredCashAmountMad = round2(
-    cashRecoveries.reduce((sum, r) => sum + r.amountMad, 0)
+    walletRecoveries.reduce((sum, r) => sum + r.amountMad, 0)
+  );
+  const projectedDepositWalletBalanceMad = round2(
+    depositPostSweepBal + Math.max(0, incomingSalaryMad) - recoveredCashAmountMad
   );
 
   return {
     sweepMode,
+    depositWalletId: depositWallet?.id ?? null,
+    depositWalletName: depositWallet?.name ?? null,
+    protectedPayablesMad: protectedAmountMad,
     sweeps,
-    cashRecoveries,
+    walletRecoveries,
+    cashRecoveries: walletRecoveries,
     sweptBankAmountMad,
     sweptCashAmountMad,
     totalSweptAmountMad,
     recoveredCashAmountMad,
+    projectedDepositWalletBalanceMad,
   };
 }
 

@@ -33,7 +33,8 @@ export function computeFinancialState(input: FinancialEngineInput) {
   const now = input.now || new Date();
   const toCalendarDay = (date: Date) => new Date(date.getFullYear(), date.getMonth(), date.getDate());
   const today = toCalendarDay(now);
-  const currentFm = getCurrentFinancialMonth(input.payrolls, now);
+  const preferredPaydayDay = input.userSettings?.payday ?? null;
+  const currentFm = getCurrentFinancialMonth(input.payrolls, now, preferredPaydayDay);
 
   const userWallets = input.wallets || [];
   const mainBank =
@@ -179,7 +180,9 @@ export function computeFinancialState(input: FinancialEngineInput) {
     const netExpense = Math.max(0, txAmount - reimbursableAmt);
     const isReimbInflow = tx.type === 'Income' && isReimbursementIncome(tx);
 
-    if (transactionDay < today) {
+    const isBeforeActiveCycle = Boolean(currentFm && txDate.getTime() < currentFm.start.getTime());
+
+    if (transactionDay < today || isBeforeActiveCycle) {
       applyTransaction(tx, openingWalletBalances);
     }
     if (transactionDay <= today) {
@@ -187,7 +190,7 @@ export function computeFinancialState(input: FinancialEngineInput) {
     }
 
     const inCurrentMonth = currentFm
-      ? isInFinancialMonth(txDate, input.payrolls, currentFm.year, currentFm.month)
+      ? (txDate.getTime() >= currentFm.start.getTime() && txDate.getTime() <= currentFm.end.getTime())
       : (transactionDay.getFullYear() === today.getFullYear() && transactionDay.getMonth() === today.getMonth());
 
     if (inCurrentMonth && transactionDay <= today) {
@@ -239,7 +242,7 @@ export function computeFinancialState(input: FinancialEngineInput) {
       if (tx.type === 'Expense' && ['💳 Debt & Obligations', 'Debt Repayment', 'Loan', '🔄 Transfer', 'Transfer'].includes(tx.category || '')) debtRepayments += netExpense;
       if (tx.type === 'Expense' && !isPayableTx && reimbursableAmt > 0) reimbursements += reimbursableAmt;
     }
-    if (transactionDay.getTime() === today.getTime()) {
+    if (transactionDay.getTime() === today.getTime() && !isBeforeActiveCycle) {
       if (tx.type === 'Expense') {
         if (!isCapitalReserveOutflow) {
           dailySpent += netExpense;
@@ -302,7 +305,7 @@ export function computeFinancialState(input: FinancialEngineInput) {
   const openingLiquidity = userWallets.length > 0
     ? userWallets.filter(w => !isCreditLiabilityWallet(w)).reduce((sum, w) => sum + (openingWalletBalances[w.id] || 0), 0)
     : (openingWalletBalances.Bank || 0) + (openingWalletBalances.Cash || 0) + (openingWalletBalances.Savings || 0) + (openingWalletBalances.Investment || 0);
-  const nextPayroll = getNextPayroll(input.payrolls, now);
+  const nextPayroll = getNextPayroll(input.payrolls, now, preferredPaydayDay);
   const nextPayday = nextPayroll ? toCalendarDay(new Date(nextPayroll.scheduledFor)) : null;
   const daysUntilPayday = nextPayday ? Math.max(0, Math.round((nextPayday.getTime() - today.getTime()) / 86_400_000)) : 0;
   
@@ -464,8 +467,13 @@ export function computeFinancialState(input: FinancialEngineInput) {
     financialPeriodStart: currentFm ? currentFm.start.toISOString() : null,
     financialPeriodEnd: currentFm ? currentFm.end.toISOString() : null,
     nextPayrollDate: nextPayroll ? new Date(nextPayroll.scheduledFor).toISOString() : null,
+    isProjectedPayday: Boolean(currentFm?.isProjectedEnd),
     financialMonthReady: Boolean(currentFm),
-    financialMonthMessage: currentFm ? null : 'Add a payroll for this month and the next month in Financial Calendar to define your financial period.',
+    financialMonthMessage: currentFm
+      ? currentFm.isProjectedEnd
+        ? 'Next month payday is projected from your usual cycle. Set your exact next payday in Financial Calendar or with Spex.'
+        : null
+      : 'Add a payroll for this month and the next month in Financial Calendar to define your financial period.',
     emergencyBuffer,
     safeToSpend,
     pendingPayables,

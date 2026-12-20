@@ -4,16 +4,17 @@ import { Input } from './ui/Input';
 import { Select } from './ui/Select';
 import { Card, CardContent, CardHeader, CardTitle } from './ui/Card';
 import { useAuth } from '../context/AuthContext';
-import { Transaction } from '../types';
+import { Transaction, Payroll } from '../types';
 import { expenseCategories, incomeAndTransferCategories, normalizeCategory } from '../lib/categories';
 import {
   parseCategorySplitsJson,
   primaryCategoryForSplits,
   validateCategorySplits,
 } from '../lib/categorySplits';
+import { findMatchingExpectedPayroll } from '../lib/cycleCloseout';
 import { getApiUrl } from '../lib/capacitorBridge';
 import { dashboardService } from '../services/api/dashboardService';
-import { Trash2, AlertCircle, Plus, Users, Clock, Percent, Landmark, Layers } from 'lucide-react';
+import { Trash2, AlertCircle, Plus, Users, Clock, Percent, Landmark, Layers, CheckCircle2 } from 'lucide-react';
 
 type FormData = {
   amount: string;
@@ -61,6 +62,7 @@ interface TransactionFormProps {
   onCancel?: () => void;
   wallets?: { id: string; name: string; type?: string; isMain?: boolean }[];
   contexts?: any[];
+  payrolls?: Payroll[];
   onDelete?: (id: string) => Promise<void> | void;
 }
 
@@ -72,6 +74,7 @@ export default function TransactionForm({
   onCancel,
   wallets,
   contexts = [],
+  payrolls = [],
   onDelete,
 }: TransactionFormProps) {
   const { token } = useAuth();
@@ -120,6 +123,40 @@ export default function TransactionForm({
   const [assetIsLiquid, setAssetIsLiquid] = useState(false);
 
   const isPayroll = Boolean(transaction?.payrollId);
+  const [confirmingMatchedPayroll, setConfirmingMatchedPayroll] = useState(false);
+
+  const matchedExpectedPayroll = !isEditing && formData.type === 'Income'
+    ? findMatchingExpectedPayroll(
+        payrolls,
+        formData.transaction_date,
+        Number(formData.amount || 0),
+        formData.walletId || null
+      )
+    : null;
+
+  const handleConfirmMatchedPayroll = async () => {
+    if (!matchedExpectedPayroll || !token) return;
+    setConfirmingMatchedPayroll(true);
+    setError('');
+    try {
+      const amt = Number(formData.amount || matchedExpectedPayroll.amount || 0);
+      await dashboardService.confirmPayroll(
+        matchedExpectedPayroll.id,
+        {
+          confirmedAmount: amt > 0 ? amt : undefined,
+          confirmedDate: formData.transaction_date || undefined,
+          walletId: formData.walletId || matchedExpectedPayroll.walletId || undefined,
+          varianceNotes: formData.notes?.trim() || undefined,
+        },
+        token
+      );
+      onSuccess();
+    } catch (e: any) {
+      setError(e?.message || 'Failed to confirm expected payroll');
+    } finally {
+      setConfirmingMatchedPayroll(false);
+    }
+  };
 
   const handleDelete = async () => {
     if (!transaction || !onDelete) return;
@@ -749,6 +786,34 @@ export default function TransactionForm({
                   This date controls your reports, budgets, and trends.
                 </p>
               </div>
+              {matchedExpectedPayroll && (
+                <div
+                  data-testid="tx-form-expected-payroll-match"
+                  className="rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/80 dark:bg-emerald-950/40 p-3 space-y-2"
+                >
+                  <div className="flex items-start gap-2">
+                    <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                    <div className="text-xs text-emerald-900 dark:text-emerald-100 space-y-0.5">
+                      <p className="font-semibold">
+                        Matches expected salary ({Number(matchedExpectedPayroll.amount).toLocaleString()} MAD planned for {new Date(matchedExpectedPayroll.scheduledFor).toISOString().slice(0, 10)})
+                      </p>
+                      <p className="text-[11px] text-emerald-800/90 dark:text-emerald-200/80">
+                        Confirm it as your salary deposit to move the planned payday to {formData.transaction_date}, run your end-of-cycle sweep, and prevent a duplicate auto-deposit.
+                      </p>
+                    </div>
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={confirmingMatchedPayroll}
+                    onClick={handleConfirmMatchedPayroll}
+                    className="w-full bg-emerald-600 hover:bg-emerald-700 text-white text-xs"
+                  >
+                    <Landmark className="mr-1.5 h-3.5 w-3.5" />
+                    {confirmingMatchedPayroll ? 'Confirming Salary Deposit...' : 'Confirm as Salary Deposit Instead'}
+                  </Button>
+                </div>
+              )}
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div className="space-y-2">
                   <label className="text-sm font-medium">

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   CalendarCheck2,
   Sparkles,
@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   Banknote,
   FileSpreadsheet,
+  ShieldCheck,
   X,
 } from 'lucide-react';
 import {
@@ -59,8 +60,35 @@ export const PaydayCycleCloseoutBanner: React.FC<PaydayCycleCloseoutBannerProps>
   const [isRollingBudgets, setIsRollingBudgets] = useState(false);
   const [isConfirmingPayroll, setIsConfirmingPayroll] = useState(false);
   const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
+  const [automationSettings, setAutomationSettings] = useState<{
+    autoDepositPayroll: boolean;
+    sweepMode: string;
+  } | null>(null);
 
-  const currentFm = useMemo(() => getCurrentFinancialMonth(payrolls), [payrolls]);
+  useEffect(() => {
+    if (!token) return;
+    let active = true;
+    dashboardService
+      .getCycleCloseoutSettings(token)
+      .then((res) => {
+        if (active && res) {
+          setAutomationSettings({
+            autoDepositPayroll: Boolean(res.autoDepositPayroll),
+            sweepMode: res.sweepMode,
+          });
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [token]);
+
+  const preferredPaydayDay = kpis?.payday ?? null;
+  const currentFm = useMemo(
+    () => getCurrentFinancialMonth(payrolls, new Date(), preferredPaydayDay),
+    [payrolls, preferredPaydayDay]
+  );
 
   const cycleMetrics = useMemo(() => {
     if (!currentFm) return null;
@@ -213,6 +241,7 @@ export const PaydayCycleCloseoutBanner: React.FC<PaydayCycleCloseoutBannerProps>
   return (
     <>
       <div
+        data-testid="payday-cycle-closeout-banner"
         className={`rounded-2xl border p-4 sm:p-4.5 shadow-xs transition-all ${
           cycleMetrics.isCloseoutWindow
             ? 'border-emerald-200/90 dark:border-emerald-900/60 bg-gradient-to-r from-emerald-50/80 via-white to-indigo-50/50 dark:from-emerald-950/30 dark:via-gray-900 dark:to-indigo-950/20'
@@ -236,8 +265,14 @@ export const PaydayCycleCloseoutBanner: React.FC<PaydayCycleCloseoutBannerProps>
                   Payday Rollover &amp; Cycle Closeout Assistant
                 </h4>
                 <span className="text-[11px] font-mono tabular-nums font-semibold text-indigo-600 dark:text-indigo-400">
-                  · {cycleMetrics.startLabel} → {cycleMetrics.endLabel} ({cycleMetrics.daysUntilPayday}d to payday)
+                  · {cycleMetrics.startLabel} → {cycleMetrics.endLabel} ({cycleMetrics.daysUntilPayday}d to payday{currentFm.isProjectedEnd ? ' · projected' : ''})
                 </span>
+                {automationSettings && (
+                  <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200/70 dark:border-emerald-800/60 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                    <ShieldCheck className="h-3 w-3" />
+                    {automationSettings.sweepMode === 'disabled' ? 'Auto-Sweep Off' : 'Auto-Sweep Active'}
+                  </span>
+                )}
               </div>
               <p className="text-xs text-gray-600 dark:text-gray-400 mt-0.5">
                 Leftover Safe-to-Spend:{' '}
@@ -257,6 +292,12 @@ export const PaydayCycleCloseoutBanner: React.FC<PaydayCycleCloseoutBannerProps>
                   <>
                     {' '}
                     · <strong className="text-amber-600 dark:text-amber-400">Payday confirmation ready</strong>
+                  </>
+                )}
+                {currentFm.isProjectedEnd && (
+                  <>
+                    {' '}
+                    · <strong className="text-indigo-600 dark:text-indigo-400">Set next month&apos;s payday on the calendar or with Spex</strong>
                   </>
                 )}
               </p>
@@ -371,6 +412,11 @@ export const PaydayCycleCloseoutBanner: React.FC<PaydayCycleCloseoutBannerProps>
 
           {/* Step 2: Sweep Leftover Safe-to-Spend Surplus into a Savings Goal */}
           <div className="rounded-xl border border-gray-200 dark:border-gray-800 p-4 space-y-3">
+            {automationSettings && automationSettings.sweepMode !== 'disabled' && (
+              <div className="rounded-lg border border-indigo-200/70 dark:border-indigo-800/60 bg-indigo-50/60 dark:bg-indigo-950/30 px-3 py-2 text-[11px] text-indigo-800 dark:text-indigo-200">
+                Automatic payday sweep is already active — leftover spendable funds (excluding bills due before your planned payday) will automatically sweep to Savings when you confirm your salary. Use this manual goal transfer only if you want to allocate a portion early.
+              </div>
+            )}
             <div className="flex items-center justify-between">
               <span className="text-xs font-bold text-gray-900 dark:text-white flex items-center gap-1.5">
                 <PiggyBank className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />

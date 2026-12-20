@@ -1,6 +1,7 @@
 import { and, desc, eq } from 'drizzle-orm';
 import { db } from '../../src/db/index.js';
 import {
+  commitmentOccurrences,
   cycleAutomationSettings,
   cycleCloseoutRuns,
   financialContexts,
@@ -13,6 +14,7 @@ import {
   computeCashRecoveryTimestamp,
   computeClosingSweepTimestamp,
   computeNextPayrollDate,
+  computeObligationsDueBeforePayday,
   computeYearlyAuditMetrics,
   planMonthlyPocketSweep,
   resolveClosingPeriodInfo,
@@ -65,7 +67,7 @@ const DEFAULT_SETTINGS = {
   targetSavingsWalletId: null as string | null,
   targetGoalId: null as string | null,
   autoRolloverBudgets: true,
-  autoScheduleNextPayroll: true,
+  autoScheduleNextPayroll: false,
   autoYearlyCloseout: true,
   yearlyDriveBackup: true,
 };
@@ -265,12 +267,14 @@ export class CycleCloseoutService {
   }
 
   private async computeLiveWalletSnapshot(userId: string, dbUser: any) {
-    const [userWallets, allTx, allDebts, allPayrolls, allBudgets] = await Promise.all([
+    const [userWallets, allTx, allDebts, allPayrolls, allBudgets, allOccurrences, allSubscriptions] = await Promise.all([
       walletService.getWallets(userId),
       transactionService.getTransactionsForUser(userId),
       debtRepository.findAllByUserId(userId),
       payrollRepository.findAllByUserId(userId),
       categoryBudgetRepository.findAllByUserId(userId),
+      db.select().from(commitmentOccurrences).where(eq(commitmentOccurrences.userId, userId)),
+      subscriptionRepository.findAllByUserId(userId),
     ]);
 
     const mainBank =
@@ -311,7 +315,175 @@ export class CycleCloseoutService {
       },
     });
 
-    return { userWallets, engineState };
+    return { userWallets, engineState, allDebts, allOccurrences, allSubscriptions };
+  }
+
+  /**
+   * Read-only dry-run preview of what will happen across wallets when a scheduled payroll is confirmed.
+   * Shows protected bills due before the planned payday, sweeps to Savings, post-deposit spendable
+   * wallet recoveries from the incoming salary, and guaranteed non-negative resulting deposit balance.
+   */
+  async previewMonthlyCloseout(
+    userId: string,
+    payrollId: string,
+    dto: {
+      confirmedAmount?: number;
+      confirmedDate?: string;
+      walletId?: string;
+      skipCloseout?: boolean;
+    } = {}
+  ) {
+    const payroll = await payrollRepository.findByIdAndUserId(payrollId, userId);
+    if (!payroll) throw new Error('Payroll not found');
+
+    const [dbUser] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
+    const settings = await this.getSettings(userId);
+    const { userWallets, engineState, allDebts, allOccurrences, allSubscriptions } = await this.computeLiveWalletSnapshot(userId, dbUser);
+
+    const plannedDate = new Date(payroll.scheduledFor);
+    const plannedDateStr = plannedDate.toISOString().slice(0, 10);
+    const todayUtcStr = new Date().toISOString().slice(0, 10);
+    const effectiveDateStr =
+      dto.confirmedDate && /^\d{4}-\d{2}-\d{2}$/.test(dto.confirmedDate) ? dto.confirmedDate : todayUtcStr;
+
+    const plannedDayMs = new Date(`${plannedDateStr}T12:00:00.000Z`).getTime();
+    const effectiveDayMs = new Date(`${effectiveDateStr}T12:00:00.000Z`).getTime();
+    const daysShifted = Math.round((effectiveDayMs - plannedDayMs) / 86_400_000);
+
+    const actualSalaryAmt =
+      dto.confirmedAmount !== undefined && Number.isFinite(Number(dto.confirmedAmount)) && Number(dto.confirmedAmount) > 0
+        ? Number(dto.confirmedAmount)
+        : Number(payroll.amount || 0);
+
+    const requestedWalletId = dto.walletId || (payroll as any).walletId || null;
+    const depositWallet =
+      (requestedWalletId ? userWallets.find((w) => w.id === requestedWalletId) : null) ||
+      userWallets.find((w) => w.type === 'Bank' && w.isMain) ||
+      userWallets.find((w) => w.type === 'Bank') ||
+      userWallets.find((w) => w.isMain) ||
+      userWallets[0] ||
+      null;
+
+    const existingSavings =
+      (settings.targetSavingsWalletId
+        ? userWallets.find((w) => w.id === settings.targetSavingsWalletId)
+        : null) ||
+      userWallets.find(
+        (w) =>
+          w.type === 'Savings' &&
+          !w.isMain &&
+          w.accountSubtype !== 'CreditCard' &&
+          w.accountSubtype !== 'Overdraft'
+      ) ||
+      userWallets.find(
+        (w) =>
+          w.type === 'Savings' &&
+          w.accountSubtype !== 'CreditCard' &&
+          w.accountSubtype !== 'Overdraft'
+      ) ||
+      null;
+
+    const closingPeriodInfo = resolveClosingPeriodInfo(
+      plannedDate,
+      dbUser?.payday ?? plannedDate.getUTCDate()
+    );
+
+    const [existingRun] = await db
+      .select()
+      .from(cycleCloseoutRuns)
+      .where(
+        and(
+          eq(cycleCloseoutRuns.userId, userId),
+          eq(cycleCloseoutRuns.runType, 'monthly'),
+          eq(cycleCloseoutRuns.cycleKey, closingPeriodInfo.closingCycleKey)
+        )
+      )
+      .limit(1);
+
+    const dueBeforePayday = computeObligationsDueBeforePayday({
+      plannedPaydayDate: plannedDate,
+      debts: allDebts as any,
+      occurrences: allOccurrences as any,
+      subscriptions: allSubscriptions as any,
+    });
+
+    const pendingPayablesMad = Math.max(
+      0,
+      Number(engineState.totalLiquidity || 0) -
+        Number(engineState.emergencyBuffer || 0) -
+        Number(engineState.investmentReserve || 0) -
+        Number(engineState.safeToSpend || 0)
+    );
+
+    const effectiveSweepMode: PocketSweepMode =
+      dto.skipCloseout || Boolean(existingRun) ? 'disabled' : settings.sweepMode;
+
+    const plan = planMonthlyPocketSweep({
+      wallets: userWallets.map((w) => ({
+        id: w.id,
+        name: w.name,
+        type: w.type,
+        isMain: w.isMain,
+        accountSubtype: w.accountSubtype,
+      })),
+      walletBalances: engineState.walletBalances,
+      pendingPayablesMad,
+      dueBeforePaydayObligationsMad: dueBeforePayday.totalMad,
+      sweepMode: effectiveSweepMode,
+      depositWalletId: depositWallet?.id || null,
+      destinationSavingsWalletId: existingSavings?.id || null,
+      incomingSalaryMad: actualSalaryAmt,
+    });
+
+    const projectedNextPaydayDate = computeNextPayrollDate(
+      plannedDate,
+      dbUser?.payday ?? plannedDate.getUTCDate()
+    );
+
+    return {
+      payrollId: payroll.id,
+      closingCycleKey: closingPeriodInfo.closingCycleKey,
+      alreadyClosedCycle: Boolean(existingRun),
+      plannedDate: plannedDateStr,
+      effectiveDate: effectiveDateStr,
+      daysShifted,
+      sweepMode: settings.sweepMode,
+      effectiveSweepMode,
+      autoDepositPayroll: settings.autoDepositPayroll,
+      autoScheduleNextPayroll: settings.autoScheduleNextPayroll,
+      salaryAmountMad: actualSalaryAmt,
+      depositWallet: depositWallet
+        ? {
+            id: depositWallet.id,
+            name: depositWallet.name,
+            type: depositWallet.type,
+            currentBalanceMad: Number((engineState.walletBalances[depositWallet.id] ?? 0).toFixed(2)),
+          }
+        : null,
+      destinationWallet: existingSavings
+        ? {
+            id: existingSavings.id,
+            name: existingSavings.name,
+            type: existingSavings.type,
+            currentBalanceMad: Number((engineState.walletBalances[existingSavings.id] ?? 0).toFixed(2)),
+          }
+        : {
+            id: null,
+            name: 'Savings Reserve (auto-created)',
+            type: 'Savings',
+            currentBalanceMad: 0,
+          },
+      protectedPayablesMad: plan.protectedPayablesMad,
+      protectedBills: dueBeforePayday.items,
+      sweeps: plan.sweeps,
+      recoveries: plan.walletRecoveries,
+      sweptBankAmountMad: plan.sweptBankAmountMad,
+      sweptCashAmountMad: plan.sweptCashAmountMad,
+      totalSweptAmountMad: plan.totalSweptAmountMad,
+      totalRecoveredAmountMad: plan.recoveredCashAmountMad,
+      projectedDepositWalletBalanceMad: plan.projectedDepositWalletBalanceMad,
+      projectedNextPaydayDate,
+    };
   }
 
   /**
@@ -325,11 +497,16 @@ export class CycleCloseoutService {
     payroll: { id: string; scheduledFor: Date | string; amount: string | number; walletId?: string | null },
     receivedDate: Date,
     actualSalaryAmt: number,
-    depositWallet: { id: string; name: string; type: string } | null
+    depositWallet: { id: string; name: string; type: string } | null,
+    plannedScheduledFor?: Date | string
   ): Promise<MonthlyPrePayrollCloseoutResult> {
     const [dbUser] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
     const settings = await this.getSettings(userId);
-    const closingPeriodInfo = resolveClosingPeriodInfo(payroll.scheduledFor, dbUser?.payday ?? null);
+    const plannedAnchor = plannedScheduledFor ? new Date(plannedScheduledFor) : new Date(payroll.scheduledFor);
+    const closingPeriodInfo = resolveClosingPeriodInfo(
+      plannedAnchor,
+      dbUser?.payday ?? plannedAnchor.getUTCDate()
+    );
 
     // Strict idempotency guard: if this cycle or payroll already closed out, never double-sweep
     const [existingRun] = await db
@@ -353,18 +530,23 @@ export class CycleCloseoutService {
         destinationWallet: null,
         plan: {
           sweepMode: settings.sweepMode,
+          depositWalletId: depositWallet?.id || payroll.walletId || null,
+          depositWalletName: depositWallet?.name || null,
+          protectedPayablesMad: 0,
           sweeps: [],
+          walletRecoveries: [],
           cashRecoveries: [],
           sweptBankAmountMad: 0,
           sweptCashAmountMad: 0,
           totalSweptAmountMad: 0,
           recoveredCashAmountMad: 0,
+          projectedDepositWalletBalanceMad: actualSalaryAmt,
         },
         sweepTransactionIds: [],
       };
     }
 
-    const { userWallets, engineState } = await this.computeLiveWalletSnapshot(userId, dbUser);
+    const { userWallets, engineState, allDebts, allOccurrences, allSubscriptions } = await this.computeLiveWalletSnapshot(userId, dbUser);
 
     let destinationWallet: any | null = null;
     if (settings.sweepMode !== 'disabled') {
@@ -377,6 +559,14 @@ export class CycleCloseoutService {
     const refreshedWallets = destinationWallet && !userWallets.some((w) => w.id === destinationWallet.id)
       ? [...userWallets, destinationWallet]
       : userWallets;
+
+    // Protect only unpaid payables & recurring bills due strictly BEFORE the originally planned payday
+    const dueBeforePayday = computeObligationsDueBeforePayday({
+      plannedPaydayDate: plannedAnchor,
+      debts: allDebts as any,
+      occurrences: allOccurrences as any,
+      subscriptions: allSubscriptions as any,
+    });
 
     const pendingPayablesMad = Math.max(
       0,
@@ -396,6 +586,7 @@ export class CycleCloseoutService {
       })),
       walletBalances: engineState.walletBalances,
       pendingPayablesMad,
+      dueBeforePaydayObligationsMad: dueBeforePayday.totalMad,
       sweepMode: settings.sweepMode,
       depositWalletId: depositWallet?.id || payroll.walletId || null,
       destinationSavingsWalletId: destinationWallet?.id || null,
@@ -408,7 +599,7 @@ export class CycleCloseoutService {
       await db.transaction(async (txDb) => {
         for (let idx = 0; idx < plan.sweeps.length; idx += 1) {
           const item = plan.sweeps[idx];
-          const sweepTs = computeClosingSweepTimestamp(receivedDate, idx * 10);
+          const sweepTs = computeClosingSweepTimestamp(receivedDate, idx * 4);
           const idempotencyKey = `monthly-closeout-${item.kind}-${payroll.id}-${item.sourceWalletId}`;
 
           // Check existing tx by idempotency key for extra defense
@@ -422,6 +613,10 @@ export class CycleCloseoutService {
             continue;
           }
 
+          const isRecoveredOtherWallet =
+            settings.sweepMode === 'bank_and_cash_recover' &&
+            item.sourceWalletId !== plan.depositWalletId;
+
           const createdSweepTx = await transactionRepository.create(
             {
               userId,
@@ -431,10 +626,9 @@ export class CycleCloseoutService {
               destinationWalletId: destinationWallet.id as any,
               category: '💰 Savings & Goals',
               idempotencyKey,
-              notes:
-                item.kind === 'cash_sweep'
-                  ? `End-of-cycle pocket cash sweep (${closingPeriodInfo.closingCycleKey}): ${item.sourceWalletName} → ${destinationWallet.name} (recovered from incoming payroll)`
-                  : `End-of-cycle bank sweep (${closingPeriodInfo.closingCycleKey}): ${item.sourceWalletName} → ${destinationWallet.name}`,
+              notes: isRecoveredOtherWallet
+                ? `End-of-cycle spendable sweep (${closingPeriodInfo.closingCycleKey}): ${item.sourceWalletName} → ${destinationWallet.name} (recovered from incoming payroll)`
+                : `End-of-cycle bank sweep (${closingPeriodInfo.closingCycleKey}): ${item.sourceWalletName} → ${destinationWallet.name}`,
               createdAt: sweepTs,
             },
             txDb
@@ -483,7 +677,8 @@ export class CycleCloseoutService {
     actualSalaryAmt: number,
     depositWallet: { id: string; name: string; type: string } | null,
     preResult: MonthlyPrePayrollCloseoutResult,
-    triggerSource: 'auto_payroll' | 'manual_confirm' = 'manual_confirm'
+    triggerSource: 'auto_payroll' | 'manual_confirm' = 'manual_confirm',
+    plannedScheduledFor?: Date | string
   ) {
     if (preResult.alreadyRan) {
       return { alreadyRan: true, runId: preResult.existingRunId || null };
@@ -491,13 +686,29 @@ export class CycleCloseoutService {
 
     const { settings, closingPeriodInfo, destinationWallet, plan, sweepTransactionIds } = preResult;
     const [dbUser] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
+    const plannedAnchor = plannedScheduledFor ? new Date(plannedScheduledFor) : new Date(payroll.scheduledFor);
 
-    // 1. Recover Cash pocket from incoming payroll (Main Bank -> Cash, timestamped inside incoming cycle!)
+    // 1. Recover all swept non-deposit spendable wallets strictly from `depositWallet` after salary lands,
+    //    re-checking live balance so depositWallet can NEVER drop below 0!
     const recoveryTransactionIds: string[] = [];
-    if (plan.cashRecoveries.length > 0) {
+    const executedRecoveries: typeof plan.walletRecoveries = [];
+    let actualRecoveredMad = 0;
+
+    if (plan.walletRecoveries.length > 0 && depositWallet) {
+      const postDepositSnap = await this.computeLiveWalletSnapshot(userId, dbUser);
+      let availableFromDeposit = Math.max(
+        0,
+        Number(postDepositSnap.engineState.walletBalances[depositWallet.id] ?? actualSalaryAmt)
+      );
+
       await db.transaction(async (txDb) => {
-        for (let idx = 0; idx < plan.cashRecoveries.length; idx += 1) {
-          const rec = plan.cashRecoveries[idx];
+        for (let idx = 0; idx < plan.walletRecoveries.length; idx += 1) {
+          const rec = plan.walletRecoveries[idx];
+          if (rec.destinationCashWalletId === depositWallet.id) continue;
+
+          const safeAmountMad = Math.round(Math.min(rec.amountMad, availableFromDeposit) * 100) / 100;
+          if (safeAmountMad < 0.01) continue;
+
           const recoveryTs = computeCashRecoveryTimestamp(receivedDate, idx);
           const idempotencyKey = `monthly-closeout-cash-recover-${payroll.id}-${rec.destinationCashWalletId}`;
 
@@ -508,19 +719,22 @@ export class CycleCloseoutService {
           );
           if (existingByKey) {
             recoveryTransactionIds.push(existingByKey.id);
+            availableFromDeposit = Math.max(0, availableFromDeposit - Number(existingByKey.amount || 0));
+            actualRecoveredMad = Math.round((actualRecoveredMad + Number(existingByKey.amount || 0)) * 100) / 100;
+            executedRecoveries.push({ ...rec, amountMad: Number(existingByKey.amount || safeAmountMad) });
             continue;
           }
 
           const createdRecoveryTx = await transactionRepository.create(
             {
               userId,
-              amount: String(rec.amountMad),
+              amount: String(safeAmountMad),
               type: 'Transfer',
-              walletId: rec.sourceBankWalletId as any,
+              walletId: depositWallet.id as any,
               destinationWalletId: rec.destinationCashWalletId as any,
               category: '🔄 Transfer',
               idempotencyKey,
-              notes: `Incoming cycle pocket cash recovery (${closingPeriodInfo.incomingYear}-${String(closingPeriodInfo.incomingMonth).padStart(2, '0')}): ${rec.amountMad.toFixed(2)} MAD allocated from new payroll to ${rec.destinationCashWalletName}`,
+              notes: `Incoming cycle wallet recovery (${closingPeriodInfo.incomingYear}-${String(closingPeriodInfo.incomingMonth).padStart(2, '0')}): ${safeAmountMad.toFixed(2)} MAD restored to ${rec.destinationCashWalletName} from new payroll`,
               createdAt: recoveryTs,
             },
             txDb
@@ -531,12 +745,20 @@ export class CycleCloseoutService {
             createdRecoveryTx,
             {
               idempotencyKey: `journal-${idempotencyKey}`,
-              memo: `Incoming Cycle Cash Pocket Recovery: ${rec.sourceBankWalletName} -> ${rec.destinationCashWalletName}`,
+              memo: `Incoming Cycle Wallet Recovery: ${depositWallet.name} -> ${rec.destinationCashWalletName}`,
             },
             txDb
           );
 
           recoveryTransactionIds.push(createdRecoveryTx.id);
+          availableFromDeposit = Math.max(0, availableFromDeposit - safeAmountMad);
+          actualRecoveredMad = Math.round((actualRecoveredMad + safeAmountMad) * 100) / 100;
+          executedRecoveries.push({
+            ...rec,
+            sourceBankWalletId: depositWallet.id,
+            sourceBankWalletName: depositWallet.name,
+            amountMad: safeAmountMad,
+          });
         }
       });
     }
@@ -571,12 +793,15 @@ export class CycleCloseoutService {
       }
     }
 
-    // 3. Auto-schedule next month's expected payroll (ensures incoming period bounds exist immediately)
+    // 3. Optional auto-schedule next month's expected payroll (anchored to originally planned payday day, NOT early confirmation day!)
     let nextPayrollId: string | null = null;
     let nextPayrollDateStr: string | null = null;
     if (settings.autoScheduleNextPayroll) {
       try {
-        nextPayrollDateStr = computeNextPayrollDate(payroll.scheduledFor, dbUser?.payday ?? null);
+        nextPayrollDateStr = computeNextPayrollDate(
+          plannedAnchor,
+          dbUser?.payday ?? plannedAnchor.getUTCDate()
+        );
         const nextDate = new Date(`${nextPayrollDateStr}T12:00:00.000Z`);
         const { start, end } = monthBoundsUtc(nextDate);
         const existingNext = await payrollRepository.findForMonth(userId, start, end);
@@ -627,12 +852,16 @@ export class CycleCloseoutService {
     const summaryPayload = {
       closingCycleKey: closingPeriodInfo.closingCycleKey,
       incomingCycleKey: `${closingPeriodInfo.incomingYear}-${String(closingPeriodInfo.incomingMonth).padStart(2, '0')}`,
+      plannedScheduledFor: plannedAnchor.toISOString(),
+      actualReceivedAt: receivedDate.toISOString(),
+      protectedPayablesMad: plan.protectedPayablesMad,
       destinationWalletName: destinationWallet?.name || null,
       depositWalletName: depositWallet?.name || null,
       creditedGoalName,
       nextPayrollDate: nextPayrollDateStr,
       sweeps: plan.sweeps,
-      cashRecoveries: plan.cashRecoveries,
+      walletRecoveries: executedRecoveries,
+      cashRecoveries: executedRecoveries,
       sweepTransactionIds,
       recoveryTransactionIds,
       isYearEnd: closingPeriodInfo.isYearEnd,
@@ -651,7 +880,7 @@ export class CycleCloseoutService {
         sweptBankAmountMad: String(plan.sweptBankAmountMad),
         sweptCashAmountMad: String(plan.sweptCashAmountMad),
         totalSweptAmountMad: String(plan.totalSweptAmountMad),
-        recoveredCashAmountMad: String(plan.recoveredCashAmountMad),
+        recoveredCashAmountMad: String(actualRecoveredMad),
         salaryDepositedMad: String(actualSalaryAmt),
         destinationWalletId: destinationWallet?.id || null,
         budgetsRolledCount,

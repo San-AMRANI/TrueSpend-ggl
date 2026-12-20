@@ -321,12 +321,42 @@ export const dashboardService = {
     payload: { scheduledFor?: string; amount?: number; walletId?: string | null },
     token: string | null
   ) => apiClient.put<Payroll>(`/api/payrolls/${id}`, payload, token),
-  confirmPayroll: (
+  previewPayrollCloseout: (
     id: string,
-    payload: { confirmedAmount?: number; confirmedDate?: string; walletId?: string; varianceNotes?: string },
+    payload: { confirmedAmount?: number; confirmedDate?: string; walletId?: string; skipCloseout?: boolean },
     token: string | null
   ) =>
-    apiClient.post<{ payroll: Payroll; transaction: Transaction; variance: number; alreadyConfirmed?: boolean }>(
+    apiClient.post<{
+      payrollId: string;
+      closingCycleKey: string;
+      alreadyClosedCycle: boolean;
+      plannedDate: string;
+      effectiveDate: string;
+      daysShifted: number;
+      sweepMode: string;
+      effectiveSweepMode: string;
+      autoDepositPayroll: boolean;
+      autoScheduleNextPayroll: boolean;
+      salaryAmountMad: number;
+      depositWallet: { id: string; name: string; type: string; currentBalanceMad: number } | null;
+      destinationWallet: { id: string | null; name: string; type: string; currentBalanceMad: number } | null;
+      protectedPayablesMad: number;
+      protectedBills: Array<{ id: string; title: string; amountMad: number; dueDate: string; source: 'payable' | 'occurrence' }>;
+      sweeps: Array<{ sourceWalletId: string; sourceWalletName: string; sourceWalletType: string; amountMad: number; kind: 'bank_sweep' | 'cash_sweep' }>;
+      recoveries: Array<{ sourceBankWalletId: string; sourceBankWalletName: string; destinationCashWalletId: string; destinationCashWalletName: string; destinationWalletType?: string; amountMad: number }>;
+      sweptBankAmountMad: number;
+      sweptCashAmountMad: number;
+      totalSweptAmountMad: number;
+      totalRecoveredAmountMad: number;
+      projectedDepositWalletBalanceMad: number;
+      projectedNextPaydayDate: string;
+    }>(`/api/payrolls/${id}/preview-closeout`, payload, token),
+  confirmPayroll: (
+    id: string,
+    payload: { confirmedAmount?: number; confirmedDate?: string; walletId?: string; varianceNotes?: string; skipCloseout?: boolean },
+    token: string | null
+  ) =>
+    apiClient.post<{ payroll: Payroll; transaction: Transaction; variance: number; alreadyConfirmed?: boolean; closeoutSummary?: any }>(
       `/api/payrolls/${id}/confirm`,
       payload,
       token

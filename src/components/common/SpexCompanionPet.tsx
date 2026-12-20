@@ -59,6 +59,8 @@ import {
   type FactIcon,
   type FinancialFact,
 } from '../../lib/financialFacts';
+import { hasExplicitFuturePayroll } from '../../lib/financialMonth';
+import { computeNextPayrollDate } from '../../lib/cycleCloseout';
 import type {
   CategoryBudget,
   DashboardTab,
@@ -70,6 +72,7 @@ import type {
   Payroll,
   Subscription,
   Transaction,
+  Wallet as WalletModel,
 } from '../../types';
 
 const PET_STORAGE_KEY = 'truespend_spex_companion_mode_v1';
@@ -91,6 +94,12 @@ interface SpexCompanionPetProps {
   subscriptions?: Subscription[];
   contexts?: FinancialContext[];
   investmentsData?: InvestmentsData | null;
+  wallets?: WalletModel[];
+  preferredPaydayDay?: number | null;
+  defaultSalary?: number | null;
+  onboardingCompleted?: boolean;
+  onCreatePayroll?: (scheduledFor: string, amount: number, walletId?: string | null) => Promise<void>;
+  onDataChange?: () => Promise<void> | void;
   onOpenChat: () => void;
 }
 
@@ -278,6 +287,12 @@ export const SpexCompanionPet: React.FC<SpexCompanionPetProps> = ({
   subscriptions = [],
   contexts = [],
   investmentsData = null,
+  wallets = [],
+  preferredPaydayDay = null,
+  defaultSalary = null,
+  onboardingCompleted = false,
+  onCreatePayroll,
+  onDataChange,
   onOpenChat,
 }) => {
   const facts = useMemo(() => {
@@ -804,6 +819,107 @@ export const SpexCompanionPet: React.FC<SpexCompanionPetProps> = ({
     return () => window.clearInterval(stepInterval);
   }, [mode, isMenuOpen, roamMinVw, isDocumentHidden, prefersReducedMotion]);
 
+  // Interactive Next-Payday Prompt state (asks when next month isn't planned yet, disappears once saved)
+  const [paydayPromptSnoozed, setPaydayPromptSnoozed] = useState(false);
+  const [showMobilePaydayPrompt, setShowMobilePaydayPrompt] = useState(false);
+  const [nextPaydayDate, setNextPaydayDate] = useState('');
+  const [nextPaydayAmount, setNextPaydayAmount] = useState('');
+  const [nextPaydayWalletId, setNextPaydayWalletId] = useState('');
+  const [savingNextPayday, setSavingNextPayday] = useState(false);
+  const [paydayPromptError, setPaydayPromptError] = useState<string | null>(null);
+
+  const sortedPaydayWallets = useMemo(() => {
+    const score = (w: WalletModel) =>
+      (w.type === 'Bank' ? 4 : 0) + (w.isMain ? 2 : 0) + (w.type === 'Cash' ? 1 : 0);
+    return [...wallets]
+      .filter((w) => w.type !== 'Investment' && w.accountSubtype !== 'CreditCard' && w.accountSubtype !== 'Overdraft')
+      .sort((a, b) => score(b) - score(a) || a.name.localeCompare(b.name));
+  }, [wallets]);
+
+  const latestPayroll = useMemo(() => {
+    if (!payrolls || payrolls.length === 0) return null;
+    return [...payrolls].sort(
+      (a, b) => new Date(b.scheduledFor).getTime() - new Date(a.scheduledFor).getTime()
+    )[0];
+  }, [payrolls]);
+
+  const hasFuturePayroll = useMemo(() => hasExplicitFuturePayroll(payrolls || []), [payrolls]);
+
+  const needsNextPaydayPrompt = Boolean(
+    !hasFuturePayroll &&
+      !paydayPromptSnoozed &&
+      onCreatePayroll &&
+      ((payrolls && payrolls.length > 0) ||
+        (onboardingCompleted && Number(defaultSalary || kpis?.salary || 0) > 0))
+  );
+
+  // Suggest next month's planned payday anchored to user's preferred payday day (e.g., 25th)
+  useEffect(() => {
+    if (!needsNextPaydayPrompt) {
+      setShowMobilePaydayPrompt(false);
+      return;
+    }
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const anchor = latestPayroll?.scheduledFor || new Date().toISOString();
+    let suggested = computeNextPayrollDate(anchor, preferredPaydayDay ?? null);
+    let guard = 0;
+    while (suggested <= todayStr && guard < 12) {
+      suggested = computeNextPayrollDate(`${suggested}T12:00:00.000Z`, preferredPaydayDay ?? null);
+      guard += 1;
+    }
+    setNextPaydayDate((prev) => prev || suggested);
+
+    const suggestedAmt = Number(latestPayroll?.amount || defaultSalary || kpis?.salary || 0);
+    if (suggestedAmt > 0) {
+      setNextPaydayAmount((prev) => prev || String(Math.round(suggestedAmt)));
+    }
+    const suggestedWallet =
+      latestPayroll?.walletId || sortedPaydayWallets[0]?.id || '';
+    if (suggestedWallet) {
+      setNextPaydayWalletId((prev) => prev || suggestedWallet);
+    }
+  }, [
+    needsNextPaydayPrompt,
+    latestPayroll?.scheduledFor,
+    latestPayroll?.amount,
+    latestPayroll?.walletId,
+    preferredPaydayDay,
+    defaultSalary,
+    kpis?.salary,
+    sortedPaydayWallets,
+  ]);
+
+  const handleSaveNextPayday = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onCreatePayroll) return;
+    const parsedAmt = Number(nextPaydayAmount);
+    if (!nextPaydayDate) {
+      setPaydayPromptError('Pick your next payday date.');
+      return;
+    }
+    if (!Number.isFinite(parsedAmt) || parsedAmt <= 0) {
+      setPaydayPromptError('Enter a valid expected salary amount.');
+      return;
+    }
+    setSavingNextPayday(true);
+    setPaydayPromptError(null);
+    try {
+      await onCreatePayroll(nextPaydayDate, parsedAmt, nextPaydayWalletId || null);
+      await Promise.resolve(onDataChange?.());
+      setShowMobilePaydayPrompt(false);
+      setNextPaydayDate('');
+      triggerReaction(
+        'jumping',
+        `Locked in! Next payday scheduled for ${nextPaydayDate}.`,
+        3600
+      );
+    } catch (err: any) {
+      setPaydayPromptError(err?.message || 'Could not schedule next payday.');
+    } finally {
+      setSavingNextPayday(false);
+    }
+  };
+
   // Hide completely on the AI Chat page
   if (activeTab === 'chat') {
     return null;
@@ -834,35 +950,51 @@ export const SpexCompanionPet: React.FC<SpexCompanionPetProps> = ({
   const shouldRenderCompactDock =
     mode === 'minimized' || (!isMenuOpen && (!isDesktopViewport || activeTab === 'settings'));
 
-  if (shouldRenderCompactDock) {
+  if (shouldRenderCompactDock && !showMobilePaydayPrompt) {
     return (
-      <button
-        type="button"
-        onClick={() => {
-          updateMode('perched');
-          setIsMenuOpen(true);
-          if (facts.length > 0 && !menuSignalFact) {
-            triggerRandomSignal(false);
-          }
-        }}
-        className="fixed bottom-[4.75rem] right-3 md:bottom-4 md:right-5 z-40 inline-flex items-center gap-1.5 rounded-full bg-white/95 dark:bg-gray-900/95 border border-gray-200 dark:border-gray-700 px-2.5 py-1.5 shadow-lg backdrop-blur-md hover:scale-105 transition-all group cursor-pointer"
-        title={pulse.headline}
-        aria-label="Open Spex AI companion"
-      >
-        <div className="relative">
-          <SpexSprite state="idle" className="w-6 h-6" />
-          {pulse.tone !== 'positive' && (
-            <span
-              className={`absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full ring-2 ring-white dark:ring-gray-900 ${
-                pulse.tone === 'alert' ? 'bg-rose-500' : 'bg-amber-500'
-              }`}
-            />
-          )}
-        </div>
-        <span className="text-[11px] font-bold text-gray-800 dark:text-gray-200 pr-0.5">
-          Spex AI
-        </span>
-      </button>
+      <div className="fixed bottom-[4.75rem] right-3 md:bottom-4 md:right-5 z-40 flex items-center gap-1.5">
+        {needsNextPaydayPrompt && (
+          <button
+            type="button"
+            data-testid="spex-compact-payday-trigger"
+            onClick={() => {
+              setShowMobilePaydayPrompt(true);
+              if (mode === 'minimized') updateMode('perched');
+            }}
+            className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-1.5 text-[11px] font-semibold shadow-lg transition-transform hover:scale-105 cursor-pointer"
+          >
+            <Calendar className="w-3.5 h-3.5" />
+            <span>Plan Next Payday</span>
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={() => {
+            updateMode('perched');
+            setIsMenuOpen(true);
+            if (facts.length > 0 && !menuSignalFact) {
+              triggerRandomSignal(false);
+            }
+          }}
+          className="inline-flex items-center gap-1.5 rounded-full bg-white/95 dark:bg-gray-900/95 border border-gray-200 dark:border-gray-700 px-2.5 py-1.5 shadow-lg backdrop-blur-md hover:scale-105 transition-all group cursor-pointer"
+          title={pulse.headline}
+          aria-label="Open Spex AI companion"
+        >
+          <div className="relative">
+            <SpexSprite state="idle" className="w-6 h-6" />
+            {(pulse.tone !== 'positive' || needsNextPaydayPrompt) && (
+              <span
+                className={`absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full ring-2 ring-white dark:ring-gray-900 ${
+                  needsNextPaydayPrompt ? 'bg-indigo-500' : pulse.tone === 'alert' ? 'bg-rose-500' : 'bg-amber-500'
+                }`}
+              />
+            )}
+          </div>
+          <span className="text-[11px] font-bold text-gray-800 dark:text-gray-200 pr-0.5">
+            Spex AI
+          </span>
+        </button>
+      </div>
     );
   }
 
@@ -1160,8 +1292,125 @@ export const SpexCompanionPet: React.FC<SpexCompanionPetProps> = ({
         </div>
       )}
 
+      {/* Interactive Next-Payday Prompt Card (asks whenever next month's payday isn't scheduled yet, stops once saved) */}
+      {needsNextPaydayPrompt && !isMenuOpen && (
+        <form
+          onSubmit={handleSaveNextPayday}
+          data-testid="spex-next-payday-prompt"
+          className="mb-1.5 w-[290px] sm:w-[310px] max-w-[calc(100vw-2rem)] rounded-2xl rounded-bl-xs border border-indigo-200/90 dark:border-indigo-800/80 bg-white/98 dark:bg-gray-900/98 p-3.5 shadow-2xl backdrop-blur-md animate-in fade-in slide-in-from-bottom-1 duration-200 space-y-2.5"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-indigo-100 dark:bg-indigo-950/70 text-indigo-600 dark:text-indigo-400">
+                <Calendar className="h-4 w-4" />
+              </div>
+              <div>
+                <p className="text-xs font-bold text-gray-900 dark:text-white leading-tight">
+                  When is your next payday?
+                </p>
+                <p className="text-[10px] text-gray-500 dark:text-gray-400 leading-tight mt-0.5">
+                  Next month isn&apos;t set yet — lock it in and I won&apos;t ask again.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setPaydayPromptSnoozed(true);
+                setShowMobilePaydayPrompt(false);
+              }}
+              aria-label="Ask later"
+              title="Ask later"
+              className="p-1 rounded-md text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-800 cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="block text-[10px] font-semibold text-gray-600 dark:text-gray-400 mb-0.5">
+                Next Payday Date
+              </label>
+              <input
+                data-testid="spex-payday-date"
+                type="date"
+                required
+                value={nextPaydayDate}
+                onChange={(e) => setNextPaydayDate(e.target.value)}
+                className="w-full rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 px-2 py-1.5 text-[11px] font-mono text-gray-900 dark:text-white"
+              />
+            </div>
+            <div>
+              <label className="block text-[10px] font-semibold text-gray-600 dark:text-gray-400 mb-0.5">
+                Expected (MAD)
+              </label>
+              <input
+                data-testid="spex-payday-amount"
+                type="number"
+                required
+                min="1"
+                step="0.01"
+                value={nextPaydayAmount}
+                onChange={(e) => setNextPaydayAmount(e.target.value)}
+                placeholder="e.g. 10000"
+                className="w-full rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 px-2 py-1.5 text-[11px] font-mono tabular-nums text-gray-900 dark:text-white"
+              />
+            </div>
+          </div>
+
+          {sortedPaydayWallets.length > 0 && (
+            <div>
+              <label className="block text-[10px] font-semibold text-gray-600 dark:text-gray-400 mb-0.5">
+                Deposit Account
+              </label>
+              <select
+                data-testid="spex-payday-wallet"
+                value={nextPaydayWalletId}
+                onChange={(e) => setNextPaydayWalletId(e.target.value)}
+                className="w-full rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 px-2 py-1.5 text-[11px] text-gray-900 dark:text-white"
+              >
+                {sortedPaydayWallets.map((w) => (
+                  <option key={w.id} value={w.id}>
+                    {w.name} ({w.type})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {paydayPromptError && (
+            <p className="text-[11px] font-medium text-rose-600 dark:text-rose-400">
+              {paydayPromptError}
+            </p>
+          )}
+
+          <div className="flex items-center gap-1.5 pt-0.5">
+            <button
+              type="button"
+              onClick={() => {
+                setPaydayPromptSnoozed(true);
+                setShowMobilePaydayPrompt(false);
+              }}
+              className="px-2.5 py-1.5 rounded-lg text-[11px] font-medium text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 cursor-pointer"
+            >
+              Later
+            </button>
+            <button
+              type="submit"
+              data-testid="spex-payday-submit"
+              disabled={savingNextPayday}
+              className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white px-3 py-1.5 text-[11px] font-semibold shadow-xs cursor-pointer"
+            >
+              <Calendar className="h-3.5 w-3.5" />
+              {savingNextPayday ? 'Scheduling…' : 'Plan Payday'}
+            </button>
+          </div>
+        </form>
+      )}
+
       {/* Rich Floating Financial Signal Bubble (randomly surfaced periodically from financialFacts) */}
-      {activeSignalFact && activeFactAccent && !isMenuOpen && (
+      {activeSignalFact && activeFactAccent && !isMenuOpen && !needsNextPaydayPrompt && (
         <div
           onMouseEnter={() => setIsBubbleHovered(true)}
           onMouseLeave={() => setIsBubbleHovered(false)}
@@ -1279,7 +1528,7 @@ export const SpexCompanionPet: React.FC<SpexCompanionPetProps> = ({
       )}
 
       {/* Floating Speech Hint Bubble (pulse alerts, tab navigation, toast feedback) */}
-      {speechBubble && !activeSignalFact && !isMenuOpen && (
+      {speechBubble && !activeSignalFact && !isMenuOpen && !needsNextPaydayPrompt && (
         <div
           className={`mb-1.5 max-w-[260px] rounded-2xl rounded-bl-xs border px-3 py-2 text-[11px] font-medium shadow-lg backdrop-blur-md animate-in fade-in slide-in-from-bottom-1 duration-150 flex items-start gap-2 ${
             pulse.tone === 'alert'

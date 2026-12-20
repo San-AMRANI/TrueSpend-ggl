@@ -4,11 +4,14 @@ import {
   computeCashRecoveryTimestamp,
   computeClosingSweepTimestamp,
   computeNextPayrollDate,
+  computeObligationsDueBeforePayday,
   computeYearlyAuditMetrics,
+  findMatchingExpectedPayroll,
   planMonthlyPocketSweep,
   resolveClosingPeriodInfo,
 } from '../src/lib/cycleCloseout.js';
 import { computeFinancialState } from '../src/lib/financialEngine.js';
+import { getCurrentFinancialMonth, hasExplicitFuturePayroll } from '../src/lib/financialMonth.js';
 
 const WALLETS = [
   { id: 'w-bank', name: 'Main Bank', type: 'Bank', isMain: true, initialBalance: 500 },
@@ -25,44 +28,64 @@ const WALLETS = [
   },
 ];
 
-test('bank_and_cash_recover sweeps 100% Bank + Cash to Savings and recovers Cash from incoming payroll with exact financialEngine math', () => {
+test('bank_and_cash_recover sweeps Bank + Cash to Savings and recovers Cash from incoming payroll with exact same-day timestamp cutoff', () => {
   const plan = planMonthlyPocketSweep({
     wallets: WALLETS,
-    walletBalances: { 'w-bank': 500, 'w-cash': 20, 'w-save': 3000, 'w-cc': -200 },
+    walletBalances: { 'w-bank': 450, 'w-cash': 20, 'w-save': 3000, 'w-cc': -200 },
     pendingPayablesMad: 0,
+    dueBeforePaydayObligationsMad: 0,
     sweepMode: 'bank_and_cash_recover',
     depositWalletId: 'w-bank',
     destinationSavingsWalletId: 'w-save',
     incomingSalaryMad: 10000,
   });
 
-  assert.equal(plan.sweptBankAmountMad, 500);
+  assert.equal(plan.sweptBankAmountMad, 450);
   assert.equal(plan.sweptCashAmountMad, 20);
-  assert.equal(plan.totalSweptAmountMad, 520);
+  assert.equal(plan.totalSweptAmountMad, 470);
   assert.equal(plan.recoveredCashAmountMad, 20);
+  assert.equal(plan.projectedDepositWalletBalanceMad, 9980);
   assert.equal(plan.sweeps.length, 2);
-  assert.equal(plan.cashRecoveries.length, 1);
+  assert.equal(plan.walletRecoveries.length, 1);
   assert.equal(plan.cashRecoveries[0].sourceBankWalletId, 'w-bank');
   assert.equal(plan.cashRecoveries[0].destinationCashWalletId, 'w-cash');
   assert.equal(plan.cashRecoveries[0].amountMad, 20);
 
-  // Simulate exact transactions generated on payday 2026-11-25
-  const receivedDate = new Date('2026-11-25T12:00:00.000Z');
+  // Simulate payday on 2026-11-25 at 14:00:00Z with:
+  //  - Morning coffee (-50 MAD) at 09:30:00Z (MUST stay in closing month!)
+  //  - Pre-deposit sweeps at 13:59:30Z & 13:59:34Z (MUST stay in closing month!)
+  //  - Salary deposit (+10,000 MAD) at 14:00:00Z (starts NEW month!)
+  //  - Cash recovery (+20 MAD Bank -> Cash) at 14:00:02Z (inside NEW month!)
+  //  - Afternoon dinner (-100 MAD) at 20:00:00Z (inside NEW month!)
+  const receivedDate = new Date('2026-11-25T14:00:00.000Z');
+  const morningCoffeeTs = new Date('2026-11-25T09:30:00.000Z');
   const bankSweepTs = computeClosingSweepTimestamp(receivedDate, 0);
-  const cashSweepTs = computeClosingSweepTimestamp(receivedDate, 10);
+  const cashSweepTs = computeClosingSweepTimestamp(receivedDate, 4);
   const cashRecoverTs = computeCashRecoveryTimestamp(receivedDate, 0);
+  const afternoonDinnerTs = new Date('2026-11-25T20:00:00.000Z');
+
+  assert.ok(bankSweepTs.getTime() < receivedDate.getTime(), 'sweep must be strictly before salary deposit');
+  assert.ok(cashRecoverTs.getTime() > receivedDate.getTime(), 'recovery must be strictly after salary deposit');
 
   const payrolls = [
-    { id: 'p-oct', scheduledFor: '2026-10-25T12:00:00.000Z', amount: '10000' },
-    { id: 'p-nov', scheduledFor: '2026-11-25T12:00:00.000Z', amount: '10000' },
-    { id: 'p-dec', scheduledFor: '2026-12-25T12:00:00.000Z', amount: '10000' },
+    { id: 'p-oct', scheduledFor: '2026-10-25T12:00:00.000Z', amount: '10000', status: 'confirmed', confirmedAt: '2026-10-25T12:00:00.000Z' },
+    { id: 'p-nov', scheduledFor: receivedDate.toISOString(), amount: '10000', status: 'confirmed', confirmedAt: receivedDate.toISOString() },
+    { id: 'p-dec', scheduledFor: '2026-12-25T12:00:00.000Z', amount: '10000', status: 'expected' },
   ];
 
   const transactions = [
     {
+      id: 'tx-morning-coffee',
+      type: 'Expense' as const,
+      amount: '50',
+      walletId: 'w-bank',
+      category: '☕ Coffee & Quick Food',
+      createdAt: morningCoffeeTs.toISOString(),
+    },
+    {
       id: 'tx-sweep-bank',
       type: 'Transfer' as const,
-      amount: '500',
+      amount: '450',
       walletId: 'w-bank',
       destinationWalletId: 'w-save',
       category: '💰 Savings & Goals',
@@ -96,30 +119,29 @@ test('bank_and_cash_recover sweeps 100% Bank + Cash to Savings and recovers Cash
     },
   ];
 
-  // Exclude credit card for pure liquid verification
   const liquidWallets = WALLETS.filter((w) => w.id !== 'w-cc');
 
-  // 1) Closing cycle (2026-11-24T23:59Z) sees 520 MAD saved & swept!
+  // 1) Just before salary arrives (2026-11-25T13:59:50Z): closing cycle includes morning coffee & 470 MAD swept!
   const closingState = computeFinancialState({
-    transactions: transactions.slice(0, 2) as any,
+    transactions: transactions.slice(0, 3) as any,
     payrolls: payrolls as any,
     debts: [],
     budgets: [],
     wallets: liquidWallets as any,
-    now: new Date('2026-11-24T23:59:00.000Z'),
+    now: new Date('2026-11-25T13:59:50.000Z'),
   });
   assert.equal(closingState.walletBalances['w-bank'], 0);
   assert.equal(closingState.walletBalances['w-cash'], 0);
-  assert.equal(closingState.walletBalances['w-save'], 3520);
-  assert.equal(closingState.monthlySavingsFunded, 520);
+  assert.equal(closingState.walletBalances['w-save'], 3470);
+  assert.equal(closingState.monthlyExpenses, 50);
+  assert.equal(closingState.monthlySavingsFunded, 470);
 
-  // 2) Incoming cycle on Payday (2026-11-25T15:00Z):
+  // 2) Right after salary lands (2026-11-25T15:00Z):
   //    - Cash pocket physically holds 20 MAD (recovered from incoming payroll)
   //    - Main Bank holds 9,980 MAD
-  //    - Savings Reserve holds 3,520 MAD
-  //    - Safe-to-Spend is EXACTLY 10,000 MAD (not 10,020 or 10,520!)
-  //    - Incoming cycle monthlySavingsFunded is 0 (520 belongs to closed cycle!)
-  //    - Incoming cycle monthlyExpenses is 0
+  //    - Savings Reserve holds 3,470 MAD
+  //    - Safe-to-Spend is EXACTLY 10,000 MAD
+  //    - Morning coffee & closing sweeps are NOT counted in new cycle!
   const incomingState = computeFinancialState({
     transactions: transactions as any,
     payrolls: payrolls as any,
@@ -131,13 +153,184 @@ test('bank_and_cash_recover sweeps 100% Bank + Cash to Savings and recovers Cash
 
   assert.equal(incomingState.walletBalances['w-cash'], 20);
   assert.equal(incomingState.walletBalances['w-bank'], 9980);
-  assert.equal(incomingState.walletBalances['w-save'], 3520);
+  assert.equal(incomingState.walletBalances['w-save'], 3470);
   assert.equal(incomingState.safeToSpend, 10000);
   assert.equal(incomingState.monthlyIncome, 10000);
   assert.equal(incomingState.monthlySavingsFunded, 0);
   assert.equal(incomingState.monthlyExpenses, 0);
+  assert.equal(incomingState.dailySpent, 0);
   assert.equal(incomingState.daysUntilPayday, 30);
   assert.ok(Math.abs(incomingState.dailyAllowance - 10000 / 30) < 0.01);
+
+  // 3) After afternoon dinner (-100 MAD at 20:00Z): counted cleanly in the NEW month & today's dailySpent!
+  const eveningState = computeFinancialState({
+    transactions: [
+      ...transactions,
+      {
+        id: 'tx-dinner',
+        type: 'Expense' as const,
+        amount: '100',
+        walletId: 'w-bank',
+        category: '🍔 Dining & Takeaway',
+        createdAt: afternoonDinnerTs.toISOString(),
+      },
+    ] as any,
+    payrolls: payrolls as any,
+    debts: [],
+    budgets: [],
+    wallets: liquidWallets as any,
+    now: new Date('2026-11-25T21:00:00.000Z'),
+  });
+  assert.equal(eveningState.monthlyExpenses, 100);
+  assert.equal(eveningState.dailySpent, 100);
+  assert.equal(eveningState.walletBalances['w-bank'], 9880);
+});
+
+test('Phase 3 recovery restores all non-deposit spendable wallets from depositWallet and NEVER drives any bank negative', () => {
+  const multiWallets = [
+    { id: 'w-main', name: 'CIH Main', type: 'Bank', isMain: true },
+    { id: 'w-secondary', name: 'Attijari Checking', type: 'Bank', isMain: false },
+    { id: 'w-cash', name: 'Pocket Cash', type: 'Cash', isMain: false },
+    { id: 'w-save', name: 'Savings Reserve', type: 'Savings', isMain: false },
+  ];
+
+  // Case A: Salary lands in Secondary Bank (NOT Main Bank!).
+  // Both CIH Main (400) and Pocket Cash (200) are swept to Savings AND recovered strictly from Attijari Checking!
+  const planAltDeposit = planMonthlyPocketSweep({
+    wallets: multiWallets,
+    walletBalances: { 'w-main': 400, 'w-secondary': 150, 'w-cash': 200, 'w-save': 1000 },
+    pendingPayablesMad: 0,
+    dueBeforePaydayObligationsMad: 0,
+    sweepMode: 'bank_and_cash_recover',
+    depositWalletId: 'w-secondary',
+    destinationSavingsWalletId: 'w-save',
+    incomingSalaryMad: 8000,
+  });
+
+  assert.equal(planAltDeposit.depositWalletId, 'w-secondary');
+  assert.equal(planAltDeposit.totalSweptAmountMad, 750); // 150 + 400 + 200
+  assert.equal(planAltDeposit.walletRecoveries.length, 2);
+  assert.ok(planAltDeposit.walletRecoveries.every((r) => r.sourceBankWalletId === 'w-secondary'));
+  assert.equal(planAltDeposit.recoveredCashAmountMad, 600); // 400 back to CIH Main + 200 back to Cash
+  assert.equal(planAltDeposit.projectedDepositWalletBalanceMad, 7400); // 8000 - 600 >= 0
+
+  // Case B: Tiny salary (300 MAD) vs large swept non-deposit balances (600 MAD).
+  // Recovery MUST be capped at 300 MAD so depositWallet ends at 0 MAD (NEVER negative!).
+  const planSmallSalary = planMonthlyPocketSweep({
+    wallets: multiWallets,
+    walletBalances: { 'w-main': 500, 'w-secondary': 400, 'w-cash': 200, 'w-save': 1000 },
+    pendingPayablesMad: 0,
+    dueBeforePaydayObligationsMad: 0,
+    sweepMode: 'bank_and_cash_recover',
+    depositWalletId: 'w-main',
+    destinationSavingsWalletId: 'w-save',
+    incomingSalaryMad: 300,
+  });
+
+  assert.equal(planSmallSalary.recoveredCashAmountMad, 300);
+  assert.equal(planSmallSalary.projectedDepositWalletBalanceMad, 0);
+  assert.ok(planSmallSalary.projectedDepositWalletBalanceMad >= 0, 'deposit bank must never go negative');
+});
+
+test('computeObligationsDueBeforePayday protects ONLY bills/payables strictly BEFORE planned payday (25th), ignoring bills on/after 25th', () => {
+  const obligations = computeObligationsDueBeforePayday({
+    plannedPaydayDate: '2026-11-25T12:00:00.000Z',
+    debts: [
+      { id: 'd-before', type: 'Payable', status: 'Pending', personName: 'Electric Bill', remainingBalance: '250', dueDate: '2026-11-22' },
+      { id: 'd-on', type: 'Payable', status: 'Pending', personName: 'Rent on Payday', remainingBalance: '3000', dueDate: '2026-11-25' },
+      { id: 'd-after', type: 'Payable', status: 'Pending', personName: 'Next Month Bill', remainingBalance: '400', dueDate: '2026-11-28' },
+      { id: 'd-recv', type: 'Receivable', status: 'Pending', personName: 'Friend Owes Me', remainingBalance: '500', dueDate: '2026-11-20' },
+    ],
+    occurrences: [
+      { id: 'o-before', sourceType: 'subscription', sourceId: 'sub-1', title: 'Internet', status: 'scheduled', expectedAmount: '150', expectedDate: '2026-11-24' },
+      { id: 'o-after', sourceType: 'subscription', sourceId: 'sub-2', title: 'Gym', status: 'scheduled', expectedAmount: '300', expectedDate: '2026-11-27' },
+      { id: 'o-income', sourceType: 'recurring_income', sourceId: 'inc-1', title: 'Side Gig', status: 'scheduled', expectedAmount: '900', expectedDate: '2026-11-20' },
+    ],
+    subscriptions: [
+      // sub-1 is already in occurrences above -> MUST NOT double count!
+      { id: 'sub-1', name: 'Internet', amount: '150', nextBillingDate: '2026-11-24', status: 'active' },
+      // sub-3 has no occurrence yet -> MUST be protected because 2026-11-23 < 2026-11-25
+      { id: 'sub-3', name: 'Water Bill', amount: '50', nextBillingDate: '2026-11-23', status: 'active' },
+      // sub-4 due after payday -> MUST NOT be protected
+      { id: 'sub-4', name: 'Cloud Storage', amount: '100', nextBillingDate: '2026-11-26', status: 'active' },
+    ],
+  });
+
+  assert.equal(obligations.billCount, 3);
+  assert.equal(obligations.totalMad, 450); // 250 debt + 150 Internet (deduped) + 50 Water Bill!
+
+  const plan = planMonthlyPocketSweep({
+    wallets: WALLETS,
+    walletBalances: { 'w-bank': 500, 'w-cash': 20, 'w-save': 3000 },
+    pendingPayablesMad: 3650,
+    dueBeforePaydayObligationsMad: obligations.totalMad,
+    sweepMode: 'bank_and_cash_recover',
+    depositWalletId: 'w-bank',
+    destinationSavingsWalletId: 'w-save',
+    incomingSalaryMad: 10000,
+  });
+
+  // Main Bank had 500 MAD, 450 MAD is protected for pre-25th bills -> only 50 MAD swept from Main Bank!
+  assert.equal(plan.protectedPayablesMad, 450);
+  assert.equal(plan.sweptBankAmountMad, 50);
+  assert.equal(plan.sweptCashAmountMad, 20);
+  assert.equal(plan.recoveredCashAmountMad, 20);
+  // Deposit wallet ends with 450 protected + 10,000 salary - 20 cash recovery = 10,430 MAD
+  assert.equal(plan.projectedDepositWalletBalanceMad, 10430);
+});
+
+test('unconfigured next-month payroll synthesizes projected open period so KPIs & dailyAllowance remain healthy while Spex knows to prompt', () => {
+  const onlyCurrentPayrolls = [
+    { id: 'p-nov', scheduledFor: '2026-11-19T14:00:00.000Z', amount: '10000', status: 'confirmed', confirmedAt: '2026-11-19T14:00:00.000Z' },
+  ];
+
+  const now = new Date('2026-11-20T10:00:00.000Z');
+  assert.equal(hasExplicitFuturePayroll(onlyCurrentPayrolls, now), false);
+
+  // Projected end anchors to user's preferred payday day (25th) -> Dec 25!
+  const currentFm = getCurrentFinancialMonth(onlyCurrentPayrolls, now, 25);
+  assert.ok(currentFm, 'should synthesize an open projected financial period');
+  assert.equal(currentFm.isProjectedEnd, true);
+  assert.equal(currentFm.endPayroll.scheduledFor.toString().slice(0, 10), '2026-12-25');
+
+  const state = computeFinancialState({
+    transactions: [
+      {
+        id: 'tx-sal',
+        type: 'Income' as const,
+        amount: '10000',
+        walletId: 'w-bank',
+        category: '📥 Income',
+        createdAt: '2026-11-19T14:00:00.000Z',
+      },
+    ] as any,
+    payrolls: onlyCurrentPayrolls as any,
+    debts: [],
+    budgets: [],
+    wallets: [{ id: 'w-bank', name: 'Main Bank', type: 'Bank', isMain: true, initialBalance: 0 }] as any,
+    userSettings: { payday: 25, salary: 10000 },
+    now,
+  });
+
+  assert.equal(state.financialMonthReady, true);
+  assert.equal(state.isProjectedPayday, true);
+  assert.ok(state.daysUntilPayday > 0, 'daysUntilPayday should stay positive using projected payday');
+  assert.ok(state.dailyAllowance > 0, 'dailyAllowance must not collapse to 0');
+});
+
+test('findMatchingExpectedPayroll detects early manual salary logs within 12 days and ignores unrelated income', () => {
+  const payrolls = [
+    { id: 'p-dec', scheduledFor: '2026-12-25T12:00:00.000Z', amount: '10000', status: 'expected', walletId: 'w-bank' },
+  ];
+
+  const earlyMatch = findMatchingExpectedPayroll(payrolls, '2026-12-19', 9800, 'w-bank');
+  assert.equal(earlyMatch?.id, 'p-dec');
+
+  const tinySideIncome = findMatchingExpectedPayroll(payrolls, '2026-12-19', 250, 'w-cash');
+  assert.equal(tinySideIncome, null);
+
+  const farDate = findMatchingExpectedPayroll(payrolls, '2026-12-01', 10000, 'w-bank');
+  assert.equal(farDate, null);
 });
 
 test('alternative sweep modes (main_bank_only, safe_surplus_only, all_pocket_no_recover, disabled) compute accurately', () => {
@@ -191,10 +384,12 @@ test('alternative sweep modes (main_bank_only, safe_surplus_only, all_pocket_no_
   assert.equal(disabled.sweeps.length, 0);
 });
 
-test('computeNextPayrollDate handles month-end clamping and year rollover', () => {
+test('computeNextPayrollDate handles month-end clamping, year rollover, and anchoring early confirmation back to planned payday day', () => {
   assert.equal(computeNextPayrollDate('2026-01-31T12:00:00.000Z', 31), '2026-02-28');
   assert.equal(computeNextPayrollDate('2028-01-31T12:00:00.000Z', 31), '2028-02-29');
   assert.equal(computeNextPayrollDate('2026-12-25T12:00:00.000Z', 25), '2027-01-25');
+  // Early confirmation on Nov 19 with planned payday day 25 -> next month anchors to Dec 25!
+  assert.equal(computeNextPayrollDate('2026-11-19T12:00:00.000Z', 25), '2026-12-25');
 });
 
 test('resolveClosingPeriodInfo detects Year-End accurately for both late-month and 1st-of-month paydays', () => {
