@@ -53,6 +53,7 @@ import {
 } from '../../lib/financialMonth';
 import {
   generateFinancialPeriodsLedger,
+  verifyPeriodsLedgerIntegrity,
   type FinancialPeriodLedgerEntry,
 } from '../../lib/cashFlowEngine';
 import {
@@ -151,6 +152,11 @@ export const AnalyticsTab: React.FC<AnalyticsTabProps> = ({
     [periodsLedger]
   );
 
+  const periodsIntegrity = useMemo(
+    () => verifyPeriodsLedgerIntegrity(periodsLedger),
+    [periodsLedger]
+  );
+
   const selectedPeriodEntry = useMemo(
     () =>
       deferredAnalyticsMonth !== 'All Time'
@@ -178,16 +184,11 @@ export const AnalyticsTab: React.FC<AnalyticsTabProps> = ({
     if (deferredAnalyticsMonth === 'All Time') return transactions;
     const ref = availableMonthRefs.find((m) => financialPeriodLabel(m) === deferredAnalyticsMonth);
     if (!ref) return transactions;
-    const startKey = format(ref.start, 'yyyy-MM-dd');
-    const endKey = format(ref.end, 'yyyy-MM-dd');
+    const startMs = ref.start.getTime();
+    const endMs = ref.end.getTime();
     return transactions.filter((t) => {
-      try {
-        const txKey = format(new Date(t.createdAt), 'yyyy-MM-dd');
-        return txKey >= startKey && txKey <= endKey;
-      } catch {
-        const txDate = new Date(t.createdAt);
-        return txDate >= ref.start && txDate <= ref.end;
-      }
+      const txMs = new Date(t.createdAt).getTime();
+      return !Number.isNaN(txMs) && txMs >= startMs && txMs <= endMs;
     });
   }, [transactions, deferredAnalyticsMonth, availableMonthRefs]);
 
@@ -534,18 +535,13 @@ export const AnalyticsTab: React.FC<AnalyticsTabProps> = ({
     if (!targetRange) return null;
 
     const { start, end, label } = targetRange;
-    const startKey = format(start, 'yyyy-MM-dd');
-    const endKey = format(end, 'yyyy-MM-dd');
+    const startMs = start.getTime();
+    const endMs = end.getTime();
     const ledgerEntry = periodsLedger.find((p) => p.label === label) || null;
 
     const periodTxs = transactions.filter((t) => {
-      try {
-        const k = format(new Date(t.createdAt), 'yyyy-MM-dd');
-        return k >= startKey && k <= endKey;
-      } catch {
-        const txDate = new Date(t.createdAt);
-        return txDate >= start && txDate <= end;
-      }
+      const txMs = new Date(t.createdAt).getTime();
+      return !Number.isNaN(txMs) && txMs >= startMs && txMs <= endMs;
     });
 
     const income = ledgerEntry
@@ -1429,6 +1425,21 @@ export const AnalyticsTab: React.FC<AnalyticsTabProps> = ({
                 )}
               </CardHeader>
               <CardContent className="pt-0">
+                {!periodsIntegrity.isHealthy && (
+                  <div
+                    data-testid="periods-integrity-warning"
+                    className="mb-3 rounded-lg border border-amber-200 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/30 px-3 py-2 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2"
+                  >
+                    <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                    <span>
+                      Period boundary anomaly detected
+                      {periodsIntegrity.activeCount > 1 ? ` (${periodsIntegrity.activeCount} active cycles)` : ''}
+                      {periodsIntegrity.chainBreaks.length > 0 ? ` (${periodsIntegrity.chainBreaks.length} liquidity chain gap)` : ''}
+                      {periodsIntegrity.reconciliationMismatches.length > 0 ? ` (${periodsIntegrity.reconciliationMismatches.length} rounding mismatch)` : ''}
+                      . Check duplicate or overlapping payroll dates in Financial Calendar.
+                    </span>
+                  </div>
+                )}
                 <div className="overflow-x-auto rounded-xl border border-gray-200 dark:border-gray-800">
                   <table className="w-full text-left text-xs sm:text-sm border-collapse">
                     <thead>
