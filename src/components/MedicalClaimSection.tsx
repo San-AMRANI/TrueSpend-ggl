@@ -1,0 +1,535 @@
+import React, { useMemo, useState } from 'react';
+import { Input } from './ui/Input';
+import {
+  MEDICAL_CARE_TYPE_OPTIONS,
+  MOROCCAN_INSURANCE_PRESETS,
+  MOROCCAN_INSURANCE_PRESET_LIST,
+  computeMedicalCapUsage,
+  estimateMedicalReimbursement,
+  getInsurerDisplayName,
+  type MedicalCareType,
+  type MedicalInsurancePlanId,
+  type MedicalInsuranceProfile,
+  type MedicalMedicineTier,
+  type MedicalSettlementMode,
+} from '../lib/medicalInsurance';
+import type { Transaction } from '../types';
+import { AlertTriangle, CalendarClock, ChevronDown, ChevronUp, RotateCcw, ShieldCheck } from 'lucide-react';
+
+interface MedicalClaimSectionProps {
+  amountPaid: number;
+  transactionDate: string;
+  profile: MedicalInsuranceProfile;
+  hasSavedPlan: boolean;
+  onChangeProfile: (next: MedicalInsuranceProfile) => Promise<void> | void;
+  savingProfile?: boolean;
+  careType: MedicalCareType;
+  onChangeCareType: (next: MedicalCareType) => void;
+  settlementMode: MedicalSettlementMode;
+  onChangeSettlementMode: (next: MedicalSettlementMode) => void;
+  medicineTier: MedicalMedicineTier;
+  onChangeMedicineTier: (next: MedicalMedicineTier) => void;
+  reimbursementOverride: string | null;
+  onChangeReimbursementOverride: (next: string | null) => void;
+  transactions?: Transaction[];
+  editingTransactionId?: string | null;
+  disabled?: boolean;
+}
+
+export function MedicalClaimSection({
+  amountPaid,
+  transactionDate,
+  profile,
+  hasSavedPlan,
+  onChangeProfile,
+  savingProfile = false,
+  careType,
+  onChangeCareType,
+  settlementMode,
+  onChangeSettlementMode,
+  medicineTier,
+  onChangeMedicineTier,
+  reimbursementOverride,
+  onChangeReimbursementOverride,
+  transactions = [],
+  editingTransactionId,
+  disabled = false,
+}: MedicalClaimSectionProps) {
+  const [showPlanPicker, setShowPlanPicker] = useState(!hasSavedPlan);
+  const [showCustomRates, setShowCustomRates] = useState(false);
+
+  const [customInsurerInput, setCustomInsurerInput] = useState(profile.insurerName || '');
+  const [customRateInput, setCustomRateInput] = useState(
+    profile.customCoveragePct != null ? String(profile.customCoveragePct) : ''
+  );
+  const [customOpticalInput, setCustomOpticalInput] = useState(
+    profile.customOpticalForfaitMad != null ? String(profile.customOpticalForfaitMad) : ''
+  );
+  const [customDentalInput, setCustomDentalInput] = useState(
+    profile.customDentalAnnualCapMad != null ? String(profile.customDentalAnnualCapMad) : ''
+  );
+
+  const activePreset =
+    MOROCCAN_INSURANCE_PRESETS[profile.planId] || MOROCCAN_INSURANCE_PRESETS.amo_mutuelle_standard;
+  const insurerName = getInsurerDisplayName(profile);
+
+  const capUsage = useMemo(
+    () =>
+      computeMedicalCapUsage({
+        transactions,
+        profile,
+        excludeTransactionId: editingTransactionId,
+      }),
+    [transactions, profile, editingTransactionId]
+  );
+
+  const estimate = useMemo(
+    () =>
+      estimateMedicalReimbursement({
+        grossPaidMad: amountPaid,
+        careType,
+        profile,
+        settlementMode,
+        medicineTier,
+        opticalUsedInWindowMad: capUsage.opticalUsed24MoMad,
+        dentalUsedInYearMad: capUsage.dentalUsedYearMad,
+        transactionDate,
+      }),
+    [
+      amountPaid,
+      careType,
+      profile,
+      settlementMode,
+      medicineTier,
+      capUsage.opticalUsed24MoMad,
+      capUsage.dentalUsedYearMad,
+      transactionDate,
+    ]
+  );
+
+  const effectiveReimbursable = useMemo(() => {
+    if (settlementMode !== 'advance_claim' || profile.planId === 'none' || careType === 'wellness_non_covered') {
+      return 0;
+    }
+    if (reimbursementOverride !== null && reimbursementOverride !== '') {
+      const parsed = Number.parseFloat(reimbursementOverride);
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        return Math.min(amountPaid, Math.round(parsed * 100) / 100);
+      }
+    }
+    return estimate.expectedReimbursementMad;
+  }, [settlementMode, profile.planId, careType, reimbursementOverride, amountPaid, estimate.expectedReimbursementMad]);
+
+  const effectiveNetCost = Math.max(0, Math.round((amountPaid - effectiveReimbursable) * 100) / 100);
+  const selectedCareOption = MEDICAL_CARE_TYPE_OPTIONS.find((o) => o.id === careType);
+  const canClaim = profile.planId !== 'none' && careType !== 'wellness_non_covered' && !(careType === 'pharmacy' && medicineTier === 'otc');
+
+  const handleSelectPreset = async (planId: MedicalInsurancePlanId) => {
+    const next: MedicalInsuranceProfile = {
+      planId,
+      insurerName: undefined,
+      customCoveragePct: null,
+      customOpticalForfaitMad: null,
+      customDentalAnnualCapMad: null,
+    };
+    setCustomInsurerInput('');
+    setCustomRateInput('');
+    setCustomOpticalInput('');
+    setCustomDentalInput('');
+    onChangeReimbursementOverride(null);
+    await onChangeProfile(next);
+    setShowPlanPicker(false);
+  };
+
+  const handleSaveCustomOverrides = async () => {
+    const next: MedicalInsuranceProfile = {
+      planId: profile.planId,
+      insurerName: customInsurerInput.trim() || undefined,
+      customCoveragePct: customRateInput.trim() !== '' ? Number(customRateInput) : null,
+      customOpticalForfaitMad: customOpticalInput.trim() !== '' ? Number(customOpticalInput) : null,
+      customDentalAnnualCapMad: customDentalInput.trim() !== '' ? Number(customDentalInput) : null,
+    };
+    onChangeReimbursementOverride(null);
+    await onChangeProfile(next);
+    setShowCustomRates(false);
+    setShowPlanPicker(false);
+  };
+
+  return (
+    <div
+      data-testid="medical-claim-section"
+      className="space-y-3.5 rounded-xl border border-rose-200/80 dark:border-rose-900/50 bg-rose-50/35 dark:bg-rose-950/20 p-4"
+    >
+      {/* Header Row: Active Moroccan Insurance Plan */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <ShieldCheck className="h-4 w-4 text-rose-600 dark:text-rose-400 shrink-0" />
+          <div className="min-w-0">
+            <span className="text-sm font-semibold text-gray-900 dark:text-gray-100 block leading-tight">
+              Medical &amp; Insurance Coverage
+            </span>
+            <span className="text-xs text-gray-600 dark:text-gray-400 block truncate">
+              {activePreset.shortLabel}
+              {profile.insurerName ? ` · ${profile.insurerName}` : ''}
+              {profile.customCoveragePct != null ? ` · ${profile.customCoveragePct}% custom` : ''}
+            </span>
+          </div>
+        </div>
+        <button
+          type="button"
+          disabled={disabled || savingProfile}
+          data-testid="medical-change-plan-btn"
+          onClick={() => setShowPlanPicker((v) => !v)}
+          className="inline-flex items-center gap-1 text-xs font-semibold text-rose-700 dark:text-rose-300 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+        >
+          {showPlanPicker ? 'Hide plans' : 'Change plan'}
+          {showPlanPicker ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+        </button>
+      </div>
+
+      {/* Simple 1-Tap Moroccan Insurance Plan Selector */}
+      {showPlanPicker && (
+        <div
+          data-testid="medical-plan-picker"
+          className="space-y-2.5 pt-2 border-t border-rose-200/70 dark:border-rose-900/40"
+        >
+          <p className="text-xs text-gray-600 dark:text-gray-400">
+            Pick your Moroccan health plan once — TrueSpend remembers it for every medical entry and budget:
+          </p>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+            {MOROCCAN_INSURANCE_PRESET_LIST.map((preset) => {
+              const isActive = profile.planId === preset.id;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  disabled={disabled || savingProfile}
+                  data-testid={`medical-preset-${preset.id}`}
+                  onClick={() => handleSelectPreset(preset.id)}
+                  className={`text-left rounded-lg border px-2.5 py-2 transition-colors cursor-pointer ${
+                    isActive
+                      ? 'border-rose-500 bg-white dark:bg-gray-900 text-gray-900 dark:text-white'
+                      : 'border-gray-200 dark:border-gray-800 bg-white/70 dark:bg-gray-900/60 text-gray-700 dark:text-gray-300 hover:border-rose-300 dark:hover:border-rose-800'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold">{preset.shortLabel}</span>
+                    {isActive && (
+                      <span className="text-[11px] font-semibold text-rose-600 dark:text-rose-400">
+                        Active
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-gray-500 dark:text-gray-400 mt-0.5 leading-snug">
+                    {preset.description}
+                  </p>
+                </button>
+              );
+            })}
+          </div>
+
+          {profile.planId !== 'none' && (
+            <div className="pt-1">
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={() => setShowCustomRates((v) => !v)}
+                className="text-[11px] font-medium text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-200 underline cursor-pointer"
+              >
+                {showCustomRates ? 'Hide optional customization' : 'Optional: set insurer name or custom caps'}
+              </button>
+              {showCustomRates && (
+                <div className="mt-2 grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2 border-t border-rose-200/50 dark:border-rose-900/40">
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-gray-600 dark:text-gray-400">
+                      Insurer / Mutuelle Name
+                    </label>
+                    <Input
+                      disabled={disabled}
+                      value={customInsurerInput}
+                      onChange={(e) => setCustomInsurerInput(e.target.value)}
+                      placeholder="e.g. AXA, Wafa, Sanlam, CMIM"
+                      className="h-8 text-xs"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-gray-600 dark:text-gray-400">
+                      Default Rate Override (%)
+                    </label>
+                    <Input
+                      type="number"
+                      min="0"
+                      max="100"
+                      disabled={disabled}
+                      value={customRateInput}
+                      onChange={(e) => setCustomRateInput(e.target.value)}
+                      placeholder="Leave blank for preset"
+                      className="h-8 text-xs font-mono tabular-nums"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-gray-600 dark:text-gray-400">
+                      Optical 24-Mo Forfait (MAD)
+                    </label>
+                    <Input
+                      type="number"
+                      min="0"
+                      disabled={disabled}
+                      value={customOpticalInput}
+                      onChange={(e) => setCustomOpticalInput(e.target.value)}
+                      placeholder={`${activePreset.opticalForfait24MoMad} MAD`}
+                      className="h-8 text-xs font-mono tabular-nums"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-gray-600 dark:text-gray-400">
+                      Dental Annual Cap (MAD)
+                    </label>
+                    <Input
+                      type="number"
+                      min="0"
+                      disabled={disabled}
+                      value={customDentalInput}
+                      onChange={(e) => setCustomDentalInput(e.target.value)}
+                      placeholder={activePreset.dentalAnnualCapMad ? `${activePreset.dentalAnnualCapMad} MAD` : 'No cap'}
+                      className="h-8 text-xs font-mono tabular-nums"
+                    />
+                  </div>
+                  <div className="sm:col-span-2 flex justify-end pt-1">
+                    <button
+                      type="button"
+                      disabled={disabled || savingProfile}
+                      onClick={handleSaveCustomOverrides}
+                      className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-rose-600 hover:bg-rose-700 text-white transition-colors cursor-pointer"
+                    >
+                      Save Plan Overrides
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Care Type Selector */}
+      <div className="space-y-1.5">
+        <label className="text-xs font-medium text-gray-700 dark:text-gray-300">
+          Type of Medical Care
+        </label>
+        <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+          {MEDICAL_CARE_TYPE_OPTIONS.map((opt) => {
+            const selected = careType === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                disabled={disabled}
+                data-testid={`medical-care-${opt.id}`}
+                onClick={() => {
+                  onChangeCareType(opt.id);
+                  onChangeReimbursementOverride(null);
+                  if (opt.id === 'wellness_non_covered') {
+                    onChangeSettlementMode('no_claim');
+                  } else if (settlementMode === 'no_claim' && profile.planId !== 'none') {
+                    onChangeSettlementMode('advance_claim');
+                  }
+                }}
+                className={`px-2.5 py-2 rounded-lg border text-left transition-colors cursor-pointer ${
+                  selected
+                    ? 'border-rose-500 bg-white dark:bg-gray-900 text-rose-700 dark:text-rose-300 font-semibold'
+                    : 'border-gray-200/80 dark:border-gray-800 bg-white/70 dark:bg-gray-900/50 text-gray-700 dark:text-gray-300 hover:border-gray-300 dark:hover:border-gray-700'
+                }`}
+              >
+                <span className="text-xs block truncate">{opt.shortLabel}</span>
+                <span className="text-[10px] font-normal text-gray-500 dark:text-gray-400 block truncate">
+                  {opt.frHint}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Pharmacy Medicine Tier (only shown for Pharmacy) */}
+      {careType === 'pharmacy' && profile.planId !== 'none' && (
+        <div className="space-y-1.5">
+          <label className="text-xs font-medium text-gray-700 dark:text-gray-300">
+            Medicine Reimbursement Tier
+          </label>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 p-1 rounded-lg bg-white/80 dark:bg-gray-900/70 border border-gray-200/80 dark:border-gray-800">
+            {(
+              [
+                { id: 'standard', label: 'Standard' },
+                { id: 'generic', label: 'Generic (90%)' },
+                { id: 'ald', label: 'ALD (100%)' },
+                { id: 'otc', label: 'OTC / Non-cov.' },
+              ] as const
+            ).map((tier) => (
+              <button
+                key={tier.id}
+                type="button"
+                disabled={disabled}
+                data-testid={`medical-tier-${tier.id}`}
+                onClick={() => {
+                  onChangeMedicineTier(tier.id);
+                  onChangeReimbursementOverride(null);
+                  if (tier.id === 'otc') {
+                    onChangeSettlementMode('no_claim');
+                  } else if (settlementMode === 'no_claim') {
+                    onChangeSettlementMode('advance_claim');
+                  }
+                }}
+                className={`px-2 py-1.5 rounded-md text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                  medicineTier === tier.id
+                    ? 'bg-rose-600 text-white'
+                    : 'text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800'
+                }`}
+              >
+                {tier.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Settlement Mode Controls (Claim vs Tiers Payant vs No Claim) */}
+      {canClaim && (
+        <div className="flex flex-wrap items-center gap-3 pt-0.5 text-xs">
+          <label className="inline-flex items-center gap-1.5 cursor-pointer select-none text-gray-700 dark:text-gray-300">
+            <input
+              type="radio"
+              name="medical-settlement-mode"
+              disabled={disabled}
+              checked={settlementMode === 'advance_claim'}
+              onChange={() => {
+                onChangeSettlementMode('advance_claim');
+                onChangeReimbursementOverride(null);
+              }}
+              className="text-rose-600 focus:ring-rose-500"
+            />
+            <span>File claim ({insurerName})</span>
+          </label>
+          {selectedCareOption?.supportsTiersPayant && (
+            <label className="inline-flex items-center gap-1.5 cursor-pointer select-none text-gray-700 dark:text-gray-300">
+              <input
+                type="radio"
+                name="medical-settlement-mode"
+                disabled={disabled}
+                checked={settlementMode === 'tiers_payant'}
+                onChange={() => {
+                  onChangeSettlementMode('tiers_payant');
+                  onChangeReimbursementOverride(null);
+                }}
+                className="text-rose-600 focus:ring-rose-500"
+              />
+              <span>Tiers Payant (paid co-pay only)</span>
+            </label>
+          )}
+          <label className="inline-flex items-center gap-1.5 cursor-pointer select-none text-gray-700 dark:text-gray-300">
+            <input
+              type="radio"
+              name="medical-settlement-mode"
+              disabled={disabled}
+              checked={settlementMode === 'no_claim'}
+              onChange={() => {
+                onChangeSettlementMode('no_claim');
+                onChangeReimbursementOverride(null);
+              }}
+              className="text-rose-600 focus:ring-rose-500"
+            />
+            <span>No claim</span>
+          </label>
+        </div>
+      )}
+
+      {/* Cap Warning (Optical Forfait / Dental Annual Cap) */}
+      {estimate.capWarning && settlementMode === 'advance_claim' && (
+        <div className="flex items-start gap-2 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-900/50 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+          <span>{estimate.capWarning}</span>
+        </div>
+      )}
+
+      {/* Live Financial Impact Breakdown */}
+      <div className="pt-2.5 border-t border-rose-200/70 dark:border-rose-900/40 space-y-2 text-xs">
+        <div className="flex items-center justify-between text-gray-600 dark:text-gray-400">
+          <span>Cash paid from wallet now</span>
+          <span className="font-mono tabular-nums font-semibold text-gray-900 dark:text-gray-100">
+            {amountPaid.toFixed(2)} MAD
+          </span>
+        </div>
+
+        {canClaim && settlementMode === 'advance_claim' && (
+          <div className="flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <span className="text-emerald-700 dark:text-emerald-400 font-medium block">
+                Expected {insurerName} reimbursement
+              </span>
+              {reimbursementOverride !== null && (
+                <button
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => onChangeReimbursementOverride(null)}
+                  className="inline-flex items-center gap-1 text-[11px] text-gray-500 hover:text-gray-800 dark:hover:text-gray-200 cursor-pointer"
+                >
+                  <RotateCcw className="h-3 w-3" /> Reset to estimate ({estimate.expectedReimbursementMad.toFixed(2)} MAD)
+                </button>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <Input
+                type="number"
+                step="0.01"
+                min="0"
+                max={amountPaid > 0 ? amountPaid : undefined}
+                disabled={disabled}
+                data-testid="medical-expected-reimbursement-input"
+                aria-label="Expected insurance reimbursement in MAD"
+                value={
+                  reimbursementOverride !== null
+                    ? reimbursementOverride
+                    : estimate.expectedReimbursementMad > 0
+                      ? estimate.expectedReimbursementMad.toFixed(2)
+                      : '0'
+                }
+                onChange={(e) => onChangeReimbursementOverride(e.target.value)}
+                className="w-28 h-8 text-xs font-mono tabular-nums text-right"
+              />
+              <span className="text-[11px] font-mono text-gray-500">MAD</span>
+            </div>
+          </div>
+        )}
+
+        <div className="flex items-center justify-between pt-2 border-t border-gray-200/80 dark:border-gray-800 font-semibold">
+          <span className="text-gray-900 dark:text-gray-100">
+            Your true net cost (counted in Health budget)
+          </span>
+          <span
+            data-testid="medical-net-cost-value"
+            className="font-mono tabular-nums text-sm text-rose-700 dark:text-rose-300"
+          >
+            {effectiveNetCost.toFixed(2)} MAD
+          </span>
+        </div>
+
+        <p className="text-[11px] text-gray-600 dark:text-gray-400 leading-relaxed">
+          {estimate.calculationBasis}
+        </p>
+
+        {estimate.dossierDeadlineDate && effectiveReimbursable > 0 && (
+          <div className="flex items-center gap-1.5 text-[11px] text-gray-600 dark:text-gray-400">
+            <CalendarClock className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400 shrink-0" />
+            <span>
+              Morocco 60-day dossier deadline:{' '}
+              <strong className="font-mono tabular-nums text-gray-800 dark:text-gray-200">
+                {estimate.dossierDeadlineDate}
+              </strong>{' '}
+              (tracked automatically as an Insurance Receivable)
+            </span>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

@@ -599,6 +599,7 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
               onDeleteBudget={handleDeleteCategoryBudget}
               onContributeGoal={handleContributeToGoal}
               onFundInvestmentWallet={handleFundInvestmentWallet}
+              onRefreshData={fetchData}
               setActiveTab={setActiveTab}
             />
           )}
@@ -854,6 +855,7 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
               wallets={kpis?.accounts || []}
               contexts={contexts}
               payrolls={payrolls}
+              transactions={transactions}
               onCancel={() => setQuickTxModalType(null)}
               onSuccess={() => {
                 const label = quickTxModalType;

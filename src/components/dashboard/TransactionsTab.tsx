@@ -675,6 +675,7 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
           wallets={wallets}
           contexts={contexts}
           payrolls={payrolls}
+          transactions={transactions}
           onSuccess={fetchData}
           onCancel={closeEditor}
           onDelete={handleDeleteTx}
@@ -1043,6 +1044,55 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
                       Initial unpaid part: {parseFloat(inspectingTx.unpaidAmount || '0').toFixed(2)} MAD
                     </span>
                   </div>
+                </div>
+              )}
+
+              {/* Medical Insurance Claim Details Card */}
+              {inspectingTx.medicalClaim && (
+                <div className="rounded-xl border border-rose-200/80 dark:border-rose-900/50 bg-rose-50/40 dark:bg-rose-950/20 p-4 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-rose-800 dark:text-rose-300">
+                      Medical Insurance Claim · {inspectingTx.medicalClaim.insurerName}
+                    </span>
+                    <span className="text-xs font-semibold capitalize text-gray-700 dark:text-gray-300">
+                      {inspectingTx.medicalClaim.claimStatus.replace('_', ' ')}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2 text-xs font-mono tabular-nums pt-1 border-t border-rose-200/60 dark:border-rose-900/40">
+                    <div>
+                      <span className="text-[11px] font-sans text-gray-500 block">Paid Gross</span>
+                      <span className="font-semibold text-gray-900 dark:text-gray-100">
+                        {Number.parseFloat(inspectingTx.amount).toFixed(2)} MAD
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[11px] font-sans text-gray-500 block">Expected Reimb.</span>
+                      <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                        {inspectingTx.medicalClaim.expectedReimbursementMad.toFixed(2)} MAD
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[11px] font-sans text-gray-500 block">Your Net Cost</span>
+                      <span className="font-semibold text-rose-700 dark:text-rose-300">
+                        {netExpenseOf(inspectingTx).toFixed(2)} MAD
+                      </span>
+                    </div>
+                  </div>
+                  {inspectingTx.medicalClaim.calculationBasis && (
+                    <p className="text-[11px] text-gray-600 dark:text-gray-400 leading-relaxed">
+                      {inspectingTx.medicalClaim.calculationBasis}
+                    </p>
+                  )}
+                  {inspectingTx.medicalClaim.dossierDeadlineDate &&
+                    inspectingTx.medicalClaim.claimStatus !== 'reimbursed' &&
+                    inspectingTx.medicalClaim.claimStatus !== 'rejected' && (
+                      <p className="text-[11px] text-gray-600 dark:text-gray-400">
+                        60-day submission deadline:{' '}
+                        <strong className="font-mono tabular-nums text-gray-900 dark:text-gray-100">
+                          {inspectingTx.medicalClaim.dossierDeadlineDate}
+                        </strong>
+                      </p>
+                    )}
                 </div>
               )}
 

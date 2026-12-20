@@ -14,6 +14,7 @@ export interface CreateDebtParams {
   dueDate?: Date;
   createdAt?: Date;
   counterpartyId?: string | null;
+  counterpartyType?: string;
 }
 
 export class DebtRepository {

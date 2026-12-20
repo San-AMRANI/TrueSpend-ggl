@@ -266,6 +266,8 @@ export const apiClient = {
     request<T>(url, { method: 'POST', body: JSON.stringify(body ?? {}) }, token),
   put: <T>(url: string, body?: any, token?: string | null) =>
     request<T>(url, { method: 'PUT', body: JSON.stringify(body ?? {}) }, token),
+  patch: <T>(url: string, body?: any, token?: string | null) =>
+    request<T>(url, { method: 'PATCH', body: JSON.stringify(body ?? {}) }, token),
   delete: <T>(url: string, token?: string | null) =>
     request<T>(url, { method: 'DELETE' }, token),
 };

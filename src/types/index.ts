@@ -1,3 +1,5 @@
+import type { MedicalClaimMetadata, MedicalInsuranceProfile } from '../lib/medicalInsurance.js';
+
 export type UserRole = 'owner' | 'admin' | 'manager' | 'member' | 'viewer';
 export type UserStatus =
   | 'pending_verification'
@@ -319,8 +321,10 @@ export interface TransactionSplit {
   linkedContactId?: string | null;
   linkedContactName?: string | null;
   linkedDebtType?: 'Receivable' | 'Payable' | null;
+  counterpartyType?: string | null;
+  dueDate?: string | null;
   remainingBalance?: string | null;
-  status?: 'Pending' | 'Cleared' | null;
+  status?: 'Pending' | 'Cleared' | 'Settled' | null;
 }
 
 export interface CategorySplitAllocation {
@@ -363,6 +367,9 @@ export interface Transaction {
   unpaidStatus?: 'Pending' | 'Cleared' | 'Settled' | null;
   unpaidDebtId?: string | null;
   unpaidContactName?: string | null;
+  // Moroccan Medical Insurance Claim Metadata
+  medicalClaimJson?: string | null;
+  medicalClaim?: MedicalClaimMetadata | null;
 }
 
 export interface Goal {
@@ -574,6 +581,7 @@ export interface UserSettings {
   lastDriveBackupDate?: string;
   driveBackupFrequency?: 'daily' | '3days' | 'weekly';
   googleDriveToken?: string;
+  medicalInsurance?: MedicalInsuranceProfile | null;
 }
 
 export type DashboardTab =

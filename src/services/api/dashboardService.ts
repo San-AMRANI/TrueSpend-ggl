@@ -378,7 +378,13 @@ export const dashboardService = {
   deleteCategoryBudget: (id: string, token: string | null) =>
     apiClient.delete<CategoryBudget>(`/api/category-budgets/${id}`, token),
   generateSpexBudgetPlan: (
-    payload: { year: number; month: number; userNotes?: string; targetIncomeMad?: number },
+    payload: {
+      year: number;
+      month: number;
+      userNotes?: string;
+      targetIncomeMad?: number;
+      selectedModel?: string;
+    },
     token: string | null
   ) =>
     apiClient.post<{
@@ -426,7 +432,9 @@ export const dashboardService = {
         bankRetentionSavingsMad: number;
         bankRetentionSavingsPct: number;
       };
+      requestedModel?: string;
       modelUsed: string;
+      fallbackNotice?: string;
     }>('/api/category-budgets/ai-plan', payload, token),
   getDebts: (token: string | null) => apiClient.get<Debt[]>('/api/debts', token),
   settleDebt: (debtId: string, amount: number, token: string | null, category?: string, walletId?: string) =>
@@ -455,11 +463,25 @@ export const dashboardService = {
       lastDriveBackupDate?: string;
       driveBackupFrequency?: 'daily' | '3days' | 'weekly';
       googleDriveToken?: string;
+      medicalInsurance?: any;
     },
     token: string | null
   ) =>
-    apiClient.post<{ success: boolean; payday?: number; emergencyBuffer?: number; automatedDriveBackups?: number; driveBackupFrequency?: string }>(
-      '/api/settings',
+    apiClient.post<{
+      success: boolean;
+      payday?: number;
+      emergencyBuffer?: number;
+      automatedDriveBackups?: number;
+      driveBackupFrequency?: string;
+      medicalInsurance?: any;
+    }>('/api/settings', payload, token),
+  updateMedicalClaimStatus: (
+    transactionId: string,
+    payload: { claimStatus: string; actualReimbursedMad?: number | null },
+    token: string | null
+  ) =>
+    apiClient.patch<{ message: string; transactionId: string; medicalClaim: any }>(
+      `/api/transactions/${transactionId}/medical-claim`,
       payload,
       token
     ),

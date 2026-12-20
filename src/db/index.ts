@@ -1473,9 +1473,19 @@ const CORE_DDL_STATEMENTS: Array<{ sql: string; optional?: boolean; label: strin
     optional: true,
     sql: `CREATE INDEX IF NOT EXISTS "wishlist_items_bundle_id_idx" ON "wishlist_items"("bundle_id")`,
   },
+  {
+    label: 'users.medical_insurance_json',
+    optional: true,
+    sql: `ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "medical_insurance_json" text`,
+  },
+  {
+    label: 'transactions.medical_claim_json',
+    optional: true,
+    sql: `ALTER TABLE "transactions" ADD COLUMN IF NOT EXISTS "medical_claim_json" text`,
+  },
 ];
 
-const CURRENT_SCHEMA_VERSION = 2026121701;
+const CURRENT_SCHEMA_VERSION = 2026121901;
 
 export async function ensureDatabaseSchema(): Promise<void> {
   if (!global._schemaReadyPromise) {

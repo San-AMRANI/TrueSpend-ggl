@@ -20,6 +20,7 @@ export interface CreateTransactionParams {
   sourceWallet?: string | null;
   category?: string;
   categorySplitsJson?: string | null;
+  medicalClaimJson?: string | null;
   notes?: string;
   createdAt?: Date;
   payrollId?: string;

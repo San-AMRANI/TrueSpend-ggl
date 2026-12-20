@@ -53,6 +53,16 @@ export class TransactionController {
       res.status(e.message?.includes('not found') ? 404 : 400).json({ error: e.message || 'Unable to update transaction' });
     }
   }
+
+  async updateMedicalClaimStatus(req: AuthRequest, res: Response) {
+    try {
+      const result = await transactionService.updateMedicalClaimStatus(req.dbUser.id, req.params.id, req.body);
+      res.json({ message: 'Medical claim status updated', ...result });
+    } catch (e: any) {
+      console.error(e);
+      res.status(e.message?.includes('not found') ? 404 : 400).json({ error: e.message || 'Unable to update medical claim status' });
+    }
+  }
   async ingestBankNotification(req: AuthRequest, res: Response) {
     try {
       const title = typeof req.body?.title === 'string' ? req.body.title : '';
