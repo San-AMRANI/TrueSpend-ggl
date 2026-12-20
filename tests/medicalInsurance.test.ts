@@ -1,0 +1,398 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  MOROCCAN_INSURANCE_PRESETS,
+  computeDossierDeadlineDate,
+  computeMedicalCapUsage,
+  estimateMedicalReimbursement,
+  getInsurerDisplayName,
+  parseMedicalClaimJson,
+  parseMedicalInsuranceJson,
+  sanitizeMedicalInsuranceProfile,
+  summarizeMedicalPeriod,
+  type MedicalInsuranceProfile,
+} from '../src/lib/medicalInsurance.js';
+import { computeSmartPatternBudget } from '../src/lib/smartPatternBudget.js';
+import { buildAiContextSnapshot } from '../src/lib/aiContext.js';
+import type { Transaction, Payroll } from '../src/types/index.js';
+
+test('Moroccan AMO CNSS applies 70% TNR cap on GP & Specialist consultations', () => {
+  const cnss: MedicalInsuranceProfile = { planId: 'amo_cnss' };
+
+  // Specialist paid 400 MAD -> CNSS TNR cap is 250 MAD -> 70% * 250 = 175 MAD
+  const specialist = estimateMedicalReimbursement({
+    grossPaidMad: 400,
+    careType: 'consultation_specialist',
+    profile: cnss,
+    transactionDate: '2026-05-01',
+  });
+  assert.equal(specialist.expectedReimbursementMad, 175);
+  assert.equal(specialist.estimatedNetOutOfPocketMad, 225);
+  assert.equal(specialist.dossierDeadlineDate, '2026-06-30');
+  assert.equal(specialist.defaultClaimStatus, 'draft');
+
+  // GP paid 200 MAD -> CNSS TNR cap is 150 MAD -> 70% * 150 = 105 MAD
+  const gp = estimateMedicalReimbursement({
+    grossPaidMad: 200,
+    careType: 'consultation_gp',
+    profile: cnss,
+    transactionDate: '2026-05-01',
+  });
+  assert.equal(gp.expectedReimbursementMad, 105);
+  assert.equal(gp.estimatedNetOutOfPocketMad, 95);
+});
+
+test('Moroccan AMO CNOPS applies 80% TNR cap on consultations', () => {
+  const cnops: MedicalInsuranceProfile = { planId: 'amo_cnops' };
+  const specialist = estimateMedicalReimbursement({
+    grossPaidMad: 400,
+    careType: 'consultation_specialist',
+    profile: cnops,
+    transactionDate: '2026-05-01',
+  });
+  assert.equal(specialist.expectedReimbursementMad, 200); // 80% of 250 MAD TNR
+  assert.equal(specialist.estimatedNetOutOfPocketMad, 200);
+});
+
+test('AMO + Mutuelle Standard (80%) & Premium (90%) cover full actual fee without AMO TNR cap', () => {
+  const std = estimateMedicalReimbursement({
+    grossPaidMad: 400,
+    careType: 'consultation_specialist',
+    profile: { planId: 'amo_mutuelle_standard', insurerName: 'AXA Assurance Maroc' },
+    transactionDate: '2026-05-01',
+  });
+  assert.equal(std.expectedReimbursementMad, 320);
+  assert.equal(std.estimatedNetOutOfPocketMad, 80);
+  assert.equal(std.insurerName, 'AXA Assurance Maroc');
+
+  const prem = estimateMedicalReimbursement({
+    grossPaidMad: 400,
+    careType: 'consultation_specialist',
+    profile: { planId: 'amo_mutuelle_premium' },
+    transactionDate: '2026-05-01',
+  });
+  assert.equal(prem.expectedReimbursementMad, 360);
+  assert.equal(prem.estimatedNetOutOfPocketMad, 40);
+});
+
+test('No insurance plan and uncovered care types return 0 reimbursement', () => {
+  const selfPay = estimateMedicalReimbursement({
+    grossPaidMad: 350,
+    careType: 'consultation_specialist',
+    profile: { planId: 'none' },
+  });
+  assert.equal(selfPay.expectedReimbursementMad, 0);
+  assert.equal(selfPay.estimatedNetOutOfPocketMad, 350);
+  assert.equal(selfPay.defaultClaimStatus, 'uncovered');
+  assert.equal(selfPay.dossierDeadlineDate, null);
+
+  const wellness = estimateMedicalReimbursement({
+    grossPaidMad: 500,
+    careType: 'wellness_non_covered',
+    profile: { planId: 'amo_mutuelle_premium' },
+  });
+  assert.equal(wellness.expectedReimbursementMad, 0);
+  assert.equal(wellness.defaultClaimStatus, 'uncovered');
+});
+
+test('Pharmacy medicine tiers: standard, generic (90%), ALD (100%), and OTC (0%)', () => {
+  const profile: MedicalInsuranceProfile = { planId: 'amo_mutuelle_standard' };
+
+  const stdMed = estimateMedicalReimbursement({
+    grossPaidMad: 200,
+    careType: 'pharmacy',
+    medicineTier: 'standard',
+    profile,
+  });
+  assert.equal(stdMed.expectedReimbursementMad, 170); // 85%
+
+  const genericMed = estimateMedicalReimbursement({
+    grossPaidMad: 200,
+    careType: 'pharmacy',
+    medicineTier: 'generic',
+    profile,
+  });
+  assert.equal(genericMed.expectedReimbursementMad, 180); // 90%
+
+  const aldMed = estimateMedicalReimbursement({
+    grossPaidMad: 200,
+    careType: 'pharmacy',
+    medicineTier: 'ald',
+    profile,
+  });
+  assert.equal(aldMed.expectedReimbursementMad, 200); // 100%
+
+  const otcMed = estimateMedicalReimbursement({
+    grossPaidMad: 200,
+    careType: 'pharmacy',
+    medicineTier: 'otc',
+    profile,
+  });
+  assert.equal(otcMed.expectedReimbursementMad, 0);
+  assert.equal(otcMed.defaultClaimStatus, 'uncovered');
+});
+
+test('Optical 24-month forfait and Dental annual cap clip reimbursements accurately with warnings', () => {
+  const profile: MedicalInsuranceProfile = { planId: 'amo_mutuelle_standard' };
+  const preset = MOROCCAN_INSURANCE_PRESETS.amo_mutuelle_standard;
+  assert.equal(preset.opticalForfait24MoMad, 1500);
+  assert.equal(preset.dentalAnnualCapMad, 3500);
+
+  // Glasses costing 2,200 MAD with 1,000 MAD already used in 24-mo window -> max 500 MAD left
+  const optical = estimateMedicalReimbursement({
+    grossPaidMad: 2200,
+    careType: 'optical',
+    profile,
+    opticalUsedInWindowMad: 1000,
+  });
+  assert.equal(optical.expectedReimbursementMad, 500);
+  assert.equal(optical.estimatedNetOutOfPocketMad, 1700);
+  assert.ok(optical.capWarning && optical.capWarning.includes('1,500 MAD'));
+
+  // Dental costing 3,000 MAD (80% = 2,400) with 2,500 MAD already used -> max 1,000 MAD left
+  const dental = estimateMedicalReimbursement({
+    grossPaidMad: 3000,
+    careType: 'dental',
+    profile,
+    dentalUsedInYearMad: 2500,
+  });
+  assert.equal(dental.expectedReimbursementMad, 1000);
+  assert.equal(dental.estimatedNetOutOfPocketMad, 2000);
+  assert.ok(dental.capWarning && dental.capWarning.includes('3,500 MAD'));
+});
+
+test('Tiers Payant records co-pay only with zero reimbursement receivable and no dossier deadline', () => {
+  const tp = estimateMedicalReimbursement({
+    grossPaidMad: 600,
+    careType: 'hospital',
+    settlementMode: 'tiers_payant',
+    profile: { planId: 'amo_mutuelle_standard' },
+  });
+  assert.equal(tp.expectedReimbursementMad, 0);
+  assert.equal(tp.estimatedNetOutOfPocketMad, 600);
+  assert.equal(tp.defaultClaimStatus, 'tiers_payant');
+  assert.equal(tp.dossierDeadlineDate, null);
+});
+
+test('60-day Moroccan dossier deadline and JSON sanitizers behave reliably', () => {
+  assert.equal(computeDossierDeadlineDate('2026-03-01', 60), '2026-04-30');
+  const parsedProfile = parseMedicalInsuranceJson('{"planId":"amo_cnss","insurerName":"CNSS Maroc"}');
+  assert.equal(parsedProfile.planId, 'amo_cnss');
+  assert.equal(getInsurerDisplayName(parsedProfile), 'CNSS Maroc');
+
+  const fallbackProfile = sanitizeMedicalInsuranceProfile({ planId: 'invalid_plan' as any });
+  assert.equal(fallbackProfile.planId, 'amo_mutuelle_standard');
+
+  const parsedClaim = parseMedicalClaimJson(
+    JSON.stringify({
+      careType: 'optical',
+      settlementMode: 'advance_claim',
+      planId: 'amo_mutuelle_standard',
+      insurerName: 'Wafa Assurance',
+      expectedReimbursementMad: 1500,
+      estimatedRatePct: 68.2,
+      claimStatus: 'submitted',
+    }),
+  );
+  assert.equal(parsedClaim?.careType, 'optical');
+  assert.equal(parsedClaim?.claimStatus, 'submitted');
+});
+
+test('summarizeMedicalPeriod & computeMedicalCapUsage track gross/reimbursable/net, Cleared debts, and expiring dossiers', () => {
+  const now = new Date('2026-05-15T12:00:00Z');
+  const payrolls: Payroll[] = [];
+  const txs: Transaction[] = [
+    {
+      id: 'tx-open-urgent',
+      userId: 'u-1',
+      amount: '400',
+      type: 'Expense',
+      category: '🩺 Health & Medical',
+      notes: 'Cardiologist visit',
+      createdAt: '2026-05-05T10:00:00Z',
+      medicalClaim: {
+        careType: 'consultation_specialist',
+        settlementMode: 'advance_claim',
+        planId: 'amo_mutuelle_standard',
+        insurerName: 'AXA Mutuelle',
+        expectedReimbursementMad: 320,
+        estimatedRatePct: 80,
+        calculationBasis: '80% complementary coverage',
+        dossierDeadlineDate: '2026-05-25', // 10 days left -> expiring soon
+        claimStatus: 'draft',
+      },
+      splits: [
+        {
+          id: 'sp-1',
+          reimbursableAmount: '320',
+          linkedContactId: 'debt-1',
+          linkedContactName: 'AXA Mutuelle',
+          linkedDebtType: 'Receivable',
+          counterpartyType: 'Institution',
+          remainingBalance: '320',
+          status: 'Pending',
+        },
+      ],
+    },
+    {
+      id: 'tx-cleared-optical',
+      userId: 'u-1',
+      amount: '2000',
+      type: 'Expense',
+      category: '🩺 Health & Medical',
+      notes: 'Prescription glasses',
+      createdAt: '2026-05-02T10:00:00Z',
+      medicalClaim: {
+        careType: 'optical',
+        settlementMode: 'advance_claim',
+        planId: 'amo_mutuelle_standard',
+        insurerName: 'AXA Mutuelle',
+        expectedReimbursementMad: 1500,
+        estimatedRatePct: 75,
+        calculationBasis: 'Optical forfait 24 months',
+        dossierDeadlineDate: '2026-07-01',
+        claimStatus: 'reimbursed',
+      },
+      splits: [
+        {
+          id: 'sp-2',
+          reimbursableAmount: '1500',
+          linkedContactId: 'debt-2',
+          linkedContactName: 'AXA Mutuelle',
+          linkedDebtType: 'Receivable',
+          counterpartyType: 'Institution',
+          remainingBalance: '0',
+          status: 'Cleared',
+        },
+      ],
+    },
+  ];
+
+  const summary = summarizeMedicalPeriod({
+    transactions: txs,
+    year: 2026,
+    month: 5,
+    payrolls,
+    now,
+  });
+
+  assert.equal(summary.grossPaidMad, 2400);
+  assert.equal(summary.totalReimbursableMad, 1820);
+  assert.equal(summary.receivedReimbursementMad, 1500);
+  assert.equal(summary.pendingReimbursementMad, 320);
+  assert.equal(summary.netOutOfPocketMad, 580);
+  assert.equal(summary.pendingClaimsCount, 1);
+  assert.equal(summary.expiringSoonCount, 1);
+  assert.equal(summary.pendingClaims[0].transactionId, 'tx-open-urgent');
+
+  const caps = computeMedicalCapUsage({
+    transactions: txs,
+    profile: { planId: 'amo_mutuelle_standard' },
+    now,
+  });
+  assert.equal(caps.opticalUsed24MoMad, 1500);
+  assert.equal(caps.opticalRemainingMad, 0);
+});
+
+test('computeSmartPatternBudget & buildAiContextSnapshot calibrate Health & Medical net of Moroccan insurance', () => {
+  const zeroHistoryInsured = computeSmartPatternBudget({
+    transactions: [],
+    payrolls: [],
+    targetYear: 2026,
+    targetMonth: 6,
+    targetIncomeMad: 10000,
+    medicalInsurance: { planId: 'amo_mutuelle_premium', insurerName: 'CMIM' },
+  });
+  const insuredHealth = zeroHistoryInsured.allocations.find((a) => a.category === '🩺 Health & Medical');
+  assert.ok(insuredHealth);
+  assert.equal(insuredHealth.amount, 250); // 2.5% recommended for premium mutuelle
+  assert.equal(insuredHealth.patternTag, 'Net of Insurance');
+
+  const zeroHistorySelfPay = computeSmartPatternBudget({
+    transactions: [],
+    payrolls: [],
+    targetYear: 2026,
+    targetMonth: 6,
+    targetIncomeMad: 10000,
+    medicalInsurance: { planId: 'none' },
+  });
+  const selfPayHealth = zeroHistorySelfPay.allocations.find((a) => a.category === '🩺 Health & Medical');
+  assert.ok(selfPayHealth);
+  assert.equal(selfPayHealth.amount, 550); // 5.5% self-pay medical buffer
+
+  // Historical period with 1,000 MAD gross medical -> 800 MAD insurance reimbursement -> 200 MAD net
+  const txs: Transaction[] = [
+    {
+      id: 'inc-1',
+      userId: 'u-1',
+      amount: '10000',
+      type: 'Income',
+      category: '💰 Salary',
+      createdAt: '2026-04-01T09:00:00Z',
+    },
+    {
+      id: 'med-1',
+      userId: 'u-1',
+      amount: '1000',
+      type: 'Expense',
+      category: '🩺 Health & Medical',
+      notes: 'Specialist & Lab',
+      createdAt: '2026-04-10T10:00:00Z',
+      medicalClaim: {
+        careType: 'consultation_specialist',
+        settlementMode: 'advance_claim',
+        planId: 'amo_mutuelle_standard',
+        insurerName: 'Wafa Assurance',
+        expectedReimbursementMad: 800,
+        estimatedRatePct: 80,
+        calculationBasis: '80% complementary coverage',
+        dossierDeadlineDate: '2026-06-09',
+        claimStatus: 'submitted',
+      },
+      splits: [
+        {
+          id: 'sp-med-1',
+          reimbursableAmount: '800',
+          linkedContactId: 'debt-med-1',
+          linkedContactName: 'Wafa Assurance',
+          linkedDebtType: 'Receivable',
+          counterpartyType: 'Institution',
+          remainingBalance: '800',
+          status: 'Pending',
+        },
+      ],
+    },
+  ];
+
+  const histPlan = computeSmartPatternBudget({
+    transactions: txs,
+    payrolls: [],
+    targetYear: 2026,
+    targetMonth: 5,
+    targetIncomeMad: 10000,
+    medicalInsurance: { planId: 'amo_mutuelle_standard', insurerName: 'Wafa Assurance' },
+    now: new Date('2026-05-05T12:00:00Z'),
+  });
+  const histHealth = histPlan.allocations.find((a) => a.category === '🩺 Health & Medical');
+  assert.ok(histHealth);
+  // Must reflect ~200 MAD net out-of-pocket, NOT 1,000 MAD gross!
+  assert.ok(histHealth.amount >= 190 && histHealth.amount <= 240, `Expected net health budget near 200, got ${histHealth.amount}`);
+  assert.equal(histHealth.patternTag, 'Net of Insurance');
+  assert.ok(histHealth.reasoning.includes('Wafa Assurance'));
+
+  // AI Context Snapshot exposes medicalInsurance summary
+  const snapshot = buildAiContextSnapshot({
+    kpis: null,
+    transactions: txs,
+    debts: [],
+    budgets: [],
+    payrolls: [],
+    userSettings: {
+      medicalInsurance: { planId: 'amo_mutuelle_standard', insurerName: 'Wafa Assurance' },
+    },
+  });
+  assert.ok(snapshot.medicalInsurance);
+  assert.equal(snapshot.medicalInsurance.insurerName, 'Wafa Assurance');
+  assert.equal(snapshot.medicalInsurance.pendingClaimsCount, 1);
+  assert.equal(snapshot.medicalInsurance.pendingDossiers[0].remainingReimbursementMad, 800);
+});

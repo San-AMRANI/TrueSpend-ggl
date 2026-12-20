@@ -1,10 +1,28 @@
+import { eq } from 'drizzle-orm';
 import { Type } from '@google/genai';
+import { db } from '../../src/db/index.js';
+import { users } from '../../src/db/schema.js';
 import { expenseCategories, normalizeCategory } from '../../src/lib/categories.js';
 import {
   buildChronologicalPeriodPatternSummary,
   getCategoryPillar,
   monthLabel,
 } from '../../src/lib/finance.js';
+import {
+  buildAiFailoverPlan,
+  MODEL_AUTO,
+  normalizeAiModelChoice,
+} from '../../src/lib/aiModels.js';
+import {
+  computeSmartPatternBudget,
+  type SmartPatternMode,
+} from '../../src/lib/smartPatternBudget.js';
+import {
+  MOROCCAN_INSURANCE_PRESETS,
+  getInsurerDisplayName,
+  parseMedicalInsuranceJson,
+  summarizeMedicalPeriod,
+} from '../../src/lib/medicalInsurance.js';
 import { categoryBudgetRepository } from '../repositories/CategoryBudgetRepository.js';
 import { payrollRepository } from '../repositories/PayrollRepository.js';
 import { subscriptionRepository } from '../repositories/SubscriptionRepository.js';
@@ -44,6 +62,7 @@ export interface GenerateSpexBudgetPlanDTO {
   month: number;
   userNotes?: string;
   targetIncomeMad?: number;
+  selectedModel?: string;
 }
 
 export class CategoryBudgetService {
@@ -127,6 +146,77 @@ export class CategoryBudgetService {
   }
 
   /**
+   * Computes and persists a deterministic, zero-AI Smart Pattern Budget for the given month
+   * across all chronological historical financial periods (oldest -> current).
+   */
+  async computeSmartPatternPlanForUser(
+    userId: string,
+    opts: {
+      year: number;
+      month: number;
+      mode?: SmartPatternMode;
+      minSavingsPct?: number;
+      targetIncomeMad?: number;
+    },
+  ) {
+    const year = Number(opts.year) || new Date().getFullYear();
+    const month = Number(opts.month) || new Date().getMonth() + 1;
+    const mode: SmartPatternMode =
+      opts.mode === 'saver' || opts.mode === 'comfortable' ? opts.mode : 'balanced';
+
+    const [transactions, payrolls, subscriptions, debts, goals, wallets, userRows] = await Promise.all([
+      transactionService.getTransactionsForUser(userId),
+      payrollRepository.findAllByUserId(userId),
+      subscriptionRepository.findAllByUserId(userId),
+      debtRepository.findAllByUserId(userId),
+      goalRepository.findAllByUserId(userId),
+      walletService.getWallets(userId),
+      db.select({ medicalInsuranceJson: users.medicalInsuranceJson }).from(users).where(eq(users.id, userId)).limit(1),
+    ]);
+
+    const medicalInsurance = parseMedicalInsuranceJson(userRows[0]?.medicalInsuranceJson);
+
+    return computeSmartPatternBudget({
+      transactions: transactions as any,
+      payrolls: payrolls as any,
+      targetYear: year,
+      targetMonth: month,
+      targetIncomeMad: opts.targetIncomeMad,
+      subscriptions: subscriptions as any,
+      debts: debts as any,
+      goals: goals as any,
+      wallets: wallets as any,
+      medicalInsurance,
+      mode,
+      minSavingsPct: opts.minSavingsPct,
+    });
+  }
+
+  async applySmartPatternBudgetForUser(
+    userId: string,
+    opts: {
+      year: number;
+      month: number;
+      mode?: SmartPatternMode;
+      minSavingsPct?: number;
+      targetIncomeMad?: number;
+    },
+  ) {
+    const plan = await this.computeSmartPatternPlanForUser(userId, opts);
+    const batch = plan.allocations
+      .filter((a) => a.amount >= 0)
+      .map((a) => ({
+        category: a.category,
+        year: plan.targetYear,
+        month: plan.targetMonth,
+        amount: Math.round(a.amount),
+      }));
+    await this.clearMonthBudgets(userId, plan.targetYear, plan.targetMonth);
+    const saved = await this.batchUpsertBudgets(userId, batch);
+    return { plan, savedCount: saved.length };
+  }
+
+  /**
    * Generates a personalized Spex AI Auto-Budget Plan synthesized across all historical
    * Financial Periods (sorted chronologically from OLDEST to CURRENT), active Subscriptions,
    * Payable Debts, Savings Goals, and optional user comments for the target month.
@@ -137,14 +227,25 @@ export class CategoryBudgetService {
     const month = Number(dto.month) || new Date().getMonth() + 1;
     const userNotes = typeof dto.userNotes === 'string' ? dto.userNotes.trim() : '';
 
-    const [transactions, payrolls, subscriptions, debts, goals, wallets] = await Promise.all([
+    const [transactions, payrolls, subscriptions, debts, goals, wallets, userRows] = await Promise.all([
       transactionService.getTransactionsForUser(userId),
       payrollRepository.findAllByUserId(userId),
       subscriptionRepository.findAllByUserId(userId),
       debtRepository.findAllByUserId(userId),
       goalRepository.findAllByUserId(userId),
       walletService.getWallets(userId),
+      db.select({ medicalInsuranceJson: users.medicalInsuranceJson }).from(users).where(eq(users.id, userId)).limit(1),
     ]);
+
+    const medicalInsurance = parseMedicalInsuranceJson(userRows[0]?.medicalInsuranceJson);
+    const medicalPreset =
+      MOROCCAN_INSURANCE_PRESETS[medicalInsurance.planId] || MOROCCAN_INSURANCE_PRESETS.amo_mutuelle_standard;
+    const medicalSummary = summarizeMedicalPeriod({
+      transactions: transactions as any,
+      year,
+      month,
+      payrolls: payrolls as any,
+    });
 
     const patternAnalysis = buildChronologicalPeriodPatternSummary({
       transactions: transactions as any,
@@ -235,9 +336,10 @@ Your task is to generate a personalized, bespoke monthly budget plan for **${mon
 1. **Chronological Period-Over-Period Pattern Law (Oldest -> Current)**:
    - Analyze how the user's spending evolved from the **oldest financial period to the current financial period**.
    - Never judge based on isolated individual transactions; synthesize period-level habits, medians, recency-weighted trajectories, and consistency ratios.
-2. **Strict Net-of-Reimbursement Law**:
-   - Friend reimbursements and debt settlements are NEVER income.
-   - Reimbursed portions of shared expenses (e.g., fronting dining or cinema bills for friends) are ALREADY deducted in \`netSpentMad\`. Base every category budget strictly on true personal **Net Spend** and **Net Income** (${targetIncome.toFixed(2)} MAD).
+2. **Strict Net-of-Reimbursement & Moroccan Medical Insurance Law**:
+   - Friend reimbursements, insurance payouts (AMO CNSS/CNOPS, Mutuelle), and debt settlements are NEVER income.
+   - Reimbursed portions of shared expenses and covered medical claims are ALREADY deducted in \`netSpentMad\`. Base every category budget strictly on true personal **Net Spend** and **Net Income** (${targetIncome.toFixed(2)} MAD).
+   - For \`🩺 Health & Medical\`, the user is on **${getInsurerDisplayName(medicalInsurance)}** (${medicalPreset.label}; recommended net budget baseline ~${Math.round(medicalPreset.recommendedBudgetIncomePct * 100)}% of income). Size \`🩺 Health & Medical\` for their net out-of-pocket share (co-pays, OTC meds, dental/optical gaps), NOT gross fronted bills that will be reimbursed.
 3. **Obligations, Variable Utilities & Subscriptions Floor Protection Law**:
    - Essential obligations (\`🏢 Housing & Utilities\`, \`🛒 Groceries\`, \`🚗 Transportation\`, \`📱 Telecom & Subscriptions\`, \`🏠 Household & Family\`, \`🩺 Health & Medical\`, \`🛡️ Insurance / Annual Costs\`) must cover the user's proven multi-period net need and active recurring subscriptions (for \`variable\` utility bills, cushion toward the upper seasonal expectation when appropriate).
    - \`💳 Debt & Obligations\` must reflect actual pending Payable debts (${pendingPayableDebts.length > 0 ? pendingPayableDebts.map((d) => `${d.contactName}: ${d.remainingMad} MAD`).join(', ') : '0 MAD active payable debt'}). Do not allocate money to \`💳 Debt & Obligations\` if all payable debts are cleared unless requested by the user.
@@ -256,6 +358,17 @@ ${expenseCategories.map((c) => `- "${c}"`).join('\n')}`;
         targetPeriod: monthLabel(year, month),
         netAvailableIncomeMad: targetIncome,
         totalPassThroughReimbursementsExcludedMad: patternAnalysis.totalReimbursementsStrippedMad,
+        moroccanMedicalInsurance: {
+          planId: medicalInsurance.planId,
+          planLabel: medicalPreset.label,
+          insurerName: getInsurerDisplayName(medicalInsurance),
+          recommendedNetHealthBudgetPct: Math.round(medicalPreset.recommendedBudgetIncomePct * 100),
+          cycleGrossMedicalPaidMad: medicalSummary.grossPaidMad,
+          cycleReimbursableMad: medicalSummary.totalReimbursableMad,
+          cycleNetOutOfPocketMad: medicalSummary.netOutOfPocketMad,
+          pendingClaimsCount: medicalSummary.pendingClaimsCount,
+          pendingReimbursementMad: medicalSummary.pendingReimbursementMad,
+        },
         userCommentsForNextMonth: userNotes || null,
         chronologicalFinancialPeriodsOldestToCurrent: chronologicalPeriodsPayload,
         categoryPatternProfiles: categoryPatternsPayload,
@@ -267,20 +380,24 @@ ${expenseCategories.map((c) => `- "${c}"`).join('\n')}`;
       2,
     );
 
-    const rawCandidates: string[] = [];
-    if (isNvidiaConfigured()) {
-      rawCandidates.push(...NVIDIA_FREE_TEXT_MODEL_IDS);
-    }
-    if (isGeminiConfigured()) {
-      rawCandidates.push(
+    const requestedModel = normalizeAiModelChoice(dto.selectedModel || MODEL_AUTO);
+    const failoverPlan = buildAiFailoverPlan({
+      preferredModel: requestedModel,
+      hasImages: false,
+      allowFallback: true,
+      nvidiaConfigured: isNvidiaConfigured(),
+      geminiConfigured: isGeminiConfigured(),
+      nvidiaTextIds: [...NVIDIA_FREE_TEXT_MODEL_IDS],
+      nvidiaVisionIds: [],
+      geminiIds: [
         MODEL_FLASH_DEEP,
         MODEL_FLASH_FAST,
         MODEL_FLASH_LITE_PREVIEW,
         MODEL_FLASH_LATEST,
-      );
-    }
-    const candidateModels = rawCandidates.filter((m) => !isModelUnavailable(m));
-    const modelsToRun = candidateModels.length > 0 ? candidateModels : rawCandidates;
+      ],
+      isModelUnavailable,
+    });
+    const modelsToRun = failoverPlan.modelsToTry;
 
     let aiResult: {
       planName?: string;
@@ -290,6 +407,8 @@ ${expenseCategories.map((c) => `- "${c}"`).join('\n')}`;
       allocations?: { category: string; amount: number; reasoning: string }[];
     } | null = null;
     let modelUsed = 'spex-pattern-engine';
+    let fallbackNotice: string | undefined =
+      failoverPlan.providerUnavailableError || failoverPlan.fallbackNotice;
     let nvidiaAuthFailed = false;
 
     if (modelsToRun.length > 0) {
@@ -412,13 +531,30 @@ Respond with ONLY a valid JSON object matching this exact schema:
       }
     }
 
-    // If AI didn't return allocations (e.g., offline/cooldown), use the deterministic pattern analysis
+    // If AI didn't return allocations (e.g., offline/cooldown/provider key missing), use the smart deterministic pattern engine
     if (finalAllocationsMap.size === 0) {
-      for (const rec of patternAnalysis.recommendedBudgets) {
+      const smartFallback = computeSmartPatternBudget({
+        transactions: transactions as any,
+        payrolls: payrolls as any,
+        targetYear: year,
+        targetMonth: month,
+        targetIncomeMad: dto.targetIncomeMad,
+        subscriptions: subscriptions as any,
+        debts: debts as any,
+        goals: goals as any,
+        wallets: wallets as any,
+        medicalInsurance,
+        mode: 'balanced',
+      });
+      for (const rec of smartFallback.allocations) {
         finalAllocationsMap.set(rec.category, {
           amount: rec.amount,
           reasoning: rec.reasoning,
         });
+      }
+      if (!fallbackNotice && modelsToRun.length > 0) {
+        fallbackNotice =
+          'Selected AI provider endpoints were temporarily unavailable; calibrated with TrueSpend Smart Pattern Engine instead.';
       }
     }
 
@@ -530,7 +666,9 @@ Respond with ONLY a valid JSON object matching this exact schema:
         bankRetentionSavingsPct:
           targetIncome > 0 ? Math.round(((bankRetentionSavingsMad / targetIncome) * 100) * 10) / 10 : 0,
       },
+      requestedModel,
       modelUsed,
+      fallbackNotice,
     };
   }
 }

@@ -1,0 +1,474 @@
+import React, { useMemo, useState } from 'react';
+import { Button } from '../ui/Button';
+import { Input } from '../ui/Input';
+import { Select } from '../ui/Select';
+import {
+  MOROCCAN_INSURANCE_PRESETS,
+  MOROCCAN_INSURANCE_PRESET_LIST,
+  computeMedicalCapUsage,
+  getInsurerDisplayName,
+  summarizeMedicalPeriod,
+  type MedicalInsurancePlanId,
+  type MedicalInsuranceProfile,
+} from '../../lib/medicalInsurance';
+import type { Payroll, Transaction } from '../../types';
+import {
+  AlertTriangle,
+  CalendarClock,
+  Check,
+  CheckCircle2,
+  ExternalLink,
+  HeartPulse,
+  Send,
+  ShieldCheck,
+  XCircle,
+} from 'lucide-react';
+
+interface MedicalBudgetHubCardProps {
+  transactions: Transaction[];
+  payrolls: Payroll[];
+  wallets: Array<{ id: string; name: string; type?: string; isMain?: boolean }>;
+  year: number;
+  month: number;
+  currentHealthBudgetMad: number;
+  monthlyIncomeBaselineMad: number;
+  profile: MedicalInsuranceProfile;
+  savingProfile?: boolean;
+  onChangeProfile: (next: MedicalInsuranceProfile) => Promise<void> | void;
+  onSaveHealthBudget: (amount: number) => Promise<void> | void;
+  onMarkClaimSubmitted: (transactionId: string) => Promise<void> | void;
+  onMarkClaimRejected: (transactionId: string) => Promise<void> | void;
+  onReceiveReimbursement: (payload: {
+    transactionId: string;
+    debtId: string;
+    amount: number;
+    walletId: string;
+  }) => Promise<void> | void;
+  onViewDebts?: () => void;
+}
+
+export function MedicalBudgetHubCard({
+  transactions,
+  payrolls,
+  wallets,
+  year,
+  month,
+  currentHealthBudgetMad,
+  monthlyIncomeBaselineMad,
+  profile,
+  savingProfile = false,
+  onChangeProfile,
+  onSaveHealthBudget,
+  onMarkClaimSubmitted,
+  onMarkClaimRejected,
+  onReceiveReimbursement,
+  onViewDebts,
+}: MedicalBudgetHubCardProps) {
+  const [busyTxId, setBusyTxId] = useState<string | null>(null);
+  const [reimbursingTxId, setReimbursingTxId] = useState<string | null>(null);
+  const [actualAmountInput, setActualAmountInput] = useState('');
+  const [targetWalletId, setTargetWalletId] = useState<string>(() => {
+    const main = wallets.find((w) => w.isMain) || wallets.find((w) => w.type === 'Bank') || wallets[0];
+    return main?.id || '';
+  });
+  const [savingBudget, setSavingBudget] = useState(false);
+
+  const preset =
+    MOROCCAN_INSURANCE_PRESETS[profile.planId] || MOROCCAN_INSURANCE_PRESETS.amo_mutuelle_standard;
+  const insurerName = getInsurerDisplayName(profile);
+
+  const summary = useMemo(
+    () => summarizeMedicalPeriod({ transactions, year, month, payrolls }),
+    [transactions, year, month, payrolls]
+  );
+
+  const capUsage = useMemo(
+    () => computeMedicalCapUsage({ transactions, profile }),
+    [transactions, profile]
+  );
+
+  const recommendedNetHealthCap = useMemo(() => {
+    if (monthlyIncomeBaselineMad <= 0) return 0;
+    const raw = monthlyIncomeBaselineMad * preset.recommendedBudgetIncomePct;
+    return Math.max(150, Math.round(raw / 50) * 50);
+  }, [monthlyIncomeBaselineMad, preset.recommendedBudgetIncomePct]);
+
+  const handlePlanChange = async (nextId: MedicalInsurancePlanId) => {
+    await onChangeProfile({
+      planId: nextId,
+      insurerName: undefined,
+      customCoveragePct: null,
+      customOpticalForfaitMad: null,
+      customDentalAnnualCapMad: null,
+    });
+  };
+
+  const handleConfirmReimbursement = async (transactionId: string, debtId: string) => {
+    const amt = Number.parseFloat(actualAmountInput);
+    if (!Number.isFinite(amt) || amt <= 0) return;
+    const resolvedWallet =
+      targetWalletId ||
+      wallets.find((w) => w.isMain)?.id ||
+      wallets.find((w) => w.type === 'Bank')?.id ||
+      wallets[0]?.id ||
+      '';
+    if (!resolvedWallet) return;
+
+    setBusyTxId(transactionId);
+    try {
+      await onReceiveReimbursement({
+        transactionId,
+        debtId,
+        amount: amt,
+        walletId: resolvedWallet,
+      });
+      setReimbursingTxId(null);
+      setActualAmountInput('');
+    } finally {
+      setBusyTxId(null);
+    }
+  };
+
+  const handleApplyRecommendedBudget = async () => {
+    if (recommendedNetHealthCap <= 0) return;
+    setSavingBudget(true);
+    try {
+      await onSaveHealthBudget(recommendedNetHealthCap);
+    } finally {
+      setSavingBudget(false);
+    }
+  };
+
+  const opticalPct =
+    capUsage.opticalCap24MoMad > 0
+      ? Math.min(100, (capUsage.opticalUsed24MoMad / capUsage.opticalCap24MoMad) * 100)
+      : 0;
+  const dentalPct =
+    capUsage.dentalCapYearMad && capUsage.dentalCapYearMad > 0
+      ? Math.min(100, (capUsage.dentalUsedYearMad / capUsage.dentalCapYearMad) * 100)
+      : 0;
+
+  return (
+    <div
+      data-testid="medical-budget-hub-card"
+      className="rounded-xl border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 p-4 flex flex-col justify-between gap-3.5"
+    >
+      <div className="space-y-3">
+        {/* Header + 1-Tap Plan Switcher */}
+        <div className="flex flex-wrap sm:flex-nowrap items-start justify-between gap-2.5">
+          <div className="min-w-0 flex-1">
+            <h4 className="text-sm font-semibold text-gray-900 dark:text-gray-100 flex items-center gap-1.5">
+              <HeartPulse className="h-4 w-4 text-rose-600 dark:text-rose-400 shrink-0" />
+              Medical Insurance &amp; Claims
+            </h4>
+            <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+              Budgets count your net out-of-pocket share after {insurerName} reimbursements.
+            </p>
+          </div>
+          <div className="shrink-0 w-full sm:w-auto">
+            <label htmlFor="budgets-medical-plan-select" className="sr-only">
+              Moroccan Medical Insurance Plan
+            </label>
+            <Select
+              id="budgets-medical-plan-select"
+              data-testid="budgets-medical-plan-select"
+              disabled={savingProfile}
+              value={profile.planId}
+              onChange={(e) => handlePlanChange(e.target.value as MedicalInsurancePlanId)}
+              className="h-8 text-xs sm:w-[158px]"
+            >
+              {MOROCCAN_INSURANCE_PRESET_LIST.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.shortLabel}
+                </option>
+              ))}
+            </Select>
+          </div>
+        </div>
+
+        {/* Cycle 3-Metric Strip (Gross Fronted · Insurance Reimbursable · True Net Out-of-Pocket) */}
+        <div className="grid grid-cols-3 gap-2 pt-2.5 border-t border-gray-100 dark:border-gray-800">
+          <div>
+            <span className="text-[11px] text-gray-500 dark:text-gray-400 block">
+              Fronted (Gross)
+            </span>
+            <span
+              data-testid="medical-hub-gross"
+              className="text-sm font-bold font-mono tabular-nums text-gray-900 dark:text-gray-100"
+            >
+              {summary.grossPaidMad.toFixed(0)} MAD
+            </span>
+          </div>
+          <div>
+            <span className="text-[11px] text-gray-500 dark:text-gray-400 block">
+              Reimbursable
+            </span>
+            <span
+              data-testid="medical-hub-reimbursable"
+              className="text-sm font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400"
+            >
+              {summary.totalReimbursableMad.toFixed(0)} MAD
+            </span>
+            {summary.pendingReimbursementMad > 0 && (
+              <span className="text-[10px] font-mono tabular-nums text-amber-600 dark:text-amber-400 block">
+                {summary.pendingReimbursementMad.toFixed(0)} pending
+              </span>
+            )}
+          </div>
+          <div>
+            <span className="text-[11px] text-gray-500 dark:text-gray-400 block">
+              Net Out-of-Pocket
+            </span>
+            <span
+              data-testid="medical-hub-net"
+              className="text-sm font-bold font-mono tabular-nums text-rose-700 dark:text-rose-400"
+            >
+              {summary.netOutOfPocketMad.toFixed(0)} MAD
+            </span>
+            {currentHealthBudgetMad > 0 && (
+              <span className="text-[10px] font-mono tabular-nums text-gray-500 block">
+                of {currentHealthBudgetMad.toFixed(0)} cap
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* Annual Dental Cap & 24-Month Optical Forfait Bars (when plan is active) */}
+        {profile.planId !== 'none' && (capUsage.opticalCap24MoMad > 0 || capUsage.dentalCapYearMad) && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2.5 border-t border-gray-100 dark:border-gray-800 text-[11px]">
+            {capUsage.opticalCap24MoMad > 0 && (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-gray-600 dark:text-gray-400 font-medium">Optical (24 mo)</span>
+                  <span className="font-mono tabular-nums text-gray-800 dark:text-gray-200">
+                    {capUsage.opticalUsed24MoMad.toFixed(0)} / {capUsage.opticalCap24MoMad.toFixed(0)} MAD
+                  </span>
+                </div>
+                <div className="h-1.5 rounded-full bg-gray-100 dark:bg-gray-800 overflow-hidden">
+                  <div
+                    className={`h-full rounded-full ${opticalPct >= 90 ? 'bg-amber-500' : 'bg-rose-500'}`}
+                    style={{ width: `${opticalPct}%` }}
+                  />
+                </div>
+              </div>
+            )}
+            {capUsage.dentalCapYearMad && capUsage.dentalCapYearMad > 0 && (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-gray-600 dark:text-gray-400 font-medium">Dental (Annual)</span>
+                  <span className="font-mono tabular-nums text-gray-800 dark:text-gray-200">
+                    {capUsage.dentalUsedYearMad.toFixed(0)} / {capUsage.dentalCapYearMad.toFixed(0)} MAD
+                  </span>
+                </div>
+                <div className="h-1.5 rounded-full bg-gray-100 dark:bg-gray-800 overflow-hidden">
+                  <div
+                    className={`h-full rounded-full ${dentalPct >= 90 ? 'bg-amber-500' : 'bg-sky-500'}`}
+                    style={{ width: `${dentalPct}%` }}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Pending Dossiers List (Morocco 60-day filing tracking) */}
+        {summary.pendingClaims.length > 0 ? (
+          <div className="space-y-2 pt-2.5 border-t border-gray-100 dark:border-gray-800">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-gray-800 dark:text-gray-200 flex items-center gap-1.5">
+                <CalendarClock className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400" />
+                Pending Dossiers ({summary.pendingClaims.length})
+              </span>
+              {summary.expiringSoonCount > 0 && (
+                <span className="text-[11px] font-semibold text-amber-600 dark:text-amber-400 flex items-center gap-1">
+                  <AlertTriangle className="h-3 w-3" />
+                  {summary.expiringSoonCount} due soon
+                </span>
+              )}
+            </div>
+
+            <div className="divide-y divide-gray-100 dark:divide-gray-800">
+              {summary.pendingClaims.slice(0, 4).map((claim) => {
+                const isBusy = busyTxId === claim.transactionId;
+                const isReimbursing = reimbursingTxId === claim.transactionId;
+                const isUrgent =
+                  claim.claimStatus === 'draft' &&
+                  claim.daysLeftToSubmit !== null &&
+                  claim.daysLeftToSubmit <= 14;
+
+                return (
+                  <div
+                    key={claim.transactionId}
+                    data-testid={`pending-medical-claim-${claim.transactionId}`}
+                    className="py-2 space-y-1.5"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-gray-900 dark:text-gray-100 truncate">
+                          {claim.notes && claim.notes.trim().toLowerCase() !== claim.careTypeLabel.trim().toLowerCase()
+                            ? `${claim.careTypeLabel} · ${claim.notes}`
+                            : claim.careTypeLabel}
+                        </p>
+                        <p className="text-[11px] text-gray-500 dark:text-gray-400">
+                          {claim.insurerName} ·{' '}
+                          <span className="capitalize">
+                            {claim.claimStatus === 'draft' ? 'Not submitted' : claim.claimStatus}
+                          </span>
+                          {claim.daysLeftToSubmit !== null && claim.claimStatus === 'draft' && (
+                            <span className={isUrgent ? ' text-amber-600 dark:text-amber-400 font-semibold' : ''}>
+                              {' '}
+                              · {claim.daysLeftToSubmit > 0 ? `${claim.daysLeftToSubmit}d left to file` : '60d deadline passed'}
+                            </span>
+                          )}
+                        </p>
+                      </div>
+                      <div className="text-right font-mono tabular-nums shrink-0">
+                        <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 block">
+                          +{claim.remainingReimbursementMad.toFixed(0)} MAD
+                        </span>
+                        <span className="text-[10px] text-gray-400 block">
+                          paid {claim.grossPaidMad.toFixed(0)}
+                        </span>
+                      </div>
+                    </div>
+
+                    {isReimbursing && claim.debtId ? (
+                      <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                        <Input
+                          type="number"
+                          step="0.01"
+                          min="0.01"
+                          aria-label="Actual reimbursed amount in MAD"
+                          value={actualAmountInput}
+                          onChange={(e) => setActualAmountInput(e.target.value)}
+                          className="w-24 h-7 text-xs font-mono tabular-nums"
+                        />
+                        <Select
+                          aria-label="Destination wallet for reimbursement"
+                          value={targetWalletId}
+                          onChange={(e) => setTargetWalletId(e.target.value)}
+                          className="h-7 text-xs flex-1 min-w-[110px]"
+                        >
+                          {wallets.map((w) => (
+                            <option key={w.id} value={w.id}>
+                              {w.name}
+                            </option>
+                          ))}
+                        </Select>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          data-testid="confirm-receive-medical-reimb-btn"
+                          onClick={() => handleConfirmReimbursement(claim.transactionId, claim.debtId!)}
+                          className="px-2.5 h-7 rounded-md text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white whitespace-nowrap cursor-pointer"
+                        >
+                          Confirm
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => setReimbursingTxId(null)}
+                          className="px-2 h-7 rounded-md text-xs text-gray-500 hover:text-gray-800 dark:hover:text-gray-200 cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                        {claim.claimStatus === 'draft' && (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            data-testid={`mark-submitted-${claim.transactionId}`}
+                            onClick={async () => {
+                              setBusyTxId(claim.transactionId);
+                              try {
+                                await onMarkClaimSubmitted(claim.transactionId);
+                              } finally {
+                                setBusyTxId(null);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline whitespace-nowrap cursor-pointer"
+                          >
+                            <Send className="h-3 w-3" /> Mark Submitted
+                          </button>
+                        )}
+                        {claim.debtId && (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            data-testid={`receive-reimb-${claim.transactionId}`}
+                            onClick={() => {
+                              setReimbursingTxId(claim.transactionId);
+                              setActualAmountInput(claim.remainingReimbursementMad.toFixed(2));
+                            }}
+                            className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 hover:underline whitespace-nowrap cursor-pointer"
+                          >
+                            <Check className="h-3 w-3" /> Receive Reimbursement
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={async () => {
+                            setBusyTxId(claim.transactionId);
+                            try {
+                              await onMarkClaimRejected(claim.transactionId);
+                            } finally {
+                              setBusyTxId(null);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-gray-500 hover:text-rose-600 dark:hover:text-rose-400 whitespace-nowrap cursor-pointer"
+                        >
+                          <XCircle className="h-3 w-3" /> Rejected
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        ) : (
+          <div className="flex items-center gap-2 pt-2.5 border-t border-gray-100 dark:border-gray-800 text-xs text-gray-500 dark:text-gray-400">
+            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            <span>
+              No pending medical dossiers. Log any 🩺 Health &amp; Medical expense to auto-estimate {insurerName} coverage.
+            </span>
+          </div>
+        )}
+      </div>
+
+      {/* Footer Actions */}
+      <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-gray-100 dark:border-gray-800">
+        {currentHealthBudgetMad <= 0 && recommendedNetHealthCap > 0 && (
+          <Button
+            type="button"
+            size="sm"
+            disabled={savingBudget}
+            data-testid="set-net-health-budget-btn"
+            onClick={handleApplyRecommendedBudget}
+            className="h-8 text-xs bg-rose-600 hover:bg-rose-700 text-white"
+          >
+            <ShieldCheck className="mr-1.5 h-3.5 w-3.5" />
+            {savingBudget
+              ? 'Setting…'
+              : `Set ${recommendedNetHealthCap.toFixed(0)} MAD Net Health Cap`}
+          </Button>
+        )}
+        {onViewDebts && summary.pendingClaims.length > 0 && (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={onViewDebts}
+            className="h-8 text-xs"
+          >
+            Insurance Receivables
+            <ExternalLink className="ml-1.5 h-3 w-3 text-gray-400" />
+          </Button>
+        )}
+      </div>
+    </div>
+  );
+}

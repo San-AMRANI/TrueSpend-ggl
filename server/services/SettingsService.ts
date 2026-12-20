@@ -4,6 +4,11 @@ import { userRepository } from '../repositories/UserRepository.js';
 import { createPool, db } from '../../src/db/index.js';
 import { encryptSecret } from './SecurityCrypto.js';
 import {
+  parseMedicalInsuranceJson,
+  sanitizeMedicalInsuranceProfile,
+  type MedicalInsuranceProfile,
+} from '../../src/lib/medicalInsurance.js';
+import {
   categoryBudgets,
   commitmentOccurrences,
   counterparties,
@@ -255,6 +260,7 @@ export interface UpdateSettingsDTO {
   emergencyBuffer?: number;
   salary?: number;
   baseCurrency?: string;
+  medicalInsurance?: MedicalInsuranceProfile | null;
 }
 
 export class SettingsService {
@@ -270,6 +276,7 @@ export class SettingsService {
         ? new Date(dbUser.lastDriveBackupDate).toISOString()
         : null,
       driveBackupFrequency: dbUser.driveBackupFrequency || 'weekly',
+      medicalInsurance: parseMedicalInsuranceJson(dbUser.medicalInsuranceJson),
     };
   }
 
@@ -284,6 +291,7 @@ export class SettingsService {
       driveBackupFrequency?: string;
       googleDriveToken?: string;
       googleDriveTokenExpiry?: Date;
+      medicalInsuranceJson?: string | null;
     } = {};
 
     if (dto.automatedDriveBackups !== undefined) {
@@ -335,6 +343,17 @@ export class SettingsService {
       }
     }
 
+    let sanitizedMedicalInsurance: MedicalInsuranceProfile | null | undefined = undefined;
+    if (dto.medicalInsurance !== undefined) {
+      if (dto.medicalInsurance === null) {
+        updateData.medicalInsuranceJson = null;
+        sanitizedMedicalInsurance = null;
+      } else {
+        sanitizedMedicalInsurance = sanitizeMedicalInsuranceProfile(dto.medicalInsurance);
+        updateData.medicalInsuranceJson = JSON.stringify(sanitizedMedicalInsurance);
+      }
+    }
+
     if (Object.keys(updateData).length > 0) {
       await userRepository.updateSettings(userId, updateData);
     }
@@ -354,6 +373,7 @@ export class SettingsService {
         : undefined,
       driveBackupFrequency: updateData.driveBackupFrequency,
       googleDriveConnected: dto.googleDriveToken !== undefined ? Boolean(dto.googleDriveToken) : undefined,
+      medicalInsurance: sanitizedMedicalInsurance,
     };
   }
 

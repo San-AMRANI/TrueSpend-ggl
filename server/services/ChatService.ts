@@ -24,6 +24,11 @@ import { callNvidiaChatCompletion, stripNvidiaThinkingTags } from './NvidiaClien
 import { generateLocalFinancialResponse } from './LocalFinancialEngine.js';
 import { parseStructuredAiContent } from '../../src/lib/chatJsonParser.js';
 import { buildAiFailoverPlan } from '../../src/lib/aiModels.js';
+import {
+  buildExecutiveBriefingText,
+  pruneContextForUserIntent,
+  resolveAiActionEntities,
+} from '../../src/lib/aiIntentAndActions.js';
 
 dotenv.config();
 
@@ -182,8 +187,11 @@ export function createSystemInstruction(
   contextData?: unknown,
   focusScopes?: string[],
   responseDepth: 'deep_creative' | 'balanced' | 'concise' = 'deep_creative',
+  latestUserMessage: string = '',
 ): string {
-  const context = serializeContextForPrompt(contextData);
+  const executiveBriefing = buildExecutiveBriefingText(contextData);
+  const prunedContext = pruneContextForUserIntent(contextData, latestUserMessage, focusScopes);
+  const context = serializeContextForPrompt(prunedContext);
   const scopesList =
     Array.isArray(focusScopes) && focusScopes.length > 0 ? focusScopes.join(', ') : 'all';
 
@@ -357,6 +365,31 @@ Whenever the user expresses intent to record, update, schedule, pay, buy, sell, 
     {"type":"create_wishlist_item","summary":"Add Standing Desk (2,500 MAD, 72h cooling-off) to Wishlist","parameters":{"name":"Standing Desk","estimatedPrice":2500,"currency":"MAD","targetPrice":2200,"category":"🛠️ Home, Tech & Equipment","priority":"high","coolingOffHours":72,"walletId":"<optional-wallet-uuid>","goalId":"<optional-goal-uuid>","contextId":"<optional-context-uuid>","merchant":"IKEA"}}
 25. **purchase_wishlist_item** (Convert an active Wishlist item into a real Expense transaction and move it to Purchased History):
     {"type":"purchase_wishlist_item","summary":"Purchase Standing Desk from CIH Checking (2,350 MAD)","parameters":{"wishlistItemId":"<wishlist-item-uuid>","actualPrice":2350,"walletId":"<wallet-uuid>","transactionDate":"YYYY-MM-DD","category":"🛠️ Home, Tech & Equipment","contextId":"<optional-context-uuid>"}}
+26. **update_transaction** (Edit an existing transaction's amount, category, notes, wallet, or date — grab exact transactionId from LATEST TRANSACTIONS):
+    {"type":"update_transaction","summary":"Update last coffee expense to 45 MAD","parameters":{"transactionId":"<tx-uuid>","amount":45,"category":"☕ Coffee & Quick Food","notes":"Starbucks iced latte"}}
+27. **delete_transaction** (Delete a mistaken or duplicate transaction):
+    {"type":"delete_transaction","summary":"Delete duplicate 120 MAD dining transaction","parameters":{"transactionId":"<tx-uuid>"}}
+28. **update_payroll** (Move an expected payroll's date, adjust expected salary amount, or change target wallet):
+    {"type":"update_payroll","summary":"Move next expected payroll to 2026-06-22","parameters":{"payrollId":"<payroll-uuid>","scheduledFor":"YYYY-MM-DD","amount":15000}}
+29. **delete_payroll** (Remove a mistakenly scheduled expected payroll):
+    {"type":"delete_payroll","summary":"Delete duplicate scheduled payroll","parameters":{"payrollId":"<payroll-uuid>"}}
+30. **update_wallet** (Rename a wallet, adjust initial/opening balance, set main account, or edit credit card limit/dates):
+    {"type":"update_wallet","summary":"Rename Checking to CIH Main Bank","parameters":{"walletId":"<wallet-uuid>","name":"CIH Main Bank","initialBalance":5000}}
+31. **delete_subscription** (Cancel/remove a recurring subscription):
+    {"type":"delete_subscription","summary":"Remove Netflix subscription","parameters":{"subscriptionId":"<subscription-uuid>"}}
+32. **delete_debt** (Delete an erroneous debt record):
+    {"type":"delete_debt","summary":"Delete mistaken debt record for Alex","parameters":{"debtId":"<debt-uuid>"}}
+33. **apply_smart_pattern_budget** (Instantly compute and apply TrueSpend's zero-AI Smart Historical Pattern Budget across all prior periods for a month — mode: 'balanced' | 'saver' | 'comfortable', optional minSavingsPct 5-50):
+    {"type":"apply_smart_pattern_budget","summary":"Apply Smart Pattern Budget (Lean Saver, 25% Bank Retention) for next month","parameters":{"year":2026,"month":6,"mode":"saver","minSavingsPct":25}}
+
+## INTENT CLARITY & GROUNDING PROTOCOL (NEVER LOOK LOST)
+- **Read the EXECUTIVE BRIEFING first**: Before answering or proposing any action, check \`TODAY\`, \`ACTIVE FINANCIAL PERIOD\`, \`LIQUID PULSE\`, \`WALLETS DIRECTORY\`, \`PAYROLLS\`, \`LATEST TRANSACTIONS\`, \`ACTIVE SUBSCRIPTIONS\`, \`PENDING DEBTS\`, and \`SAVINGS GOALS\` right below.
+- **Direct intent matching**:
+  - If the user asks a **factual question** ("how much did I spend?", "can I afford X?", "what's my daily allowance?"), answer directly with exact numbers from the Executive Briefing and JSON snapshot — do NOT propose unsolicited mutations.
+  - If the user asks to **log, edit, delete, transfer, confirm, move, pay, settle, or budget**, immediately propose the exact action(s) in \`"actions"\` using the exact UUIDs from the Executive Briefing. Never invent or guess fake UUIDs!
+  - If the user refers to "my last transaction", "yesterday's coffee", "my main bank", "my next salary", or a contact/subscription name, resolve it directly from the Executive Briefing lists and confirm what you matched in your reply.
+  - If an instruction is genuinely ambiguous (e.g., two different expenses could match "delete that expense" and no amount/category was mentioned), list the 2–3 exact candidates from \`LATEST TRANSACTIONS\` and ask one crisp clarifying question.
+- **Daily Allowance & Safe-to-Spend Truth**: \`dailyAllowanceMad\` reacts immediately on the same day whenever \`safeToSpendMad\` changes (transfers to/from Savings/Investments, payables added/paid, emergency buffer edits, or income logged). Always cite \`dailyAllowanceMad\`, \`dailySpentMad\`, \`dailyRemainingMad\`, and \`daysUntilPayroll\` consistently.
 
 ## FINANCIAL PERIODS & UNIFIED NET WORTH ACCURACY RULES
 - **Financial Period Ending Liquidity & Net Money Saved**: Always use \`historicalFinancialPeriods\` in the JSON snapshot when answering how much money the user ended each financial period with, or how much they saved in a period!
@@ -368,6 +401,9 @@ Whenever the user expresses intent to record, update, schedule, pay, buy, sell, 
   - \`liquidAndInvestmentNetWorthMad\` = Non-Investment Wallets + Live Investment Value (without double-counting) + Pending Receivables - Pending Payables - Credit Card Liabilities.
   - \`estimatedUnifiedNetWorthMad\` = \`liquidAndInvestmentNetWorthMad\` + \`netExternalWealthMad\` (\`externalPhysicalAssetsMad - externalLiabilitiesMad\`).
   - Always present both **Liquid & Invested Net Worth** and **Total Unified Net Worth (including declared physical assets)** when External Wealth items exist.
+
+## EXECUTIVE BRIEFING (HIGH-SIGNAL GROUND TRUTH & EXACT ENTITY IDS)
+${executiveBriefing}
 
 ## LIVE FINANCIAL & PORTFOLIO DATA SNAPSHOT
 ${context}`;
@@ -578,7 +614,14 @@ export async function getChatCompletion(
   }
 
   const normalizedImageInput = normalizeImageInput(imageInput);
-  const systemInstruction = createSystemInstruction(contextData, focusScopes, responseDepth);
+  const latestUserMessage =
+    [...chatMessages].reverse().find((m) => m.role === 'user')?.content || '';
+  const systemInstruction = createSystemInstruction(
+    contextData,
+    focusScopes,
+    responseDepth,
+    latestUserMessage,
+  );
 
   // Build the conversation contents for Gemini
   const contents: any[] = [];
@@ -744,6 +787,8 @@ export async function getChatCompletion(
       }
       if (!Array.isArray(parsed.actions)) {
         parsed.actions = [];
+      } else if (parsed.actions.length > 0) {
+        parsed.actions = resolveAiActionEntities(parsed.actions, contextData);
       }
       if (!Array.isArray(parsed.suggestions) || !parsed.suggestions.length) {
         parsed.suggestions = [

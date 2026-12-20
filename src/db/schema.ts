@@ -281,6 +281,7 @@ export const users = pgTable('users', {
   googleDriveTokenExpiry: timestamp('google_drive_token_expiry'),
   notificationEnabled: integer('notification_enabled').default(0),
   notificationTime: text('notification_time').default('09:00'),
+  medicalInsuranceJson: text('medical_insurance_json'),
 }, (table) => [
   uniqueIndex('users_email_lower_active_unique').on(sql`LOWER(${table.email})`).where(sql`${table.status} NOT IN ('legacy_hidden', 'deleted')`),
   uniqueIndex('users_username_lower_active_unique').on(sql`LOWER(${table.username})`).where(sql`${table.username} IS NOT NULL AND ${table.status} NOT IN ('legacy_hidden', 'deleted')`),
@@ -471,6 +472,7 @@ export const transactions = pgTable('transactions', {
   type: transactionTypeEnum('type').notNull(),
   category: text('category'),
   categorySplitsJson: text('category_splits_json'),
+  medicalClaimJson: text('medical_claim_json'),
   notes: text('notes'),
   /** Present only for income generated from a calendar payroll. */
   payrollId: uuid('payroll_id').references(() => payrolls.id),

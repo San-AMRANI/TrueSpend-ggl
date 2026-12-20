@@ -14,6 +14,19 @@ import {
 import { findMatchingExpectedPayroll } from '../lib/cycleCloseout';
 import { getApiUrl } from '../lib/capacitorBridge';
 import { dashboardService } from '../services/api/dashboardService';
+import { MedicalClaimSection } from './MedicalClaimSection';
+import {
+  DEFAULT_MEDICAL_INSURANCE_PROFILE,
+  computeMedicalCapUsage,
+  estimateMedicalReimbursement,
+  getInsurerDisplayName,
+  getMedicalCareTypeLabel,
+  type MedicalCareType,
+  type MedicalClaimMetadata,
+  type MedicalInsuranceProfile,
+  type MedicalMedicineTier,
+  type MedicalSettlementMode,
+} from '../lib/medicalInsurance';
 import { Trash2, AlertCircle, Plus, Users, Clock, Percent, Landmark, Layers, CheckCircle2 } from 'lucide-react';
 
 type FormData = {
@@ -63,6 +76,7 @@ interface TransactionFormProps {
   wallets?: { id: string; name: string; type?: string; isMain?: boolean }[];
   contexts?: any[];
   payrolls?: Payroll[];
+  transactions?: Transaction[];
   onDelete?: (id: string) => Promise<void> | void;
 }
 
@@ -75,6 +89,7 @@ export default function TransactionForm({
   wallets,
   contexts = [],
   payrolls = [],
+  transactions = [],
   onDelete,
 }: TransactionFormProps) {
   const { token } = useAuth();
@@ -121,6 +136,69 @@ export default function TransactionForm({
   const [assetCategory, setAssetCategory] = useState('Electronics & Equipment');
   const [assetValuationInput, setAssetValuationInput] = useState('');
   const [assetIsLiquid, setAssetIsLiquid] = useState(false);
+
+  // Moroccan Medical Insurance Claim state (shown automatically when Category is 🩺 Health & Medical)
+  const [medicalProfile, setMedicalProfile] = useState<MedicalInsuranceProfile>(
+    DEFAULT_MEDICAL_INSURANCE_PROFILE
+  );
+  const [hasSavedMedicalPlan, setHasSavedMedicalPlan] = useState(false);
+  const [savingMedicalPlan, setSavingMedicalPlan] = useState(false);
+  const [medicalCareType, setMedicalCareType] = useState<MedicalCareType>('consultation_specialist');
+  const [medicalSettlementMode, setMedicalSettlementMode] =
+    useState<MedicalSettlementMode>('advance_claim');
+  const [medicalMedicineTier, setMedicalMedicineTier] = useState<MedicalMedicineTier>('standard');
+  const [medicalReimbursementOverride, setMedicalReimbursementOverride] = useState<string | null>(
+    null
+  );
+  const [existingMedicalSplitId, setExistingMedicalSplitId] = useState<string | undefined>(
+    undefined
+  );
+
+  useEffect(() => {
+    if (!token) return;
+    let active = true;
+    dashboardService
+      .getSettings(token)
+      .then((settings) => {
+        if (!active) return;
+        if (settings?.medicalInsurance) {
+          setMedicalProfile(settings.medicalInsurance);
+          setHasSavedMedicalPlan(true);
+        }
+      })
+      .catch(() => {});
+
+    const onProfileChanged = (e: Event) => {
+      const detail = (e as CustomEvent<MedicalInsuranceProfile>).detail;
+      if (detail) {
+        setMedicalProfile(detail);
+        setHasSavedMedicalPlan(true);
+      }
+    };
+    window.addEventListener('medical-insurance:changed', onProfileChanged);
+    return () => {
+      active = false;
+      window.removeEventListener('medical-insurance:changed', onProfileChanged);
+    };
+  }, [token]);
+
+  const handleUpdateMedicalProfile = async (next: MedicalInsuranceProfile) => {
+    setMedicalProfile(next);
+    setHasSavedMedicalPlan(true);
+    if (!token) return;
+    setSavingMedicalPlan(true);
+    try {
+      await dashboardService.updateSettings({ medicalInsurance: next }, token);
+      window.dispatchEvent(new CustomEvent('medical-insurance:changed', { detail: next }));
+    } catch {
+      // Keep local choice active even if network temporarily fails
+    } finally {
+      setSavingMedicalPlan(false);
+    }
+  };
+
+  const isMedicalExpense =
+    formData.type === 'Expense' && normalizeCategory(formData.category) === '🩺 Health & Medical';
 
   const isPayroll = Boolean(transaction?.payrollId);
   const [confirmingMatchedPayroll, setConfirmingMatchedPayroll] = useState(false);
@@ -192,6 +270,11 @@ export default function TransactionForm({
       setLoanContactName('');
       setLoanGivenContactName('');
       setLoanGivenDueDate('');
+      setMedicalCareType('consultation_specialist');
+      setMedicalSettlementMode('advance_claim');
+      setMedicalMedicineTier('standard');
+      setMedicalReimbursementOverride(null);
+      setExistingMedicalSplitId(undefined);
       return;
     }
     if (transaction && transaction.type === 'Debt Repayment') {
@@ -224,10 +307,37 @@ export default function TransactionForm({
       contextId: sourceTx.contextId || null,
     });
 
-    // Populate Receivable Splits (skip if this transaction is a dedicated Loan Given)
+    // Populate Medical Claim state if editing/duplicating a Health & Medical expense
+    const existingClaim = sourceTx.medicalClaim;
+    const institutionSplit = (sourceTx.splits || []).find(
+      (s) => s.linkedDebtType !== 'Payable' && s.counterpartyType === 'Institution'
+    );
+    if (existingClaim && normalizeCategory(sourceTx.category) === '🩺 Health & Medical') {
+      setMedicalCareType(existingClaim.careType || 'consultation_specialist');
+      setMedicalSettlementMode(existingClaim.settlementMode || 'advance_claim');
+      setMedicalMedicineTier(existingClaim.medicineTier || 'standard');
+      setMedicalReimbursementOverride(
+        existingClaim.expectedReimbursementMad > 0
+          ? String(existingClaim.expectedReimbursementMad)
+          : null
+      );
+      setExistingMedicalSplitId(duplicateFrom ? undefined : institutionSplit?.id);
+    } else {
+      setMedicalCareType('consultation_specialist');
+      setMedicalSettlementMode('advance_claim');
+      setMedicalMedicineTier('standard');
+      setMedicalReimbursementOverride(null);
+      setExistingMedicalSplitId(undefined);
+    }
+
+    // Populate Personal Receivable Splits (excluding Institution insurance splits managed above)
     if (!isSourceLoanGiven && sourceTx.splits && sourceTx.splits.length > 0) {
       const receivableSplits = sourceTx.splits
-        .filter((s) => s.linkedDebtType !== 'Payable')
+        .filter(
+          (s) =>
+            s.linkedDebtType !== 'Payable' &&
+            !(existingClaim && s.counterpartyType === 'Institution')
+        )
         .map((s) => ({
           id: duplicateFrom ? undefined : s.id,
           reimbursable_amount: s.reimbursableAmount || '',
@@ -242,6 +352,7 @@ export default function TransactionForm({
       }
     } else if (
       !isSourceLoanGiven &&
+      !existingClaim &&
       sourceTx.reimbursableAmount &&
       Number.parseFloat(sourceTx.reimbursableAmount) > 0
     ) {
@@ -541,6 +652,111 @@ export default function TransactionForm({
         assignedCategory = primaryCategoryForSplits(validatedCategorySplits, assignedCategory || '📦 Others');
       }
 
+      // Build Moroccan Medical Insurance claim metadata + automatic Institution receivable split
+      let medicalClaimPayload: MedicalClaimMetadata | null = null;
+      const combinedSplits: Array<{
+        id?: string;
+        reimbursable_amount: number;
+        linked_contact_name: string;
+        counterparty_type?: 'Person' | 'Institution' | 'Merchant';
+        due_date?: string | null;
+      }> = [];
+
+      if (formData.type === 'Expense' && isSplit) {
+        splits
+          .filter(
+            (s) => s.linked_contact_name.trim() && Number.parseFloat(s.reimbursable_amount) > 0
+          )
+          .forEach((s) => {
+            combinedSplits.push({
+              id: s.id,
+              reimbursable_amount: Number.parseFloat(s.reimbursable_amount),
+              linked_contact_name: s.linked_contact_name.trim(),
+              counterparty_type: 'Person',
+            });
+          });
+      }
+
+      if (formData.type === 'Expense' && normalizeCategory(assignedCategory) === '🩺 Health & Medical') {
+        const capUsage = computeMedicalCapUsage({
+          transactions,
+          profile: medicalProfile,
+          excludeTransactionId: transaction?.id,
+        });
+        const est = estimateMedicalReimbursement({
+          grossPaidMad: amount,
+          careType: medicalCareType,
+          profile: medicalProfile,
+          settlementMode: medicalSettlementMode,
+          medicineTier: medicalMedicineTier,
+          opticalUsedInWindowMad: capUsage.opticalUsed24MoMad,
+          dentalUsedInYearMad: capUsage.dentalUsedYearMad,
+          transactionDate: formData.transaction_date,
+        });
+        const canClaimInsurance =
+          medicalSettlementMode === 'advance_claim' &&
+          medicalProfile.planId !== 'none' &&
+          medicalCareType !== 'wellness_non_covered' &&
+          !(medicalCareType === 'pharmacy' && medicalMedicineTier === 'otc');
+
+        let expectedInsuranceMad = canClaimInsurance ? est.expectedReimbursementMad : 0;
+        if (canClaimInsurance && medicalReimbursementOverride !== null && medicalReimbursementOverride !== '') {
+          const parsedOv = Number.parseFloat(medicalReimbursementOverride);
+          if (Number.isFinite(parsedOv) && parsedOv >= 0) {
+            expectedInsuranceMad = Math.min(amount, Math.round(parsedOv * 100) / 100);
+          }
+        }
+
+        const totalWithInsurance =
+          expectedInsuranceMad +
+          combinedSplits.reduce((sum, s) => sum + s.reimbursable_amount, 0);
+        if (totalWithInsurance > amount + 0.01) {
+          setError(
+            `Combined insurance reimbursement + people splits (${totalWithInsurance.toFixed(2)} MAD) cannot exceed the amount paid (${amount.toFixed(2)} MAD).`
+          );
+          setLoading(false);
+          return;
+        }
+
+        const insurerLabel = getInsurerDisplayName(medicalProfile);
+        medicalClaimPayload = {
+          careType: medicalCareType,
+          settlementMode: medicalSettlementMode,
+          planId: medicalProfile.planId,
+          insurerName: insurerLabel,
+          ...(medicalCareType === 'pharmacy' ? { medicineTier: medicalMedicineTier } : {}),
+          expectedReimbursementMad: expectedInsuranceMad,
+          estimatedRatePct: amount > 0 ? Math.round((expectedInsuranceMad / amount) * 1000) / 10 : 0,
+          calculationBasis: est.calculationBasis,
+          dossierDeadlineDate: expectedInsuranceMad > 0 ? est.dossierDeadlineDate : null,
+          claimStatus:
+            transaction?.medicalClaim?.claimStatus &&
+            ['submitted', 'reimbursed', 'rejected'].includes(transaction.medicalClaim.claimStatus) &&
+            expectedInsuranceMad > 0
+              ? transaction.medicalClaim.claimStatus
+              : expectedInsuranceMad > 0
+                ? 'draft'
+                : est.defaultClaimStatus,
+          submittedAt: transaction?.medicalClaim?.submittedAt ?? null,
+          reimbursedAt: transaction?.medicalClaim?.reimbursedAt ?? null,
+        };
+
+        if (expectedInsuranceMad > 0) {
+          combinedSplits.push({
+            id: existingMedicalSplitId,
+            reimbursable_amount: expectedInsuranceMad,
+            linked_contact_name: insurerLabel,
+            counterparty_type: 'Institution',
+            due_date: est.dossierDeadlineDate,
+          });
+        }
+      }
+
+      const finalTotalReimbursable = combinedSplits.reduce(
+        (sum, s) => sum + s.reimbursable_amount,
+        0
+      );
+
       const payload = {
         amount,
         type:
@@ -553,9 +769,14 @@ export default function TransactionForm({
         destinationWalletId: formData.type === 'Transfer' ? formData.toWalletId : undefined,
         category: assignedCategory,
         ...(formData.type === 'Expense'
-          ? { categorySplits: validatedCategorySplits }
+          ? {
+              categorySplits: validatedCategorySplits,
+              medicalClaim: medicalClaimPayload,
+            }
           : {}),
-        notes: formData.notes,
+        notes:
+          formData.notes.trim() ||
+          (medicalClaimPayload ? getMedicalCareTypeLabel(medicalClaimPayload.careType) : formData.notes),
         transaction_date: formData.transaction_date,
         contextId: formData.contextId || null,
         ...(formData.type === 'Loan Received'
@@ -567,29 +788,17 @@ export default function TransactionForm({
               ...(loanGivenDueDate ? { loan_given_due_date: loanGivenDueDate } : {}),
             }
           : {}),
-        ...(formData.type === 'Expense' && isSplit
-          ? {
-              splits: splits
-                .filter(
-                  (s) =>
-                    s.linked_contact_name.trim() && Number.parseFloat(s.reimbursable_amount) > 0
-                )
-                .map((s) => ({
-                  id: s.id,
-                  reimbursable_amount: Number.parseFloat(s.reimbursable_amount),
-                  linked_contact_name: s.linked_contact_name.trim(),
-                })),
-              reimbursable_amount: totalReimbursable,
-              linked_contact_name: splits
-                .map((s) => s.linked_contact_name.trim())
-                .filter(Boolean)
-                .join(', '),
-            }
-          : formData.type === 'Expense' && !isSplit
-          ? {
-              splits: [],
-              reimbursable_amount: 0,
-            }
+        ...(formData.type === 'Expense'
+          ? combinedSplits.length > 0
+            ? {
+                splits: combinedSplits,
+                reimbursable_amount: finalTotalReimbursable,
+                linked_contact_name: combinedSplits.map((s) => s.linked_contact_name).join(', '),
+              }
+            : {
+                splits: [],
+                reimbursable_amount: 0,
+              }
           : {}),
         ...(formData.type === 'Expense'
           ? {
@@ -1036,6 +1245,29 @@ export default function TransactionForm({
 
               {formData.type === 'Expense' && (
                 <div className="space-y-3">
+                  {/* Moroccan Medical Insurance Coverage (Dedicated for 🩺 Health & Medical) */}
+                  {isMedicalExpense && (
+                    <MedicalClaimSection
+                      amountPaid={totalExpenseAmount}
+                      transactionDate={formData.transaction_date}
+                      profile={medicalProfile}
+                      hasSavedPlan={hasSavedMedicalPlan}
+                      onChangeProfile={handleUpdateMedicalProfile}
+                      savingProfile={savingMedicalPlan}
+                      careType={medicalCareType}
+                      onChangeCareType={setMedicalCareType}
+                      settlementMode={medicalSettlementMode}
+                      onChangeSettlementMode={setMedicalSettlementMode}
+                      medicineTier={medicalMedicineTier}
+                      onChangeMedicineTier={setMedicalMedicineTier}
+                      reimbursementOverride={medicalReimbursementOverride}
+                      onChangeReimbursementOverride={setMedicalReimbursementOverride}
+                      transactions={transactions}
+                      editingTransactionId={transaction?.id}
+                      disabled={!isEditable}
+                    />
+                  )}
+
                   {/* 0. Multi-Category Split (Allocate 1 expense across multiple budget categories) */}
                   <div className="space-y-3 rounded-xl border border-indigo-100 dark:border-indigo-900/40 bg-indigo-50/30 dark:bg-indigo-950/20 p-4">
                     <div className="flex items-center justify-between gap-2">

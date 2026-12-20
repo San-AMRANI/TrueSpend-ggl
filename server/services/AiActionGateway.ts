@@ -1,6 +1,7 @@
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { db } from '../../src/db/index.js';
-import { users, financialContexts, investmentSettings, stockPositions, wishlistItems } from '../../src/db/schema.js';
+import { users, financialContexts, investmentSettings, stockPositions, wishlistItems, transactions } from '../../src/db/schema.js';
+import { normalizeCategory } from '../../src/lib/categories.js';
 import { transactionService } from './TransactionService.js';
 import { debtService } from './DebtService.js';
 import { settingsService } from './SettingsService.js';
@@ -22,10 +23,14 @@ const kpiService = new KpiService();
 export type AiAction = {
   type:
     | 'create_transaction'
+    | 'update_transaction'
+    | 'delete_transaction'
     | 'create_debt'
+    | 'delete_debt'
     | 'update_settings'
     | 'upsert_budget'
     | 'rollover_budgets'
+    | 'apply_smart_pattern_budget'
     | 'settle_debt'
     | 'forgive_debt'
     | 'create_goal'
@@ -37,10 +42,14 @@ export type AiAction = {
     | 'fund_investment_wallet'
     | 'confirm_payroll'
     | 'create_payroll'
+    | 'update_payroll'
+    | 'delete_payroll'
     | 'create_subscription'
     | 'pay_subscription'
     | 'update_subscription'
+    | 'delete_subscription'
     | 'create_wallet'
+    | 'update_wallet'
     | 'create_context'
     | 'declare_external_asset'
     | 'create_financial_rule'
@@ -67,10 +76,14 @@ export interface AiActionSimulationResult {
 
 const permitted = new Set<AiAction['type']>([
   'create_transaction',
+  'update_transaction',
+  'delete_transaction',
   'create_debt',
+  'delete_debt',
   'update_settings',
   'upsert_budget',
   'rollover_budgets',
+  'apply_smart_pattern_budget',
   'settle_debt',
   'forgive_debt',
   'create_goal',
@@ -82,10 +95,14 @@ const permitted = new Set<AiAction['type']>([
   'fund_investment_wallet',
   'confirm_payroll',
   'create_payroll',
+  'update_payroll',
+  'delete_payroll',
   'create_subscription',
   'pay_subscription',
   'update_subscription',
+  'delete_subscription',
   'create_wallet',
+  'update_wallet',
   'create_context',
   'declare_external_asset',
   'create_financial_rule',
@@ -311,6 +328,44 @@ export async function simulateAiActionsImpact(
         if (afterWalletBal !== undefined) afterWalletBal += amt;
       } else if (p.type === 'Payable') {
         deltaSts = -amt;
+      }
+    } else if (action.type === 'delete_transaction') {
+      const txId = String(p.transactionId || p.id || '').trim();
+      if (txId) {
+        const [existingTx] = await db
+          .select()
+          .from(transactions)
+          .where(and(eq(transactions.id, txId), eq(transactions.userId, userId)))
+          .limit(1);
+        if (existingTx) {
+          const origAmt = Number(existingTx.amount || 0);
+          if (existingTx.type === 'Expense' || existingTx.type === 'Debt Repayment') {
+            deltaSts = origAmt;
+            deltaLiq = origAmt;
+          } else if (existingTx.type === 'Income') {
+            deltaSts = -origAmt;
+            deltaLiq = -origAmt;
+          }
+        }
+      }
+    } else if (action.type === 'update_transaction') {
+      const txId = String(p.transactionId || p.id || '').trim();
+      if (txId && p.amount !== undefined) {
+        const [existingTx] = await db
+          .select()
+          .from(transactions)
+          .where(and(eq(transactions.id, txId), eq(transactions.userId, userId)))
+          .limit(1);
+        if (existingTx) {
+          const diff = Number(p.amount) - Number(existingTx.amount || 0);
+          if (existingTx.type === 'Expense' || existingTx.type === 'Debt Repayment') {
+            deltaSts = -diff;
+            deltaLiq = -diff;
+          } else if (existingTx.type === 'Income') {
+            deltaSts = diff;
+            deltaLiq = diff;
+          }
+        }
       }
     }
 
@@ -939,6 +994,155 @@ export async function executeApprovedAiActions(userId: string, actions: AiAction
           category: p.category ? String(p.category) : undefined,
           contextId: p.contextId !== undefined ? (p.contextId ? String(p.contextId) : null) : undefined,
           notes: p.notes ? String(p.notes) : undefined,
+        })
+      );
+    }
+
+    if (action.type === 'update_transaction') {
+      const transactionId = String(p.transactionId || p.id || '').trim();
+      if (!transactionId) {
+        throw new Error('Update transaction proposal requires transactionId.');
+      }
+      const [existingTx] = await db
+        .select()
+        .from(transactions)
+        .where(and(eq(transactions.id, transactionId), eq(transactions.userId, userId)))
+        .limit(1);
+      if (!existingTx) {
+        throw new Error('Transaction not found for update.');
+      }
+      const nextAmount =
+        p.amount !== undefined && p.amount !== null && Number.isFinite(Number(p.amount))
+          ? Number(p.amount)
+          : Number(existingTx.amount);
+      const nextWalletId = p.walletId ? String(p.walletId) : existingTx.walletId || '';
+      const nextCategory =
+        typeof p.category === 'string' && p.category.trim()
+          ? normalizeCategory(p.category)
+          : existingTx.category || undefined;
+      results.push(
+        await transactionService.updateTransaction(userId, transactionId, {
+          amount: nextAmount,
+          walletId: nextWalletId,
+          destinationWalletId:
+            p.destinationWalletId !== undefined
+              ? p.destinationWalletId
+                ? String(p.destinationWalletId)
+                : undefined
+              : existingTx.destinationWalletId || undefined,
+          category: nextCategory,
+          notes: p.notes !== undefined ? String(p.notes) : existingTx.notes || undefined,
+          transaction_date:
+            p.transaction_date || p.date ? String(p.transaction_date || p.date) : undefined,
+          contextId:
+            p.contextId !== undefined
+              ? p.contextId
+                ? String(p.contextId)
+                : null
+              : existingTx.contextId || null,
+        })
+      );
+    }
+
+    if (action.type === 'delete_transaction') {
+      const transactionId = String(p.transactionId || p.id || '').trim();
+      if (!transactionId) {
+        throw new Error('Delete transaction proposal requires transactionId.');
+      }
+      await transactionService.deleteTransaction(userId, transactionId);
+      results.push({ deleted: true, transactionId });
+    }
+
+    if (action.type === 'update_payroll') {
+      const payrollId = String(p.payrollId || p.id || '').trim();
+      if (!payrollId) {
+        throw new Error('Update payroll proposal requires payrollId.');
+      }
+      results.push(
+        await payrollService.updatePayroll(userId, payrollId, {
+          scheduledFor: p.scheduledFor ? String(p.scheduledFor) : undefined,
+          amount: p.amount !== undefined && p.amount !== null ? Number(p.amount) : undefined,
+          walletId:
+            p.walletId !== undefined ? (p.walletId ? String(p.walletId) : null) : undefined,
+        })
+      );
+    }
+
+    if (action.type === 'delete_payroll') {
+      const payrollId = String(p.payrollId || p.id || '').trim();
+      if (!payrollId) {
+        throw new Error('Delete payroll proposal requires payrollId.');
+      }
+      results.push(await payrollService.deletePayroll(userId, payrollId));
+    }
+
+    if (action.type === 'update_wallet') {
+      const walletId = String(p.walletId || p.id || '').trim();
+      if (!walletId) {
+        throw new Error('Update wallet proposal requires walletId.');
+      }
+      results.push(
+        await walletService.updateWallet(userId, walletId, {
+          name: p.name !== undefined ? String(p.name) : undefined,
+          type: p.type as any,
+          accountSubtype: p.accountSubtype as any,
+          institutionName: p.institutionName !== undefined ? String(p.institutionName) : undefined,
+          isMain: p.isMain !== undefined ? Boolean(p.isMain) : undefined,
+          initialBalance:
+            p.initialBalance !== undefined && p.initialBalance !== null
+              ? Number(p.initialBalance)
+              : undefined,
+          creditLimit:
+            p.creditLimit !== undefined && p.creditLimit !== null
+              ? Number(p.creditLimit)
+              : undefined,
+          liabilityBalance:
+            p.liabilityBalance !== undefined && p.liabilityBalance !== null
+              ? Number(p.liabilityBalance)
+              : undefined,
+          statementClosingDay:
+            p.statementClosingDay !== undefined ? Number(p.statementClosingDay) : undefined,
+          paymentDueDay: p.paymentDueDay !== undefined ? Number(p.paymentDueDay) : undefined,
+          minimumPayment: p.minimumPayment !== undefined ? Number(p.minimumPayment) : undefined,
+        })
+      );
+    }
+
+    if (action.type === 'delete_subscription') {
+      const subscriptionId = String(p.subscriptionId || p.id || '').trim();
+      if (!subscriptionId) {
+        throw new Error('Delete subscription proposal requires subscriptionId.');
+      }
+      results.push(await subscriptionService.deleteSubscription(userId, subscriptionId));
+    }
+
+    if (action.type === 'delete_debt') {
+      const debtId = String(p.debtId || p.id || '').trim();
+      if (!debtId) {
+        throw new Error('Delete debt proposal requires debtId.');
+      }
+      results.push(await debtService.deleteDebt(userId, debtId));
+    }
+
+    if (action.type === 'apply_smart_pattern_budget') {
+      const year = Number(p.year) || new Date().getFullYear();
+      const month = Number(p.month) || new Date().getMonth() + 1;
+      const mode =
+        p.mode === 'saver' || p.mode === 'comfortable' ? p.mode : 'balanced';
+      const minSavingsPct =
+        p.minSavingsPct !== undefined && p.minSavingsPct !== null
+          ? Number(p.minSavingsPct)
+          : undefined;
+      results.push(
+        await categoryBudgetService.applySmartPatternBudgetForUser(userId, {
+          year,
+          month,
+          mode,
+          minSavingsPct,
+          targetIncomeMad:
+            p.targetIncomeMad !== undefined && p.targetIncomeMad !== null
+              ? Number(p.targetIncomeMad)
+              : undefined,
         })
       );
     }

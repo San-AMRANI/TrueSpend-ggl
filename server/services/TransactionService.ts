@@ -13,11 +13,19 @@ import {
   type CategorySplitAllocation,
 } from '../../src/lib/categorySplits.js';
 import { coreAuditService } from './CoreAuditService.js';
+import {
+  parseMedicalClaimJson,
+  sanitizeMedicalClaim,
+  type MedicalClaimMetadata,
+  type MedicalClaimStatus,
+} from '../../src/lib/medicalInsurance.js';
 
 export interface SplitInput {
   id?: string;
   reimbursable_amount: number;
   linked_contact_name: string;
+  counterparty_type?: 'Person' | 'Institution' | 'Merchant';
+  due_date?: string | null;
 }
 
 export interface CreateTransactionDTO {
@@ -47,6 +55,7 @@ export interface CreateTransactionDTO {
   unpaid_due_date?: string;
   contextId?: string | null;
   counterpartyId?: string | null;
+  medicalClaim?: MedicalClaimMetadata | null;
 }
 
 export interface UpdateTransactionDTO extends Omit<CreateTransactionDTO, 'type'> {
@@ -92,6 +101,8 @@ export class TransactionService {
           linkedContactId: split.linkedContactId,
           linkedContactName: linkedDebt?.contactName ?? null,
           linkedDebtType: linkedDebt?.type ?? null,
+          counterpartyType: linkedDebt?.counterpartyType ?? null,
+          dueDate: linkedDebt?.dueDate ? new Date(linkedDebt.dueDate).toISOString() : null,
           remainingBalance: linkedDebt?.remainingBalance ?? null,
           status: linkedDebt?.status ?? null,
           originalDebtAmount: linkedDebt?.originalAmount ?? null,
@@ -141,10 +152,34 @@ export class TransactionService {
         (transaction as any).categorySplitsJson,
       );
 
+      const parsedMedicalClaim = parseMedicalClaimJson((transaction as any).medicalClaimJson);
+      let syncedMedicalClaim = parsedMedicalClaim;
+      if (parsedMedicalClaim && receivableSplits.length > 0) {
+        const primaryClaimSplit =
+          receivableSplits.find((s) => s.counterpartyType === 'Institution') || receivableSplits[0];
+        const origAmt = parseFloat(primaryClaimSplit.originalDebtAmount || primaryClaimSplit.reimbursableAmount || '0') || 0;
+        const remAmt = parseFloat(primaryClaimSplit.remainingBalance || '0') || 0;
+        const settledAmt = Math.max(0, origAmt - remAmt);
+        if (primaryClaimSplit.status === 'Cleared' || (origAmt > 0 && remAmt <= 0.01)) {
+          syncedMedicalClaim = {
+            ...parsedMedicalClaim,
+            claimStatus: parsedMedicalClaim.claimStatus === 'rejected' ? 'rejected' : 'reimbursed',
+            actualReimbursedMad:
+              parsedMedicalClaim.actualReimbursedMad ?? Math.round(settledAmt * 100) / 100,
+          };
+        } else if (settledAmt > 0.01 && parsedMedicalClaim.actualReimbursedMad == null) {
+          syncedMedicalClaim = {
+            ...parsedMedicalClaim,
+            actualReimbursedMad: Math.round(settledAmt * 100) / 100,
+          };
+        }
+      }
+
       return {
         ...transaction,
         category: normalizeCategory(transaction.category),
         categorySplits: parsedCategorySplits.length >= 2 ? parsedCategorySplits : null,
+        medicalClaim: syncedMedicalClaim,
         reimbursableAmount:
           isPayableSettlementOrLoan || totalReimbursable <= 0 ? null : String(totalReimbursable),
         linkedContactId:
@@ -440,6 +475,12 @@ export class TransactionService {
             ? `Loan received from ${loanContactName}`
             : dto.notes);
 
+        const sanitizedMedicalClaim =
+          dto.type === 'Expense' && normalizedCat === '🩺 Health & Medical' && dto.medicalClaim
+            ? sanitizeMedicalClaim(dto.medicalClaim)
+            : null;
+        const medicalClaimJson = sanitizedMedicalClaim ? JSON.stringify(sanitizedMedicalClaim) : null;
+
         const newTx = await transactionRepository.create(
           {
             userId,
@@ -454,6 +495,7 @@ export class TransactionService {
             destinationWalletId: resolvedDestWalletId,
             category: normalizedCat,
             categorySplitsJson,
+            medicalClaimJson,
             notes: resolvedNotes,
             createdAt,
             contextId: validatedContextId,
@@ -464,14 +506,17 @@ export class TransactionService {
 
         for (const split of splitList) {
           const splitCpId = await this.resolveMatchingCounterpartyId(userId, split.linked_contact_name, null, txDb);
+          const splitDueDate = split.due_date ? this.parseTransactionDate(split.due_date) : undefined;
           const newDebt = await debtRepository.create(
             {
               userId,
               contactName: split.linked_contact_name,
+              counterpartyType: split.counterparty_type || 'Person',
               type: 'Receivable',
               originalAmount: String(split.reimbursable_amount),
               remainingBalance: String(split.reimbursable_amount),
               status: 'Pending',
+              dueDate: splitDueDate,
               createdAt,
               counterpartyId: splitCpId,
             },
@@ -711,6 +756,8 @@ export class TransactionService {
               id: s.id,
               reimbursable_amount: Number(s.reimbursable_amount),
               linked_contact_name: (s.linked_contact_name || '').trim(),
+              counterparty_type: s.counterparty_type,
+              due_date: s.due_date,
             }))
             .filter((s) => s.reimbursable_amount > 0 && s.linked_contact_name.length > 0);
         } else if (dto.reimbursable_amount !== undefined) {
@@ -803,10 +850,12 @@ export class TransactionService {
               {
                 userId,
                 contactName: splitDto.linked_contact_name,
+                counterpartyType: splitDto.counterparty_type || 'Person',
                 type: 'Receivable',
                 originalAmount: String(splitDto.reimbursable_amount),
                 remainingBalance: String(splitDto.reimbursable_amount),
                 status: 'Pending',
+                dueDate: splitDto.due_date ? this.parseTransactionDate(splitDto.due_date) : undefined,
                 createdAt,
               },
               txDb
@@ -1002,11 +1051,23 @@ export class TransactionService {
         }
       }
 
+      let nextMedicalClaimJson: string | null | undefined = undefined;
+      if (current.type === 'Expense' && dto.medicalClaim !== undefined) {
+        const nextNormCat = normalizeCategory(assignedCategory);
+        if (nextNormCat === '🩺 Health & Medical' && dto.medicalClaim) {
+          const cleanClaim = sanitizeMedicalClaim(dto.medicalClaim);
+          nextMedicalClaimJson = cleanClaim ? JSON.stringify(cleanClaim) : null;
+        } else {
+          nextMedicalClaimJson = null;
+        }
+      }
+
       const updatePayload: any = {
         amount: String(dto.amount),
         category: normalizeCategory(assignedCategory),
         notes: dto.notes,
         ...(nextCategorySplitsJson !== undefined ? { categorySplitsJson: nextCategorySplitsJson } : {}),
+        ...(nextMedicalClaimJson !== undefined ? { medicalClaimJson: nextMedicalClaimJson } : {}),
         ...(createdAt ? { createdAt } : {}),
         ...(validatedUpdateContextId !== undefined ? { contextId: validatedUpdateContextId } : {}),
         ...(resolvedUpdateWalletId !== undefined ? { walletId: resolvedUpdateWalletId } : {}),
@@ -1130,6 +1191,81 @@ export class TransactionService {
 
       await transactionRepository.deleteSplitsByTransactionId(transactionId, txDb);
       await transactionRepository.deleteByIdAndUserId(transactionId, userId, txDb);
+    });
+  }
+
+  /**
+   * Quick 1-click medical dossier status transition (e.g. draft -> submitted -> rejected).
+   * If marked rejected, clears any unsettled insurance receivable so the full paid amount
+   * accurately counts as out-of-pocket medical spend against budgets.
+   */
+  async updateMedicalClaimStatus(
+    userId: string,
+    transactionId: string,
+    dto: { claimStatus: MedicalClaimStatus; actualReimbursedMad?: number | null }
+  ) {
+    const current = await transactionRepository.findByIdAndUserId(transactionId, userId);
+    if (!current) throw new Error('Transaction not found');
+
+    const validStatuses: MedicalClaimStatus[] = [
+      'draft',
+      'submitted',
+      'reimbursed',
+      'rejected',
+      'tiers_payant',
+      'uncovered',
+    ];
+    if (!validStatuses.includes(dto.claimStatus)) {
+      throw new Error('Invalid medical claim status');
+    }
+
+    const existingClaim =
+      parseMedicalClaimJson((current as any).medicalClaimJson) ||
+      sanitizeMedicalClaim({
+        careType: 'consultation_gp',
+        settlementMode: 'advance_claim',
+        planId: 'amo_mutuelle_standard',
+        insurerName: 'Insurance',
+        expectedReimbursementMad: 0,
+        estimatedRatePct: 0,
+        claimStatus: 'draft',
+      })!;
+
+    const nowIso = new Date().toISOString();
+    const nextClaim: MedicalClaimMetadata = {
+      ...existingClaim,
+      claimStatus: dto.claimStatus,
+      ...(dto.claimStatus === 'submitted' ? { submittedAt: existingClaim.submittedAt || nowIso } : {}),
+      ...(dto.claimStatus === 'reimbursed' ? { reimbursedAt: nowIso } : {}),
+      ...(dto.actualReimbursedMad !== undefined ? { actualReimbursedMad: dto.actualReimbursedMad } : {}),
+      ...(dto.claimStatus === 'rejected' ? { expectedReimbursementMad: 0, actualReimbursedMad: 0 } : {}),
+    };
+
+    return db.transaction(async (txDb) => {
+      if (dto.claimStatus === 'rejected') {
+        const existingSplits = await transactionRepository.findSplitsByTransactionId(transactionId, txDb);
+        for (const split of existingSplits) {
+          if (!split.linkedContactId) continue;
+          const debt = await debtRepository.findByIdAndUserId(split.linkedContactId, userId, txDb);
+          if (debt && debt.type === 'Receivable' && debt.counterpartyType === 'Institution') {
+            const orig = parseFloat(debt.originalAmount as unknown as string) || 0;
+            const rem = parseFloat(debt.remainingBalance as unknown as string) || 0;
+            if (Math.abs(orig - rem) <= 0.01) {
+              await transactionRepository.deleteSplitById(split.id, txDb);
+              await debtRepository.deleteByIdAndUserId(debt.id, userId, txDb);
+            }
+          }
+        }
+      }
+
+      await transactionRepository.update(
+        transactionId,
+        userId,
+        { medicalClaimJson: JSON.stringify(nextClaim) },
+        txDb
+      );
+
+      return { transactionId, medicalClaim: nextClaim };
     });
   }
 

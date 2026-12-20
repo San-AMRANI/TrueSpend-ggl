@@ -72,6 +72,7 @@ export function computeFinancialState(input: FinancialEngineInput) {
   let monthlyDividendIncomeMad = 0;
   let monthlySavingsFunded = 0;
   let dailySpent = 0;
+  let dailySpentFromSpendable = 0;
   let todaysIncome = 0;
   let debtRepayments = 0;
   let reimbursements = 0;
@@ -243,9 +244,20 @@ export function computeFinancialState(input: FinancialEngineInput) {
       if (tx.type === 'Expense' && !isPayableTx && reimbursableAmt > 0) reimbursements += reimbursableAmt;
     }
     if (transactionDay.getTime() === today.getTime() && !isBeforeActiveCycle) {
+      const isProtectedSavingsWalletTx = txSourceWallet
+        ? (txSourceWallet.type === 'Savings' && !txSourceWallet.isMain && !isCreditLiabilitySubtype(txSourceWallet.accountSubtype))
+        : tx.sourceWallet === 'Savings';
+      const isProtectedInvestmentWalletTx = txSourceWallet
+        ? txSourceWallet.type === 'Investment'
+        : tx.sourceWallet === 'Investment';
+      const reducesSafeToSpendToday = !isProtectedSavingsWalletTx && !isProtectedInvestmentWalletTx;
+
       if (tx.type === 'Expense') {
         if (!isCapitalReserveOutflow) {
           dailySpent += netExpense;
+          if (reducesSafeToSpendToday && !isPayableTx) {
+            dailySpentFromSpendable += netExpense;
+          }
         }
       } else if (isExpenseOutflow(tx.type)) {
         if (!isCapitalReserveOutflow) {
@@ -386,9 +398,12 @@ export function computeFinancialState(input: FinancialEngineInput) {
 
   const runwayDays = avgDailySpend > 0 ? Math.floor(safeToSpend / avgDailySpend) : safeToSpend > 0 ? 999 : 0;
 
-  // Spendable opening liquidity excludes both opening emergency buffer and opening investment capital reserves
-  const spendableOpening = Math.max(0, openingLiquidity - openingEmergencyBuffer - openingInvestmentReserve);
-  const dailyAllowance = daysUntilPayday > 0 ? (spendableOpening + todaysIncome) / daysUntilPayday : 0;
+  // Real-time Daily Allowance anchored directly to live Safe-to-Spend:
+  // Re-adding today's spendable living expenses keeps the daily allowance cap steady while
+  // spending normally, yet reacts immediately on the same day to transfers to/from Savings
+  // or Investments, pending payable bills, emergency buffer edits, income, or wallet adjustments.
+  const effectiveTodaySpendable = Math.max(0, safeToSpend + dailySpentFromSpendable);
+  const dailyAllowance = daysUntilPayday > 0 ? effectiveTodaySpendable / daysUntilPayday : 0;
   const dailyRemaining = dailyAllowance - dailySpent;
   const dailyUsagePercent = dailyAllowance > 0 ? (dailySpent / dailyAllowance) * 100 : dailySpent > 0 ? 100 : 0;
   const dailyStatus = dailyRemaining < 0 || dailyUsagePercent >= 100 ? 'critical' : dailyUsagePercent >= 80 ? 'warning' : 'on_track';

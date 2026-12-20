@@ -5,7 +5,31 @@ import { dashboardService } from '../../services/api/dashboardService';
 import { SpexAvatar } from '../common/SpexAvatar';
 import { TemplatesGallery } from '../onboarding/TemplatesGallery';
 import { expenseCategories, normalizeCategory } from '../../lib/categories';
-import { formatAiModelDisplayName } from '../../lib/aiModels';
+import {
+  AI_MODEL_CHANGED_EVENT,
+  formatAiModelDisplayName,
+  formatAiModelShortName,
+  getAiProviderCategory,
+  getProviderModels,
+  getSavedPreferredAiModel,
+  MODEL_AUTO,
+  MODEL_GEMINI_AUTO,
+  MODEL_NVIDIA_AUTO,
+  savePreferredAiModel,
+} from '../../lib/aiModels';
+import {
+  computeSmartPatternBudget,
+  type SmartPatternMode,
+} from '../../lib/smartPatternBudget';
+import {
+  DEFAULT_MEDICAL_INSURANCE_PROFILE,
+  MOROCCAN_INSURANCE_PRESETS,
+  getInsurerDisplayName,
+  sanitizeMedicalInsuranceProfile,
+  summarizeMedicalPeriod,
+  type MedicalInsuranceProfile,
+} from '../../lib/medicalInsurance';
+import { MedicalBudgetHubCard } from './MedicalBudgetHubCard';
 import {
   budgetFor,
   getBudgetStatus,
@@ -71,7 +95,7 @@ import { motion, AnimatePresence } from 'motion/react';
 import { AnimatedMetricValue, AnimatedProgressBar, MotionModal } from '../ui/MotionPrimitives';
 
 type FixedPlanKey = 'balanced' | 'savings_first' | 'essentials';
-type PlanKey = 'spex_ai' | FixedPlanKey;
+type PlanKey = 'smart_pattern' | 'spex_ai' | FixedPlanKey;
 
 const BUDGET_PLANS: Record<FixedPlanKey, { name: string; description: string; rules: Record<string, number> }> = {
   balanced: {
@@ -153,7 +177,7 @@ interface BudgetsTabProps {
   goals?: Goal[];
   subscriptions?: Subscription[];
   contexts?: FinancialContext[];
-  wallets?: Array<{ id: string; name: string; type?: string; balance?: number }>;
+  wallets?: Array<{ id: string; name: string; type?: string; balance?: number; isMain?: boolean }>;
   investmentsData?: InvestmentsData | null;
   onSaveBudget: (category: string, year: number, month: number, amount: number) => Promise<void>;
   onSaveBudgetsBatch: (budgets: { category: string; year: number; month: number; amount: number }[]) => Promise<void>;
@@ -162,6 +186,7 @@ interface BudgetsTabProps {
   onDeleteBudget: (id: string) => Promise<void>;
   onContributeGoal?: (goalId: string, payload: { amount: number; walletId?: string; note?: string; date?: string }) => Promise<any>;
   onFundInvestmentWallet?: (payload: { sourceWalletId?: string; destinationWalletId?: string; amountMad: number; notes?: string }) => Promise<any>;
+  onRefreshData?: () => Promise<void> | void;
   setActiveTab?: (tab: DashboardTab) => void;
 }
 
@@ -919,6 +944,7 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
   onDeleteBudget,
   onContributeGoal,
   onFundInvestmentWallet,
+  onRefreshData,
   setActiveTab,
 }) => {
   const { token, user } = useAuth();
@@ -936,7 +962,11 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
   const [autoBudgetLoading, setAutoBudgetLoading] = useState(false);
   const [clearLoading, setClearLoading] = useState(false);
   const isAdvanced = user?.experienceTier === 'advanced';
-  const [selectedPlan, setSelectedPlan] = useState<PlanKey>(isAdvanced ? 'spex_ai' : 'balanced');
+  const [selectedPlan, setSelectedPlan] = useState<PlanKey>('smart_pattern');
+  const [smartMode, setSmartMode] = useState<SmartPatternMode>('balanced');
+  const [smartMinSavingsPct, setSmartMinSavingsPct] = useState<number>(15);
+  const [smartCustomOverrides, setSmartCustomOverrides] = useState<Record<string, number>>({});
+  const [spexSelectedModel, setSpexSelectedModel] = useState<string>(() => getSavedPreferredAiModel());
   const [spexUserNotes, setSpexUserNotes] = useState('');
   const [spexGenerating, setSpexGenerating] = useState(false);
   const [spexPlanResult, setSpexPlanResult] = useState<Awaited<ReturnType<typeof dashboardService.generateSpexBudgetPlan>> | null>(null);
@@ -944,12 +974,55 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
   const [showPeriodHistory, setShowPeriodHistory] = useState(false);
   const [showUnsetPicker, setShowUnsetPicker] = useState(false);
   const [showTemplates, setShowTemplates] = useState(false);
+  const [medicalProfile, setMedicalProfile] = useState<MedicalInsuranceProfile>(
+    DEFAULT_MEDICAL_INSURANCE_PROFILE
+  );
+  const [savingMedicalProfile, setSavingMedicalProfile] = useState(false);
 
+  // Sync preferred AI model with global Chat / Stock Report selector
   useEffect(() => {
-    if (!isAdvanced && selectedPlan === 'spex_ai') {
-      setSelectedPlan('balanced');
+    const onModelChanged = (e: Event) => {
+      const detail = (e as CustomEvent<{ modelId?: string }>).detail;
+      if (detail?.modelId) setSpexSelectedModel(detail.modelId);
+    };
+    window.addEventListener(AI_MODEL_CHANGED_EVENT, onModelChanged);
+    return () => window.removeEventListener(AI_MODEL_CHANGED_EVENT, onModelChanged);
+  }, []);
+
+  // Load & sync Moroccan medical insurance profile across tabs
+  useEffect(() => {
+    let active = true;
+    if (token) {
+      dashboardService
+        .getSettings(token)
+        .then((settings) => {
+          if (active && settings?.medicalInsurance) {
+            setMedicalProfile(sanitizeMedicalInsuranceProfile(settings.medicalInsurance));
+          }
+        })
+        .catch(() => {});
     }
-  }, [isAdvanced, selectedPlan]);
+    const onInsuranceChanged = (e: Event) => {
+      const next = (e as CustomEvent<MedicalInsuranceProfile>).detail;
+      if (next) setMedicalProfile(sanitizeMedicalInsuranceProfile(next));
+    };
+    window.addEventListener('medical-insurance:changed', onInsuranceChanged);
+    return () => {
+      active = false;
+      window.removeEventListener('medical-insurance:changed', onInsuranceChanged);
+    };
+  }, [token]);
+
+  const handleSelectBudgetAiModel = useCallback((modelId: string) => {
+    const saved = savePreferredAiModel(modelId);
+    setSpexSelectedModel(saved);
+  }, []);
+
+  const handleSwitchSmartMode = useCallback((nextMode: SmartPatternMode) => {
+    setSmartMode(nextMode);
+    setSmartMinSavingsPct(nextMode === 'saver' ? 25 : nextMode === 'comfortable' ? 10 : 15);
+    setSmartCustomOverrides({});
+  }, []);
 
   const currentFM = getCurrentFinancialMonth(payrolls) || { year: new Date().getFullYear(), month: new Date().getMonth() + 1 };
   const isCurrentMonth = monthRef.year === currentFM.year && monthRef.month === currentFM.month;
@@ -958,6 +1031,141 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
     setToast({ msg, type });
     setTimeout(() => setToast(null), 3000);
   }, []);
+
+  const handleChangeMedicalProfile = useCallback(
+    async (next: MedicalInsuranceProfile) => {
+      const clean = sanitizeMedicalInsuranceProfile(next);
+      setMedicalProfile(clean);
+      window.dispatchEvent(new CustomEvent('medical-insurance:changed', { detail: clean }));
+      if (!token) return;
+      setSavingMedicalProfile(true);
+      try {
+        await dashboardService.updateSettings({ medicalInsurance: clean }, token);
+        showToast(`Medical plan updated to ${getInsurerDisplayName(clean)}.`);
+      } catch (err: any) {
+        showToast(err?.message || 'Failed to save medical insurance plan.', 'error');
+      } finally {
+        setSavingMedicalProfile(false);
+      }
+    },
+    [token, showToast]
+  );
+
+  const handleMarkMedicalClaimSubmitted = useCallback(
+    async (transactionId: string) => {
+      if (!token) return;
+      try {
+        await dashboardService.updateMedicalClaimStatus(
+          transactionId,
+          { claimStatus: 'submitted' },
+          token
+        );
+        await onRefreshData?.();
+        showToast('Dossier marked as submitted to insurer.');
+      } catch (err: any) {
+        showToast(err?.message || 'Failed to update claim status.', 'error');
+      }
+    },
+    [token, onRefreshData, showToast]
+  );
+
+  const handleMarkMedicalClaimRejected = useCallback(
+    async (transactionId: string) => {
+      if (!token) return;
+      try {
+        await dashboardService.updateMedicalClaimStatus(
+          transactionId,
+          { claimStatus: 'rejected', actualReimbursedMad: 0 },
+          token
+        );
+        await onRefreshData?.();
+        showToast('Claim marked rejected — full cost now counted in Health & Medical budget.');
+      } catch (err: any) {
+        showToast(err?.message || 'Failed to mark claim rejected.', 'error');
+      }
+    },
+    [token, onRefreshData, showToast]
+  );
+
+  const handleReceiveMedicalReimbursement = useCallback(
+    async ({
+      transactionId,
+      debtId,
+      amount,
+      walletId,
+    }: {
+      transactionId: string;
+      debtId: string;
+      amount: number;
+      walletId: string;
+    }) => {
+      if (!token) return;
+      try {
+        const medSummary = summarizeMedicalPeriod({
+          transactions,
+          year: monthRef.year,
+          month: monthRef.month,
+          payrolls,
+        });
+        const matchedClaim = medSummary.pendingClaims.find((c) => c.transactionId === transactionId);
+        const expectedRemaining = matchedClaim?.remainingReimbursementMad ?? amount;
+        const settleAmt = Math.min(amount, expectedRemaining > 0 ? expectedRemaining : amount);
+
+        if (settleAmt > 0) {
+          await dashboardService.settleDebt(
+            debtId,
+            settleAmt,
+            token,
+            '🩺 Health & Medical',
+            walletId
+          );
+        }
+        // If insurer paid slightly less than estimated, waive the variance so net budget updates cleanly
+        if (expectedRemaining - settleAmt > 0.01) {
+          try {
+            await dashboardService.forgiveDebt(
+              debtId,
+              { reason: 'Insurer reimbursement variance' },
+              token
+            );
+          } catch {
+            // Ignore if already cleared
+          }
+        }
+        await dashboardService.updateMedicalClaimStatus(
+          transactionId,
+          { claimStatus: 'reimbursed', actualReimbursedMad: settleAmt },
+          token
+        );
+        await onRefreshData?.();
+        showToast(`Reimbursement of ${settleAmt.toFixed(0)} MAD received into wallet.`);
+      } catch (err: any) {
+        showToast(err?.message || 'Failed to record insurance reimbursement.', 'error');
+      }
+    },
+    [token, transactions, monthRef.year, monthRef.month, payrolls, onRefreshData, showToast]
+  );
+
+  const getCalibratedFixedPlanRules = useCallback(
+    (planKey: FixedPlanKey): Record<string, number> => {
+      const base = { ...BUDGET_PLANS[planKey].rules };
+      const preset =
+        MOROCCAN_INSURANCE_PRESETS[medicalProfile.planId] ||
+        MOROCCAN_INSURANCE_PRESETS.amo_mutuelle_standard;
+      const targetHealthPct = Math.max(1, Math.min(8, Math.round(preset.recommendedBudgetIncomePct * 100)));
+      const currentHealthPct = base['🩺 Health & Medical'] ?? 4;
+      const delta = currentHealthPct - targetHealthPct;
+      if (delta !== 0) {
+        base['🩺 Health & Medical'] = targetHealthPct;
+        base['🛟 Emergency & goals Fund'] = Math.max(
+          2,
+          (base['🛟 Emergency & goals Fund'] ?? 10) + delta
+        );
+      }
+      return base;
+    },
+    [medicalProfile.planId]
+  );
 
   const navigate = (dir: -1 | 1) => setMonthRef((cur) => {
     const d = new Date(Date.UTC(cur.year, cur.month - 1 + dir, 1));
@@ -1379,7 +1587,90 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
     [subscriptions]
   );
 
-  // Build effective Spex allocations (merges AI plan if generated, otherwise local chronological pattern engine, plus any inline overrides)
+  // ─── Smart Non-AI Historical Pattern Engine (Instant, Zero-AI) ───
+  const smartPatternResult = useMemo(
+    () =>
+      computeSmartPatternBudget({
+        transactions,
+        payrolls,
+        targetYear: monthRef.year,
+        targetMonth: monthRef.month,
+        targetIncomeMad: totalIncome > 0 ? totalIncome : undefined,
+        subscriptions,
+        debts,
+        goals,
+        wallets,
+        excludeContextIds: activeExcludedProjectIds,
+        medicalInsurance: medicalProfile,
+        mode: smartMode,
+        minSavingsPct: smartMinSavingsPct,
+      }),
+    [
+      transactions,
+      payrolls,
+      monthRef.year,
+      monthRef.month,
+      totalIncome,
+      subscriptions,
+      debts,
+      goals,
+      wallets,
+      activeExcludedProjectIds,
+      medicalProfile,
+      smartMode,
+      smartMinSavingsPct,
+    ]
+  );
+
+  const effectiveSmartAllocations = useMemo(() => {
+    return smartPatternResult.allocations.map((item) => {
+      const override = smartCustomOverrides[item.category];
+      const finalAmount = override !== undefined ? override : item.amount;
+      return {
+        ...item,
+        amount: finalAmount,
+        pctOfIncome:
+          effectiveTargetIncome > 0
+            ? Number(((finalAmount / effectiveTargetIncome) * 100).toFixed(1))
+            : 0,
+      };
+    });
+  }, [smartPatternResult.allocations, smartCustomOverrides, effectiveTargetIncome]);
+
+  const effectiveSmartPillarSummary = useMemo(() => {
+    const inc = Math.max(1, effectiveTargetIncome);
+    let obligationsMad = 0;
+    let myselfMad = 0;
+    let investmentsMad = 0;
+    let savingsTargetMad = 0;
+    for (const a of effectiveSmartAllocations) {
+      if (a.pillar === 'obligations') obligationsMad += a.amount;
+      else if (a.pillar === 'myself') myselfMad += a.amount;
+      else if (a.pillar === 'investments') investmentsMad += a.amount;
+      else if (a.pillar === 'savings') savingsTargetMad += a.amount;
+    }
+    const unallocatedRetained = Math.max(
+      0,
+      effectiveTargetIncome - (obligationsMad + myselfMad + investmentsMad + savingsTargetMad)
+    );
+    const retainedInBankMad = savingsTargetMad + unallocatedRetained;
+    return {
+      obligationsMad,
+      obligationsPct: Number(((obligationsMad / inc) * 100).toFixed(1)),
+      myselfMad,
+      myselfPct: Number(((myselfMad / inc) * 100).toFixed(1)),
+      investmentsMad,
+      investmentsPct: Number(((investmentsMad / inc) * 100).toFixed(1)),
+      retainedInBankMad,
+      retainedInBankPct: Number(((retainedInBankMad / inc) * 100).toFixed(1)),
+    };
+  }, [effectiveSmartAllocations, effectiveTargetIncome]);
+
+  const nvidiaBudgetModels = useMemo(() => getProviderModels('nvidia'), []);
+  const geminiBudgetModels = useMemo(() => getProviderModels('gemini'), []);
+  const selectedBudgetAiProvider = getAiProviderCategory(spexSelectedModel);
+
+  // Build effective Spex allocations (merges AI plan if generated, otherwise smart pattern engine, plus any inline overrides)
   const effectiveSpexAllocations = useMemo(() => {
     const baseList =
       spexPlanResult && spexPlanResult.allocations.length > 0
@@ -1391,19 +1682,14 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
             reasoning: a.reasoning,
             historicalNetAvgMad: a.historicalAvgNetMad,
           }))
-        : localPatternSummary.categoryProfiles
-            .filter((cp) => cp.suggestedPatternBudgetMad > 0 || cp.category === '🛟 Emergency & goals Fund')
-            .map((cp) => ({
-              category: cp.category,
-              amount: cp.suggestedPatternBudgetMad,
-              pctOfIncome:
-                effectiveTargetIncome > 0
-                  ? Number(((cp.suggestedPatternBudgetMad / effectiveTargetIncome) * 100).toFixed(1))
-                  : 0,
-              pillar: cp.pillar,
-              reasoning: cp.patternReasoning,
-              historicalNetAvgMad: cp.recencyWeightedAvgNetMad,
-            }));
+        : smartPatternResult.allocations.map((cp) => ({
+            category: cp.category,
+            amount: cp.amount,
+            pctOfIncome: cp.pctOfIncome,
+            pillar: cp.pillar,
+            reasoning: cp.reasoning,
+            historicalNetAvgMad: cp.historicalNetAvgMad,
+          }));
 
     return baseList.map((item) => {
       const override = spexCustomOverrides[item.category];
@@ -1417,7 +1703,7 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
             : 0,
       };
     });
-  }, [spexPlanResult, localPatternSummary.categoryProfiles, spexCustomOverrides, effectiveTargetIncome]);
+  }, [spexPlanResult, smartPatternResult.allocations, spexCustomOverrides, effectiveTargetIncome]);
 
   const effectiveSpexPillarSummary = useMemo(() => {
     const inc = Math.max(1, effectiveTargetIncome);
@@ -1458,15 +1744,16 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
             month: monthRef.month,
             userNotes: (customNotes !== undefined ? customNotes : spexUserNotes).trim() || undefined,
             targetIncomeMad: effectiveTargetIncome > 0 ? effectiveTargetIncome : undefined,
+            selectedModel: spexSelectedModel,
           },
           token
         );
         setSpexPlanResult(res);
         setSpexCustomOverrides({});
         showToast(
-          res.modelUsed && res.modelUsed !== 'pattern-fallback'
-            ? `✨ Spex AI synthesized ${res.periodsAnalyzed.length} financial periods into your personal plan!`
-            : `✨ Spex Pattern Engine calculated your plan across ${res.periodsAnalyzed.length} financial periods!`
+          res.modelUsed && res.modelUsed !== 'pattern-fallback' && res.modelUsed !== 'spex-pattern-engine'
+            ? `Spex AI (${formatAiModelShortName(res.modelUsed)}) synthesized ${res.periodsAnalyzed.length} financial periods.`
+            : `Smart Pattern Engine calculated your plan across ${res.periodsAnalyzed.length} financial periods.`
         );
       } catch (err: any) {
         showToast(err.message || 'Spex used your local chronological pattern engine.', 'error');
@@ -1474,19 +1761,34 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
         setSpexGenerating(false);
       }
     },
-    [monthRef.year, monthRef.month, spexUserNotes, effectiveTargetIncome, token, showToast]
+    [monthRef.year, monthRef.month, spexUserNotes, effectiveTargetIncome, spexSelectedModel, token, showToast]
   );
 
-  // Reset cached AI plan when target month changes
+  // Reset cached AI plan & overrides when target month changes
   useEffect(() => {
     setSpexPlanResult(null);
     setSpexCustomOverrides({});
+    setSmartCustomOverrides({});
   }, [monthRef.year, monthRef.month]);
 
   const handleApplyAutoBudget = async () => {
     setAutoBudgetLoading(true);
     try {
-      if (selectedPlan === 'spex_ai') {
+      if (selectedPlan === 'smart_pattern') {
+        const newBudgets = effectiveSmartAllocations
+          .filter((a) => a.amount >= 0)
+          .map((a) => ({
+            category: a.category,
+            year: monthRef.year,
+            month: monthRef.month,
+            amount: Math.round(a.amount),
+          }));
+        await onSaveBudgetsBatch(newBudgets);
+        setAutoBudgetOpen(false);
+        showToast(
+          `Applied Smart Pattern Budget (${smartPatternResult.periodsAnalyzedCount} periods analyzed, no AI used).`
+        );
+      } else if (selectedPlan === 'spex_ai') {
         const newBudgets = effectiveSpexAllocations
           .filter((a) => a.amount >= 0)
           .map((a) => ({
@@ -1498,10 +1800,10 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
         await onSaveBudgetsBatch(newBudgets);
         setAutoBudgetOpen(false);
         showToast(
-          `Applied Spex Personalized Pattern Plan (${localPatternSummary.periodsOldestToCurrent.length} financial periods analyzed)!`
+          `Applied Spex AI Pattern Plan (${localPatternSummary.periodsOldestToCurrent.length} financial periods analyzed).`
         );
       } else {
-        const rules = BUDGET_PLANS[selectedPlan].rules;
+        const rules = getCalibratedFixedPlanRules(selectedPlan);
         const baseIncome = effectiveTargetIncome;
         const newBudgets = Object.entries(rules).map(([cat, pct]) => ({
           category: cat,
@@ -1520,16 +1822,14 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
     }
   };
 
-  const hasConnectedHubs =
-    activeOrPlannedProjects.length > 0 ||
-    Boolean(setActiveTab) ||
-    totalPayableDebt > 0 ||
-    currentInvestmentBudget > 0 ||
-    Boolean(
-      investmentsData &&
-        (investmentsData.positions.length > 0 || investmentsData.buyingPower.investmentWalletBalanceMad > 0)
-    ) ||
-    (budgetSurplus > 0 && goals.length > 0);
+  const currentHealthBudget =
+    budgetFor(budgets, '🩺 Health & Medical', monthRef.year, monthRef.month)?.amount
+      ? Number.parseFloat(
+          budgetFor(budgets, '🩺 Health & Medical', monthRef.year, monthRef.month)!.amount
+        ) || 0
+      : 0;
+
+  const hasConnectedHubs = true;
 
   return (
     <div className="space-y-6">
@@ -2194,6 +2494,27 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
             Connected Plans &amp; Allocations
           </h3>
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {/* Moroccan Medical Insurance & Claims Hub */}
+            <MedicalBudgetHubCard
+              transactions={transactions}
+              payrolls={payrolls}
+              wallets={wallets}
+              year={monthRef.year}
+              month={monthRef.month}
+              currentHealthBudgetMad={currentHealthBudget}
+              monthlyIncomeBaselineMad={effectiveTargetIncome}
+              profile={medicalProfile}
+              savingProfile={savingMedicalProfile}
+              onChangeProfile={handleChangeMedicalProfile}
+              onSaveHealthBudget={(amt) =>
+                onSaveBudget('🩺 Health & Medical', monthRef.year, monthRef.month, amt)
+              }
+              onMarkClaimSubmitted={handleMarkMedicalClaimSubmitted}
+              onMarkClaimRejected={handleMarkMedicalClaimRejected}
+              onReceiveReimbursement={handleReceiveMedicalReimbursement}
+              onViewDebts={setActiveTab ? () => setActiveTab('debts') : undefined}
+            />
+
             {/* Active Projects & Setup Budgets */}
             {(activeOrPlannedProjects.length > 0 || setActiveTab) && (
               <div className="rounded-xl border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 p-4 flex flex-col justify-between gap-3">
@@ -2551,16 +2872,56 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
                 </div>
               </div>
 
-              {/* Plan selector: Spex AI Pattern Plan + 3 Fixed Plans */}
+              {/* Plan selector: Smart Historical Pattern (No AI) + Spex AI Pattern Plan + 3 Fixed Plans */}
               <div>
                 <p className="text-xs font-semibold uppercase tracking-widest text-gray-400 mb-2">Choose Budget Plan</p>
                 <div className="grid grid-cols-1 gap-2.5">
-                  {/* Plan 1: Spex AI Personalized Pattern Plan (Advanced Mode) */}
-                  {isAdvanced && (
+                  {/* Plan 1: Smart Historical Pattern Engine (Instant · Zero AI — Available to ALL users) */}
                   <label
+                    data-testid="plan-option-smart-pattern"
+                    className={`flex items-start gap-3 rounded-xl border p-3.5 cursor-pointer transition-all ${
+                      selectedPlan === 'smart_pattern'
+                        ? 'border-emerald-500 bg-emerald-50/60 dark:bg-emerald-950/25 shadow-xs ring-1 ring-emerald-500/30'
+                        : 'border-gray-200 dark:border-gray-700 hover:border-emerald-300'
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="plan"
+                      value="smart_pattern"
+                      checked={selectedPlan === 'smart_pattern'}
+                      onChange={() => setSelectedPlan('smart_pattern')}
+                      className="mt-1.5 accent-emerald-600"
+                    />
+                    <div className="flex-1 min-w-0">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <Zap className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                          <span className="font-bold text-sm text-gray-900 dark:text-gray-100">
+                            Smart Historical Pattern Engine
+                          </span>
+                          <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                            · Instant · No AI
+                          </span>
+                        </div>
+                        <span className="text-[11px] font-mono tabular-nums font-semibold text-emerald-700 dark:text-emerald-400">
+                          {smartPatternResult.periodsAnalyzedCount} Period{smartPatternResult.periodsAnalyzedCount !== 1 ? 's' : ''} ({oldestPeriodLabel} → {latestPeriodLabel})
+                        </span>
+                      </div>
+                      <p className="text-xs text-gray-600 dark:text-gray-300 mt-1">
+                        Pure deterministic math across all prior periods: recency weighting, Tukey outlier dampening
+                        {smartPatternResult.totalOutliersDampened > 0 ? ` (${smartPatternResult.totalOutliersDampened} spike${smartPatternResult.totalOutliersDampened === 1 ? '' : 's'} smoothed)` : ''},
+                        reimbursement stripping, recurring bill floors ({smartPatternResult.activeSubscriptionsMonthlyMad} MAD/mo), and instant savings floor tuning.
+                      </p>
+                    </div>
+                  </label>
+
+                  {/* Plan 2: Spex AI Personalized Pattern Plan (with AI Provider & Model Selector) */}
+                  <label
+                    data-testid="plan-option-spex-ai"
                     className={`flex items-start gap-3 rounded-xl border p-3.5 cursor-pointer transition-all ${
                       selectedPlan === 'spex_ai'
-                        ? 'border-indigo-500 bg-gradient-to-r from-indigo-50/90 via-purple-50/50 to-emerald-50/50 dark:from-indigo-950/40 dark:via-purple-950/20 dark:to-emerald-950/20 shadow-xs ring-1 ring-indigo-500/30'
+                        ? 'border-indigo-500 bg-indigo-50/60 dark:bg-indigo-950/25 shadow-xs ring-1 ring-indigo-500/30'
                         : 'border-gray-200 dark:border-gray-700 hover:border-indigo-300'
                     }`}
                   >
@@ -2575,26 +2936,25 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
                     <div className="flex-1 min-w-0">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-2">
-                          <SpexAvatar size={28} animated={spexGenerating} state={spexGenerating ? 'review' : 'idle'} />
+                          <SpexAvatar size={26} animated={spexGenerating} state={spexGenerating ? 'review' : 'idle'} />
                           <span className="font-bold text-sm text-gray-900 dark:text-gray-100">
-                            Spex AI — Personalized Pattern Plan
+                            Spex AI — Custom Directive Plan
                           </span>
-                          <span className="rounded-full bg-indigo-600 text-white px-2 py-0.5 text-[10px] font-bold">
-                            AI Pattern Engine
+                          <span className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400">
+                            · {formatAiModelShortName(spexSelectedModel)}
                           </span>
                         </div>
-                        <span className="text-[11px] font-mono font-semibold text-indigo-600 dark:text-indigo-400">
-                          {localPatternSummary.periodsOldestToCurrent.length} Financial Period{localPatternSummary.periodsOldestToCurrent.length !== 1 ? 's' : ''} (Oldest → Current)
+                        <span className="text-[11px] font-mono tabular-nums font-semibold text-indigo-600 dark:text-indigo-400">
+                          Choose NVIDIA or Gemini
                         </span>
                       </div>
                       <p className="text-xs text-gray-600 dark:text-gray-300 mt-1">
-                        Follows <strong>your TrueSpend Personal Pattern Rule</strong> instead of rigid 50/30/20 rules: groups all historical transactions by financial periods from oldest ({oldestPeriodLabel}) to current ({latestPeriodLabel}), strips out all reimbursements, locks active subscriptions ({activeSubscriptionsMonthlyMad.toFixed(0)} MAD/mo) &amp; payable debts ({recommendedDebtAllocation.toFixed(0)} MAD/mo), and retains surplus in your bank.
+                        Adds AI reasoning on top of your chronological periods so you can give natural-language next-month instructions (trips, car maintenance, goal pushes) using your chosen provider.
                       </p>
                     </div>
                   </label>
-                  )}
 
-                  {/* 3 Fixed Plans */}
+                  {/* 3 Classic Fixed Plans */}
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                     {(Object.entries(BUDGET_PLANS) as [FixedPlanKey, (typeof BUDGET_PLANS)[FixedPlanKey]][]).map(([key, plan]) => (
                       <label
@@ -2623,15 +2983,284 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
                 </div>
               </div>
 
-              {/* ── Spex AI Pattern Plan Interactive Workspace ── */}
+              {/* ── Smart Non-AI Historical Pattern Engine Workspace ── */}
+              {selectedPlan === 'smart_pattern' && (
+                <div
+                  data-testid="smart-pattern-panel"
+                  className="space-y-3.5 rounded-xl border border-emerald-200/80 dark:border-emerald-900/60 bg-emerald-50/30 dark:bg-emerald-950/15 p-3.5"
+                >
+                  {/* Calibration Mode + Bank Retention Floor Controls */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="rounded-lg bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-800 p-3 space-y-2">
+                      <p className="text-[11px] font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400">
+                        Pattern Calibration Mode
+                      </p>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {(
+                          [
+                            { id: 'balanced', label: 'Balanced', hint: 'Habit match' },
+                            { id: 'saver', label: 'Lean Saver', hint: 'Trim creep' },
+                            { id: 'comfortable', label: 'Cushioned', hint: 'P70 buffer' },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            data-testid={`smart-mode-${opt.id}`}
+                            onClick={() => handleSwitchSmartMode(opt.id)}
+                            className={`rounded-lg px-2 py-1.5 text-left border transition-colors ${
+                              smartMode === opt.id
+                                ? 'border-emerald-600 bg-emerald-600 text-white'
+                                : 'border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800/60 text-gray-700 dark:text-gray-200 hover:border-emerald-400'
+                            }`}
+                          >
+                            <span className="block text-xs font-semibold leading-tight">{opt.label}</span>
+                            <span
+                              className={`block text-[10px] leading-tight mt-0.5 ${
+                                smartMode === opt.id ? 'text-emerald-100' : 'text-gray-400'
+                              }`}
+                            >
+                              {opt.hint}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="rounded-lg bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-800 p-3 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <label
+                          htmlFor="smart-min-savings-slider"
+                          className="text-[11px] font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400"
+                        >
+                          Min Bank Retention Floor
+                        </label>
+                        <span
+                          data-testid="smart-min-savings-value"
+                          className="font-mono tabular-nums text-xs font-bold text-emerald-700 dark:text-emerald-400 whitespace-nowrap shrink-0"
+                        >
+                          {smartMinSavingsPct}% ({Math.round((effectiveTargetIncome * smartMinSavingsPct) / 100)} MAD)
+                        </span>
+                      </div>
+                      <input
+                        id="smart-min-savings-slider"
+                        data-testid="smart-min-savings-slider"
+                        type="range"
+                        min={5}
+                        max={45}
+                        step={5}
+                        value={smartMinSavingsPct}
+                        onChange={(e) => {
+                          setSmartMinSavingsPct(Number(e.target.value));
+                          setSmartCustomOverrides({});
+                        }}
+                        className="w-full accent-emerald-600 cursor-pointer"
+                      />
+                      <div className="flex justify-between text-[10px] font-mono text-gray-400">
+                        <span>5%</span>
+                        <span>15%</span>
+                        <span>25%</span>
+                        <span>35%</span>
+                        <span>45%</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Period History Toggle + Summary */}
+                  <div className="rounded-lg bg-white/95 dark:bg-gray-900/95 border border-gray-200/80 dark:border-gray-800 p-3 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-gray-900 dark:text-gray-100">
+                        <CalendarRange className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                        <span>{smartPatternResult.executiveSummary}</span>
+                      </div>
+                      {smartPatternResult.periodsOldestToCurrent.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setShowPeriodHistory((v) => !v)}
+                          className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 hover:underline shrink-0"
+                        >
+                          {showPeriodHistory
+                            ? 'Hide Period Table'
+                            : `Inspect ${smartPatternResult.periodsAnalyzedCount} Periods`}
+                        </button>
+                      )}
+                    </div>
+
+                    {smartPatternResult.insights.length > 0 && (
+                      <ul className="space-y-0.5 text-[11px] text-gray-600 dark:text-gray-300">
+                        {smartPatternResult.insights.slice(0, 3).map((ins, i) => (
+                          <li key={i}>• {ins}</li>
+                        ))}
+                      </ul>
+                    )}
+
+                    {/* 4-Pillar Summary Strip */}
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-gray-100 dark:border-gray-800 text-[11px] font-mono tabular-nums">
+                      <div className="rounded-md bg-gray-50 dark:bg-gray-800/70 px-2.5 py-1.5">
+                        <span className="text-gray-500 dark:text-gray-400 block font-sans text-[10px]">Obligations</span>
+                        <span className="font-bold text-gray-900 dark:text-gray-100">
+                          {effectiveSmartPillarSummary.obligationsMad.toFixed(0)} MAD ({effectiveSmartPillarSummary.obligationsPct}%)
+                        </span>
+                      </div>
+                      <div className="rounded-md bg-gray-50 dark:bg-gray-800/70 px-2.5 py-1.5">
+                        <span className="text-gray-500 dark:text-gray-400 block font-sans text-[10px]">Spent on Myself</span>
+                        <span className="font-bold text-amber-700 dark:text-amber-300">
+                          {effectiveSmartPillarSummary.myselfMad.toFixed(0)} MAD ({effectiveSmartPillarSummary.myselfPct}%)
+                        </span>
+                      </div>
+                      <div className="rounded-md bg-gray-50 dark:bg-gray-800/70 px-2.5 py-1.5">
+                        <span className="text-gray-500 dark:text-gray-400 block font-sans text-[10px]">Investments</span>
+                        <span className="font-bold text-blue-700 dark:text-blue-300">
+                          {effectiveSmartPillarSummary.investmentsMad.toFixed(0)} MAD ({effectiveSmartPillarSummary.investmentsPct}%)
+                        </span>
+                      </div>
+                      <div className="rounded-md bg-emerald-50/80 dark:bg-emerald-950/40 px-2.5 py-1.5">
+                        <span className="text-gray-500 dark:text-gray-400 block font-sans text-[10px]">Kept in Bank</span>
+                        <span className="font-bold text-emerald-700 dark:text-emerald-300">
+                          {effectiveSmartPillarSummary.retainedInBankMad.toFixed(0)} MAD ({effectiveSmartPillarSummary.retainedInBankPct}%)
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Collapsible Oldest -> Current Financial Periods Table */}
+                  {showPeriodHistory && smartPatternResult.periodsOldestToCurrent.length > 0 && (
+                    <div className="rounded-lg border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 overflow-x-auto max-h-44">
+                      <table className="w-full text-[11px] font-mono tabular-nums">
+                        <thead className="bg-gray-50 dark:bg-gray-800 text-gray-500 dark:text-gray-400 sticky top-0">
+                          <tr>
+                            <th className="text-left px-2.5 py-1.5 font-sans">Period (Oldest → Current)</th>
+                            <th className="text-right px-2 py-1.5 font-sans">Net Income</th>
+                            <th className="text-right px-2 py-1.5 font-sans">Obligations</th>
+                            <th className="text-right px-2 py-1.5 font-sans">Myself</th>
+                            <th className="text-right px-2 py-1.5 font-sans">Retained</th>
+                            <th className="text-right px-2.5 py-1.5 font-sans">Reimb.</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
+                          {smartPatternResult.periodsOldestToCurrent.map((p, idx) => (
+                            <tr key={`${p.year}-${p.month}-${idx}`} className="hover:bg-gray-50/70 dark:hover:bg-gray-800/40">
+                              <td className="px-2.5 py-1.5 font-sans font-medium text-gray-800 dark:text-gray-200">
+                                #{idx + 1} {p.monthName}
+                              </td>
+                              <td className="px-2 py-1.5 text-right text-emerald-600">{p.netIncomeMad.toFixed(0)}</td>
+                              <td className="px-2 py-1.5 text-right text-indigo-600 dark:text-indigo-400">{p.spentOnObligationsMad.toFixed(0)}</td>
+                              <td className="px-2 py-1.5 text-right text-amber-600 dark:text-amber-400">{p.spentOnMyselfMad.toFixed(0)}</td>
+                              <td className="px-2 py-1.5 text-right font-semibold text-emerald-700 dark:text-emerald-300">{p.retainedInBankMad.toFixed(0)}</td>
+                              <td className="px-2.5 py-1.5 text-right text-gray-400">
+                                {(p.reimbursedInflowExcludedMad + p.reimbursedExpensesDeductedMad) > 0
+                                  ? `-${(p.reimbursedInflowExcludedMad + p.reimbursedExpensesDeductedMad).toFixed(0)}`
+                                  : '0'}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* ── Spex AI Pattern Plan Interactive Workspace (with Provider & Model Selector) ── */}
               {selectedPlan === 'spex_ai' && (
                 <div className="space-y-3.5 rounded-xl border border-indigo-200/80 dark:border-indigo-900/60 bg-indigo-50/30 dark:bg-indigo-950/15 p-3.5">
+                  {/* AI Provider & Model Selector Bar */}
+                  <div
+                    data-testid="autobudget-ai-selector"
+                    className="rounded-lg bg-white dark:bg-gray-900 border border-indigo-100 dark:border-indigo-900/60 p-3 space-y-2.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400">
+                        AI Provider &amp; Model for Auto-Budget
+                      </span>
+                      <div className="inline-flex rounded-lg bg-gray-100 dark:bg-gray-800 p-0.5 text-xs">
+                        {(
+                          [
+                            { id: 'auto', label: 'Smart Auto', modelId: MODEL_AUTO },
+                            { id: 'nvidia', label: 'NVIDIA', modelId: MODEL_NVIDIA_AUTO },
+                            { id: 'gemini', label: 'Gemini', modelId: MODEL_GEMINI_AUTO },
+                          ] as const
+                        ).map((tab) => {
+                          const active = selectedBudgetAiProvider === tab.id;
+                          return (
+                            <button
+                              key={tab.id}
+                              type="button"
+                              data-testid={`autobudget-provider-${tab.id}`}
+                              onClick={() => handleSelectBudgetAiModel(tab.modelId)}
+                              className={`px-2.5 py-1 rounded-md font-semibold transition-colors ${
+                                active
+                                  ? tab.id === 'nvidia'
+                                    ? 'bg-emerald-600 text-white'
+                                    : tab.id === 'gemini'
+                                      ? 'bg-blue-600 text-white'
+                                      : 'bg-indigo-600 text-white'
+                                  : 'text-gray-600 dark:text-gray-300 hover:text-gray-900 dark:hover:text-white'
+                              }`}
+                            >
+                              {tab.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {selectedBudgetAiProvider !== 'auto' && (
+                      <div className="flex items-center gap-2">
+                        <label
+                          htmlFor="autobudget-model-select"
+                          className="text-[11px] font-medium text-gray-500 dark:text-gray-400 shrink-0"
+                        >
+                          {selectedBudgetAiProvider === 'nvidia' ? 'NVIDIA Model:' : 'Gemini Model:'}
+                        </label>
+                        <select
+                          id="autobudget-model-select"
+                          data-testid="autobudget-model-select"
+                          value={spexSelectedModel}
+                          onChange={(e) => handleSelectBudgetAiModel(e.target.value)}
+                          className="flex-1 min-w-0 rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 px-2.5 py-1.5 text-xs font-medium text-gray-900 dark:text-gray-100 focus:border-indigo-500 focus:outline-none"
+                        >
+                          {selectedBudgetAiProvider === 'nvidia' ? (
+                            <>
+                              <option value={nvidiaBudgetModels.autoOption.id}>
+                                {nvidiaBudgetModels.autoOption.name}
+                              </option>
+                              {nvidiaBudgetModels.models.map((m) => (
+                                <option key={m.id} value={m.id}>
+                                  {m.name} ({m.badge})
+                                </option>
+                              ))}
+                            </>
+                          ) : (
+                            <>
+                              <option value={geminiBudgetModels.autoOption.id}>
+                                {geminiBudgetModels.autoOption.name}
+                              </option>
+                              {geminiBudgetModels.models.map((m) => (
+                                <option key={m.id} value={m.id}>
+                                  {m.name} ({m.badge})
+                                </option>
+                              ))}
+                            </>
+                          )}
+                        </select>
+                      </div>
+                    )}
+                    <p className="text-[11px] text-gray-500 dark:text-gray-400">
+                      {selectedBudgetAiProvider === 'nvidia'
+                        ? 'Fails over strictly across working NVIDIA NIM models.'
+                        : selectedBudgetAiProvider === 'gemini'
+                          ? 'Fails over strictly across working Google Gemini models.'
+                          : 'Automatically selects the healthiest NVIDIA NIM endpoint and cascades to Gemini if needed.'}
+                    </p>
+                  </div>
+
                   {/* Chronological Financial Periods Progression Header */}
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2 text-xs font-bold text-indigo-900 dark:text-indigo-200">
                       <CalendarRange className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
                       <span>
-                        Chronological Financial Periods Analyzed: {oldestPeriodLabel} → {latestPeriodLabel}
+                        Chronological Financial Periods: {oldestPeriodLabel} → {latestPeriodLabel}
                       </span>
                     </div>
                     <button
@@ -2640,7 +3269,7 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
                       className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline"
                     >
                       {showPeriodHistory
-                        ? 'Hide Period-by-Period Progression'
+                        ? 'Hide Period Table'
                         : `Inspect ${localPatternSummary.periodsOldestToCurrent.length} Financial Periods`}
                     </button>
                   </div>
@@ -2648,7 +3277,7 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
                   {/* Collapsible Oldest -> Current Financial Periods Table */}
                   {showPeriodHistory && localPatternSummary.periodsOldestToCurrent.length > 0 && (
                     <div className="rounded-lg border border-indigo-100 dark:border-indigo-900/50 bg-white dark:bg-gray-900 overflow-x-auto max-h-44">
-                      <table className="w-full text-[11px] font-mono">
+                      <table className="w-full text-[11px] font-mono tabular-nums">
                         <thead className="bg-gray-50 dark:bg-gray-800 text-gray-500 dark:text-gray-400 sticky top-0">
                           <tr>
                             <th className="text-left px-2.5 py-1.5 font-sans">Period (Oldest → Current)</th>
@@ -2665,18 +3294,10 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
                               <td className="px-2.5 py-1.5 font-sans font-medium text-gray-800 dark:text-gray-200">
                                 #{idx + 1} {p.monthName}
                               </td>
-                              <td className="px-2 py-1.5 text-right text-emerald-600">
-                                {p.netIncomeMad.toFixed(0)}
-                              </td>
-                              <td className="px-2 py-1.5 text-right text-indigo-600 dark:text-indigo-400">
-                                {p.spentOnObligationsMad.toFixed(0)}
-                              </td>
-                              <td className="px-2 py-1.5 text-right text-amber-600 dark:text-amber-400">
-                                {p.spentOnMyselfMad.toFixed(0)}
-                              </td>
-                              <td className="px-2 py-1.5 text-right font-semibold text-emerald-700 dark:text-emerald-300">
-                                {p.retainedInBankMad.toFixed(0)}
-                              </td>
+                              <td className="px-2 py-1.5 text-right text-emerald-600">{p.netIncomeMad.toFixed(0)}</td>
+                              <td className="px-2 py-1.5 text-right text-indigo-600 dark:text-indigo-400">{p.spentOnObligationsMad.toFixed(0)}</td>
+                              <td className="px-2 py-1.5 text-right text-amber-600 dark:text-amber-400">{p.spentOnMyselfMad.toFixed(0)}</td>
+                              <td className="px-2 py-1.5 text-right font-semibold text-emerald-700 dark:text-emerald-300">{p.retainedInBankMad.toFixed(0)}</td>
                               <td className="px-2.5 py-1.5 text-right text-gray-400">
                                 {(p.reimbursedInflowExcludedMad + p.reimbursedExpensesDeductedMad) > 0
                                   ? `-${(p.reimbursedInflowExcludedMad + p.reimbursedExpensesDeductedMad).toFixed(0)}`
@@ -2696,15 +3317,13 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
                         <MessageSquarePlus className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
                         Optional Comments / Unusual Plans for {monthLabel(monthRef.year, monthRef.month)}
                       </label>
-                      <span className="text-[10px] font-medium text-gray-400">
-                        Optional — leave empty for pure historical pattern
-                      </span>
+                      <span className="text-[10px] font-medium text-gray-400">Optional</span>
                     </div>
                     <textarea
                       rows={2}
                       value={spexUserNotes}
                       onChange={(e) => setSpexUserNotes(e.target.value)}
-                      placeholder="E.g., 'Next month I have car insurance (2,500 MAD) and a family trip, so trim dining & coffee to compensate' — or leave blank to rely purely on your historical financial periods, subscriptions & obligations."
+                      placeholder="E.g., 'Next month I have car insurance (2,500 MAD) and a family trip, so trim dining & coffee to compensate'"
                       className="w-full rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50/70 dark:bg-gray-800/70 px-3 py-2 text-xs text-gray-900 dark:text-gray-100 placeholder:text-gray-400 focus:border-indigo-500 focus:outline-none"
                     />
                     {/* Quick prompt chips */}
@@ -2726,15 +3345,16 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
                       ))}
                     </div>
 
-                    <div className="flex items-center justify-between gap-2 pt-1">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                       <p className="text-[11px] text-gray-500 dark:text-gray-400">
                         {spexPlanResult
-                          ? `✓ Calculated by ${spexPlanResult.modelUsed && spexPlanResult.modelUsed !== 'pattern-fallback' && spexPlanResult.modelUsed !== 'spex-pattern-engine' ? `Spex AI (${formatAiModelDisplayName(spexPlanResult.modelUsed)})` : 'Spex Pattern Engine'} across ${spexPlanResult.periodsAnalyzed.length} financial periods.`
-                          : `Showing baseline TrueSpend Pattern across ${localPatternSummary.periodsOldestToCurrent.length} periods. Click to run Spex AI synthesis:`}
+                          ? `Calculated by ${spexPlanResult.modelUsed && spexPlanResult.modelUsed !== 'pattern-fallback' && spexPlanResult.modelUsed !== 'spex-pattern-engine' ? formatAiModelDisplayName(spexPlanResult.modelUsed) : 'Smart Pattern Fallback'} across ${spexPlanResult.periodsAnalyzed.length} periods.`
+                          : `Ready to synthesize with ${formatAiModelDisplayName(spexSelectedModel)}.`}
                       </p>
                       <Button
                         type="button"
                         size="sm"
+                        data-testid="generate-spex-budget-btn"
                         disabled={spexGenerating}
                         onClick={() => handleGenerateSpexPlan()}
                         className="bg-indigo-600 hover:bg-indigo-700 text-white text-xs h-8 shrink-0 flex items-center gap-1.5"
@@ -2742,57 +3362,60 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
                         <RefreshCw className={`h-3.5 w-3.5 ${spexGenerating ? 'animate-spin' : ''}`} />
                         <span>
                           {spexGenerating
-                            ? 'Spex Analyzing Periods…'
+                            ? 'Analyzing Periods…'
                             : spexPlanResult
-                            ? 'Recalculate with Spex AI'
-                            : 'Calculate Plan with Spex AI'}
+                              ? 'Recalculate with AI'
+                              : 'Generate with AI'}
                         </span>
                       </Button>
                     </div>
+                    {spexPlanResult?.fallbackNotice && (
+                      <p className="text-[11px] text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 rounded-md px-2.5 py-1.5">
+                        {spexPlanResult.fallbackNotice}
+                      </p>
+                    )}
                   </div>
 
-                  {/* Spex Executive Summary & Pattern Insight Banner */}
+                  {/* Spex Executive Summary & 4-Pillar Rollup */}
                   <div className="rounded-lg bg-white/90 dark:bg-gray-900/90 border border-indigo-100 dark:border-indigo-900/50 p-3 space-y-1.5">
                     <div className="flex items-start gap-2.5">
                       <SpexAvatar size={24} state={spexGenerating ? 'review' : 'waving'} />
                       <div className="flex-1 min-w-0 space-y-1">
                         <p className="text-xs font-bold text-gray-900 dark:text-gray-100">
-                          {spexPlanResult?.planName || 'Spex Personalized Pattern Plan (Chronological Net-Habit Model)'}
+                          {spexPlanResult?.planName || 'Spex Personalized Pattern Plan'}
                         </p>
                         <p className="text-xs text-gray-600 dark:text-gray-300 leading-relaxed">
-                          {spexPlanResult?.executiveSummary ||
-                            `Built directly from your ${localPatternSummary.periodsOldestToCurrent.length} chronological financial periods (${oldestPeriodLabel} → ${latestPeriodLabel}). All friend splits and reimbursements (${localPatternSummary.totalReimbursementsStrippedMad.toFixed(0)} MAD total) were stripped so every category reflects your true net spending.`}
+                          {spexPlanResult?.executiveSummary || smartPatternResult.executiveSummary}
                         </p>
                         {spexPlanResult?.patternInsights && spexPlanResult.patternInsights.length > 0 && (
                           <p className="text-[11px] text-indigo-700 dark:text-indigo-300 font-medium">
-                            💡 {spexPlanResult.patternInsights[0]}
+                            {spexPlanResult.patternInsights[0]}
                           </p>
                         )}
                       </div>
                     </div>
 
-                    {/* 4-Pillar Pattern Summary Pills */}
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-gray-100 dark:border-gray-800 text-[11px] font-mono">
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-gray-100 dark:border-gray-800 text-[11px] font-mono tabular-nums">
                       <div className="rounded bg-indigo-50/70 dark:bg-indigo-950/40 px-2 py-1">
-                        <span className="text-gray-500 dark:text-gray-400 block font-sans text-[10px]">🏛️ Obligations</span>
+                        <span className="text-gray-500 dark:text-gray-400 block font-sans text-[10px]">Obligations</span>
                         <span className="font-bold text-indigo-700 dark:text-indigo-300">
                           {effectiveSpexPillarSummary.obligationsMad.toFixed(0)} MAD ({effectiveSpexPillarSummary.obligationsPct}%)
                         </span>
                       </div>
                       <div className="rounded bg-amber-50/70 dark:bg-amber-950/40 px-2 py-1">
-                        <span className="text-gray-500 dark:text-gray-400 block font-sans text-[10px]">✨ Spent on Myself</span>
+                        <span className="text-gray-500 dark:text-gray-400 block font-sans text-[10px]">Spent on Myself</span>
                         <span className="font-bold text-amber-700 dark:text-amber-300">
                           {effectiveSpexPillarSummary.myselfMad.toFixed(0)} MAD ({effectiveSpexPillarSummary.myselfPct}%)
                         </span>
                       </div>
                       <div className="rounded bg-blue-50/70 dark:bg-blue-950/40 px-2 py-1">
-                        <span className="text-gray-500 dark:text-gray-400 block font-sans text-[10px]">📈 Investments</span>
+                        <span className="text-gray-500 dark:text-gray-400 block font-sans text-[10px]">Investments</span>
                         <span className="font-bold text-blue-700 dark:text-blue-300">
                           {effectiveSpexPillarSummary.investmentsMad.toFixed(0)} MAD ({effectiveSpexPillarSummary.investmentsPct}%)
                         </span>
                       </div>
                       <div className="rounded bg-emerald-50/70 dark:bg-emerald-950/40 px-2 py-1">
-                        <span className="text-gray-500 dark:text-gray-400 block font-sans text-[10px]">🏦 Kept in Bank</span>
+                        <span className="text-gray-500 dark:text-gray-400 block font-sans text-[10px]">Kept in Bank</span>
                         <span className="font-bold text-emerald-700 dark:text-emerald-300">
                           {effectiveSpexPillarSummary.retainedInBankMad.toFixed(0)} MAD ({effectiveSpexPillarSummary.retainedInBankPct}%)
                         </span>
@@ -2802,15 +3425,26 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
                 </div>
               )}
 
-              {/* Category Breakdown Preview (Supports both Spex AI Pattern Plan with inline edit & Fixed Plans) */}
+              {/* Category Breakdown Preview (Smart Pattern, Spex AI, and Fixed Plans) */}
               {effectiveTargetIncome > 0 && (
                 <div>
                   <div className="flex items-center justify-between mb-2">
                     <p className="text-xs font-semibold uppercase tracking-widest text-gray-400">
-                      {selectedPlan === 'spex_ai'
-                        ? 'Spex Pattern Category Allocations (Editable before applying)'
-                        : 'Category Breakdown Preview'}
+                      {selectedPlan === 'smart_pattern'
+                        ? 'Smart Pattern Allocations (Editable before applying)'
+                        : selectedPlan === 'spex_ai'
+                          ? 'Spex AI Category Allocations (Editable before applying)'
+                          : 'Category Breakdown Preview'}
                     </p>
+                    {selectedPlan === 'smart_pattern' && Object.keys(smartCustomOverrides).length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setSmartCustomOverrides({})}
+                        className="text-[11px] text-emerald-600 dark:text-emerald-400 hover:underline font-medium"
+                      >
+                        Reset manual edits
+                      </button>
+                    )}
                     {selectedPlan === 'spex_ai' && Object.keys(spexCustomOverrides).length > 0 && (
                       <button
                         type="button"
@@ -2822,7 +3456,64 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
                     )}
                   </div>
 
-                  {selectedPlan === 'spex_ai' ? (
+                  {selectedPlan === 'smart_pattern' ? (
+                    <div className="max-h-60 overflow-y-auto rounded-xl border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 divide-y divide-gray-100 dark:divide-gray-800 text-xs sm:text-sm">
+                      {effectiveSmartAllocations.map((item) => (
+                        <div key={item.category} className="p-2.5 sm:px-3.5 hover:bg-gray-50/60 dark:hover:bg-gray-800/40 space-y-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0 flex-1">
+                              <span
+                                title={`Confidence: ${item.confidence}`}
+                                className={`h-2 w-2 rounded-full shrink-0 ${
+                                  item.confidence === 'high'
+                                    ? 'bg-emerald-500'
+                                    : item.confidence === 'medium'
+                                      ? 'bg-amber-500'
+                                      : 'bg-gray-400'
+                                }`}
+                              />
+                              <span className="font-semibold text-gray-900 dark:text-gray-100 truncate">
+                                {item.category}
+                              </span>
+                              <span className="text-[10px] font-medium text-gray-500 dark:text-gray-400 shrink-0 hidden sm:inline">
+                                · {item.patternTag}
+                              </span>
+                              <span className="text-[10px] font-mono tabular-nums text-gray-400 shrink-0">
+                                Med: {item.historicalMedianMad.toFixed(0)}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="text-xs font-mono tabular-nums text-gray-400 w-12 text-right">
+                                {item.pctOfIncome.toFixed(1)}%
+                              </span>
+                              <div className="flex items-center gap-1">
+                                <input
+                                  type="number"
+                                  min="0"
+                                  step="50"
+                                  value={item.amount}
+                                  onChange={(e) => {
+                                    const val = Math.max(0, Number(e.target.value) || 0);
+                                    setSmartCustomOverrides((prev) => ({
+                                      ...prev,
+                                      [item.category]: val,
+                                    }));
+                                  }}
+                                  className="w-20 rounded border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 px-2 py-0.5 text-right font-mono tabular-nums text-xs font-bold text-gray-900 dark:text-gray-100 focus:border-emerald-500 focus:outline-none"
+                                />
+                                <span className="text-[11px] font-mono text-gray-500">MAD</span>
+                              </div>
+                            </div>
+                          </div>
+                          {item.reasoning && (
+                            <p className="text-[11px] text-gray-500 dark:text-gray-400 leading-snug">
+                              {item.reasoning}
+                            </p>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  ) : selectedPlan === 'spex_ai' ? (
                     <div className="max-h-60 overflow-y-auto rounded-xl border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 divide-y divide-gray-100 dark:divide-gray-800 text-xs sm:text-sm">
                       {effectiveSpexAllocations.map((item) => (
                         <div key={item.category} className="p-2.5 sm:px-3.5 hover:bg-gray-50/60 dark:hover:bg-gray-800/40 space-y-1">
@@ -2831,12 +3522,12 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
                               <span className="font-semibold text-gray-900 dark:text-gray-100 truncate">
                                 {item.category}
                               </span>
-                              <span className="text-[10px] font-mono text-gray-400 shrink-0">
+                              <span className="text-[10px] font-mono tabular-nums text-gray-400 shrink-0">
                                 Hist. Net Avg: {item.historicalNetAvgMad.toFixed(0)} MAD
                               </span>
                             </div>
                             <div className="flex items-center gap-2 shrink-0">
-                              <span className="text-xs font-mono text-gray-400 w-12 text-right">
+                              <span className="text-xs font-mono tabular-nums text-gray-400 w-12 text-right">
                                 {item.pctOfIncome.toFixed(1)}%
                               </span>
                               <div className="flex items-center gap-1">
@@ -2852,7 +3543,7 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
                                       [item.category]: val,
                                     }));
                                   }}
-                                  className="w-20 rounded border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 px-2 py-0.5 text-right font-mono text-xs font-bold text-gray-900 dark:text-gray-100 focus:border-indigo-500 focus:outline-none"
+                                  className="w-20 rounded border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 px-2 py-0.5 text-right font-mono tabular-nums text-xs font-bold text-gray-900 dark:text-gray-100 focus:border-indigo-500 focus:outline-none"
                                 />
                                 <span className="text-[11px] font-mono text-gray-500">MAD</span>
                               </div>
@@ -2868,11 +3559,11 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
                     </div>
                   ) : (
                     <div className="max-h-44 overflow-y-auto rounded-lg border border-gray-100 dark:border-gray-800 bg-white dark:bg-gray-900 divide-y divide-gray-100 dark:divide-gray-800 text-sm">
-                      {Object.entries(BUDGET_PLANS[selectedPlan].rules).map(([cat, pct]) => (
+                      {Object.entries(getCalibratedFixedPlanRules(selectedPlan)).map(([cat, pct]) => (
                         <div key={cat} className="flex justify-between py-1.5 px-3">
                           <span className="truncate flex-1 pr-4 text-gray-700 dark:text-gray-300">{cat}</span>
-                          <span className="text-gray-400 shrink-0 mr-4 w-10 text-right">{pct}%</span>
-                          <span className="font-semibold shrink-0 w-28 text-right text-gray-900 dark:text-gray-100 font-mono">
+                          <span className="text-gray-400 shrink-0 mr-4 w-10 text-right font-mono tabular-nums">{pct}%</span>
+                          <span className="font-semibold shrink-0 w-28 text-right text-gray-900 dark:text-gray-100 font-mono tabular-nums">
                             {((effectiveTargetIncome * pct) / 100).toLocaleString('fr-MA', {
                               minimumFractionDigits: 0,
                               maximumFractionDigits: 0,
@@ -2888,12 +3579,12 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
 
               {effectiveTargetIncome === 0 && (
                 <div className="rounded-lg bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-700 p-3 text-sm text-amber-700 dark:text-amber-300">
-                  ⚠️ No income detected. Please schedule a payroll in the <strong>Financial Calendar</strong> or add income transactions first.
+                  No income detected. Please schedule a payroll in the <strong>Financial Calendar</strong> or add income transactions first.
                 </div>
               )}
 
               <p className="text-xs text-gray-400">
-                ⚠️ Applying will <strong>overwrite</strong> all existing budgets for {monthLabel(monthRef.year, monthRef.month)}.
+                Applying will <strong>overwrite</strong> all existing budgets for {monthLabel(monthRef.year, monthRef.month)}.
               </p>
 
               <div className="flex justify-end gap-3 pt-1">
@@ -2907,15 +3598,22 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
                 </Button>
                 <Button
                   type="button"
+                  data-testid="apply-autobudget-btn"
                   onClick={handleApplyAutoBudget}
                   disabled={autoBudgetLoading || spexGenerating || effectiveTargetIncome === 0}
-                  className="bg-indigo-600 hover:bg-indigo-700 text-white disabled:opacity-50"
+                  className={
+                    selectedPlan === 'smart_pattern'
+                      ? 'bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-50'
+                      : 'bg-indigo-600 hover:bg-indigo-700 text-white disabled:opacity-50'
+                  }
                 >
                   {autoBudgetLoading
                     ? 'Applying…'
-                    : selectedPlan === 'spex_ai'
-                    ? 'Apply Spex Pattern Plan'
-                    : 'Apply Auto-Budget'}
+                    : selectedPlan === 'smart_pattern'
+                      ? 'Apply Smart Pattern Plan'
+                      : selectedPlan === 'spex_ai'
+                        ? 'Apply Spex AI Plan'
+                        : 'Apply Auto-Budget'}
                 </Button>
               </div>
             </CardContent>

@@ -29,7 +29,8 @@ import {
 } from './financialMonth.js';
 import { computeHolisticForecast } from './predictiveEngine.js';
 import { generateFinancialPeriodsLedger } from './cashFlowEngine.js';
-import { netExpenseOf, isReimbursementIncome } from './finance.js';
+import { netExpenseOf, isReimbursementIncome, monthLabel } from './finance.js';
+import { computeSmartPatternBudget } from './smartPatternBudget.js';
 import {
   computeBalanceSheetSummary,
   getAccountSubtypeMeta,
@@ -40,6 +41,13 @@ import {
   computeExecutiveKpiMatrix,
 } from './dataGameEngine.js';
 import { computeMerchantIntelligence } from './merchantIntelligence.js';
+import {
+  MOROCCAN_INSURANCE_PRESETS,
+  computeMedicalCapUsage,
+  getInsurerDisplayName,
+  sanitizeMedicalInsuranceProfile,
+  summarizeMedicalPeriod,
+} from './medicalInsurance.js';
 
 export type AiDataFocusScope =
   | 'all'
@@ -141,7 +149,10 @@ export function buildAiContextSnapshot({
   const isAll = activeScopes.includes('all');
   const hasScope = (s: AiDataFocusScope) => isAll || activeScopes.includes(s);
 
-  const current = getCurrentFinancialMonth(payrolls);
+  const nowDate = new Date();
+  const preferredPaydayDay =
+    Number(userSettings?.payday ?? userProfile?.payday ?? 0) || null;
+  const current = getCurrentFinancialMonth(payrolls, nowDate, preferredPaydayDay);
   const previous = current ? getPreviousFinancialMonth(payrolls, current) : null;
   const inPeriod = (transaction: Transaction, period = current) =>
     Boolean(
@@ -371,8 +382,109 @@ export function buildAiContextSnapshot({
     }
   })();
 
+  const currentYear = current ? current.year : nowDate.getUTCFullYear();
+  const currentMonth = current ? current.month : nowDate.getUTCMonth() + 1;
+  const nextMonthYear = currentMonth === 12 ? currentYear + 1 : currentYear;
+  const nextMonthNum = currentMonth === 12 ? 1 : currentMonth + 1;
+  const dayOfWeek = nowDate.toLocaleDateString('en-US', { weekday: 'long' });
+
+  const medicalInsuranceProfile = sanitizeMedicalInsuranceProfile(
+    userSettings?.medicalInsurance ?? (userProfile as any)?.medicalInsurance
+  );
+  const medicalInsuranceSnapshot = (() => {
+    try {
+      const preset =
+        MOROCCAN_INSURANCE_PRESETS[medicalInsuranceProfile.planId] ||
+        MOROCCAN_INSURANCE_PRESETS.amo_mutuelle_standard;
+      const summary = summarizeMedicalPeriod({
+        transactions,
+        year: currentYear,
+        month: currentMonth,
+        payrolls,
+        now: nowDate,
+      });
+      const caps = computeMedicalCapUsage({
+        transactions,
+        profile: medicalInsuranceProfile,
+        now: nowDate,
+      });
+      return {
+        planId: medicalInsuranceProfile.planId,
+        planLabel: preset.label,
+        insurerName: getInsurerDisplayName(medicalInsuranceProfile),
+        recommendedNetHealthBudgetPct: Math.round(preset.recommendedBudgetIncomePct * 100),
+        currentCycleGrossMad: summary.grossPaidMad,
+        currentCycleReimbursableMad: summary.totalReimbursableMad,
+        currentCycleReceivedMad: summary.receivedReimbursementMad,
+        currentCyclePendingMad: summary.pendingReimbursementMad,
+        currentCycleNetOutOfPocketMad: summary.netOutOfPocketMad,
+        pendingClaimsCount: summary.pendingClaimsCount,
+        expiringSoonDossiersCount: summary.expiringSoonCount,
+        pendingDossiers: summary.pendingClaims.slice(0, 10).map((c) => ({
+          transactionId: c.transactionId,
+          date: c.date,
+          careType: c.careTypeLabel,
+          insurer: c.insurerName,
+          grossMad: c.grossPaidMad,
+          remainingReimbursementMad: c.remainingReimbursementMad,
+          status: c.claimStatus,
+          dossierDeadlineDate: c.dossierDeadlineDate,
+          daysLeftToSubmit: c.daysLeftToSubmit,
+        })),
+        opticalCap24MoMad: caps.opticalCap24MoMad,
+        opticalUsed24MoMad: caps.opticalUsed24MoMad,
+        opticalRemaining24MoMad: caps.opticalRemainingMad,
+        dentalCapYearMad: caps.dentalCapYearMad,
+        dentalUsedYearMad: caps.dentalUsedYearMad,
+        dentalRemainingYearMad: caps.dentalRemainingMad,
+      };
+    } catch {
+      return null;
+    }
+  })();
+
+  const smartPatternBudgetPreview = (() => {
+    try {
+      const plan = computeSmartPatternBudget({
+        transactions,
+        payrolls,
+        targetYear: nextMonthYear,
+        targetMonth: nextMonthNum,
+        subscriptions: subscriptions as any,
+        debts: debts as any,
+        goals: goals as any,
+        wallets: (kpis?.accounts || []) as any,
+        medicalInsurance: medicalInsuranceProfile,
+        mode: 'balanced',
+        now: nowDate,
+      });
+      return {
+        targetYear: plan.targetYear,
+        targetMonth: plan.targetMonth,
+        targetPeriodLabel: plan.targetPeriodLabel,
+        periodsAnalyzedCount: plan.periodsAnalyzedCount,
+        targetIncomeMad: plan.targetIncomeMad,
+        obligationsMad: plan.pillarSummary.obligationsMad,
+        myselfMad: plan.pillarSummary.myselfMad,
+        investmentsMad: plan.pillarSummary.investmentsMad,
+        retainedInBankMad: plan.pillarSummary.retainedInBankMad,
+        retainedInBankPct: plan.pillarSummary.retainedInBankPct,
+        totalOutliersDampened: plan.totalOutliersDampened,
+        topAllocations: plan.allocations.slice(0, 10).map((a) => ({
+          category: a.category,
+          amountMad: a.amount,
+          patternTag: a.patternTag,
+          confidence: a.confidence,
+        })),
+      };
+    } catch {
+      return null;
+    }
+  })();
+
   return {
-    asOf: dateKey(new Date()),
+    asOf: dateKey(nowDate),
+    dayOfWeek,
     currency: resolvedUserProfile.baseCurrency || 'MAD',
     activeFocusScopes: activeScopes,
     requestedResponseDepth: responseDepth,
@@ -382,14 +494,31 @@ export function buildAiContextSnapshot({
           label: financialPeriodLabel(current),
           start: dateKey(current.start),
           end: dateKey(current.end),
+          currentYear,
+          currentMonth,
+          currentMonthLabel: monthLabel(currentYear, currentMonth),
+          nextMonthYear,
+          nextMonth: nextMonthNum,
+          nextMonthLabel: monthLabel(nextMonthYear, nextMonthNum),
+          isProjected: Boolean(current.isProjectedEnd),
+          needsNextPaydayScheduled: Boolean(current.isProjectedEnd || (kpis as any)?.needsNextPaydayPrompt),
           startsWithPayroll: amountOf(current.startPayroll.amount),
           closesWithPayroll: dateKey(current.endPayroll.scheduledFor),
         }
       : {
           configured: false,
+          currentYear,
+          currentMonth,
+          currentMonthLabel: monthLabel(currentYear, currentMonth),
+          nextMonthYear,
+          nextMonth: nextMonthNum,
+          nextMonthLabel: monthLabel(nextMonthYear, nextMonthNum),
+          needsNextPaydayScheduled: true,
           message:
             'No complete financial period is configured. Add consecutive payroll dates in Financial Calendar.',
         },
+    smartPatternBudgetPreview,
+    medicalInsurance: medicalInsuranceSnapshot,
     // Core KPIs & Wallets are always included for grounding, with full credit card / subtype / reconciliation metadata
     wallets: kpis
       ? kpis.accounts.map((w) => {
