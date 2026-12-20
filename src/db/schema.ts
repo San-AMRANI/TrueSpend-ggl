@@ -1084,7 +1084,7 @@ export const cycleAutomationSettings = pgTable('cycle_automation_settings', {
   targetSavingsWalletId: uuid('target_savings_wallet_id').references(() => wallets.id, { onDelete: 'set null' }),
   targetGoalId: uuid('target_goal_id').references(() => goals.id, { onDelete: 'set null' }),
   autoRolloverBudgets: boolean('auto_rollover_budgets').default(true).notNull(),
-  autoScheduleNextPayroll: boolean('auto_schedule_next_payroll').default(true).notNull(),
+  autoScheduleNextPayroll: boolean('auto_schedule_next_payroll').default(false).notNull(),
   autoYearlyCloseout: boolean('auto_yearly_closeout').default(true).notNull(),
   yearlyDriveBackup: boolean('yearly_drive_backup').default(true).notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),

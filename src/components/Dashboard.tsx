@@ -565,6 +565,8 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
               transactions={transactions}
               debts={debts}
               payrolls={payrolls}
+              budgets={budgets}
+              goals={goals}
               kpis={kpis}
               subscriptions={subscriptions}
               wallets={kpis?.accounts || []}
@@ -851,6 +853,7 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
               initialType={quickTxModalType}
               wallets={kpis?.accounts || []}
               contexts={contexts}
+              payrolls={payrolls}
               onCancel={() => setQuickTxModalType(null)}
               onSuccess={() => {
                 const label = quickTxModalType;
@@ -981,6 +984,12 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
             subscriptions={subscriptions}
             contexts={contexts}
             investmentsData={investmentsData}
+            wallets={kpis?.accounts || []}
+            preferredPaydayDay={user?.payday ?? userSettings?.payday ?? kpis?.payday ?? null}
+            defaultSalary={user?.salary ?? userSettings?.salary ?? kpis?.salary ?? null}
+            onboardingCompleted={Boolean(onboarding?.onboardingCompletedAt)}
+            onCreatePayroll={handleCreatePayroll}
+            onDataChange={fetchData}
             onOpenChat={() => setActiveTab('chat')}
           />
         </Suspense>

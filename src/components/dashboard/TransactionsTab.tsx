@@ -674,6 +674,7 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
           initialType={formInitialType}
           wallets={wallets}
           contexts={contexts}
+          payrolls={payrolls}
           onSuccess={fetchData}
           onCancel={closeEditor}
           onDelete={handleDeleteTx}

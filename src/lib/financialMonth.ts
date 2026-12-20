@@ -1,13 +1,21 @@
 /**
- * Financial periods are defined by consecutive calendar payrolls. A period starts
- * on one configured payroll date and ends the day before the next configured
- * payroll date. There is deliberately no implicit day-of-month fallback.
+ * Financial periods are defined by consecutive calendar payrolls.
+ * - Confirmed/matched payrolls with a `confirmedAt` timestamp establish an exact
+ *   timestamp boundary so same-day pre-salary expenses stay in the closing month
+ *   while salary and post-salary expenses belong to the new month.
+ * - Expected payrolls establish a start-of-day boundary on `scheduledFor`.
+ * - If a past/active payroll exists with no future payroll configured yet, an
+ *   open projected period (`isProjectedEnd: true`) is synthesized so live KPIs,
+ *   daily allowance, and forecasts remain healthy until the user schedules the
+ *   next payday (e.g. via Spex or the Calendar).
  */
 
 export interface PayrollLike {
   id: string;
   scheduledFor: string | Date;
   amount: string | number;
+  status?: string | null;
+  confirmedAt?: string | Date | null;
 }
 
 export interface FinancialMonthRef {
@@ -25,80 +33,223 @@ export interface FinancialMonthBounds {
 export interface FinancialPeriod extends FinancialMonthRef, FinancialMonthBounds {
   startPayroll: PayrollLike;
   endPayroll: PayrollLike;
+  /** True when no future payroll is configured yet and `endPayroll` is projected. */
+  isProjectedEnd?: boolean;
 }
 
 const asDate = (value: string | Date) => new Date(value);
+
 const startOfDay = (value: string | Date) => {
   const date = asDate(value);
   return new Date(date.getFullYear(), date.getMonth(), date.getDate(), 0, 0, 0, 0);
 };
-const endOfPreviousDay = (value: string | Date) => {
-  const date = startOfDay(value);
-  date.setMilliseconds(-1);
-  return date;
-};
-const sameRef = (left: FinancialMonthRef, right: FinancialMonthRef) => left.year === right.year && left.month === right.month;
 
-export function getFinancialPeriods(payrolls: PayrollLike[]): FinancialPeriod[] {
+/**
+ * Returns the exact boundary timestamp for a payroll:
+ * - Confirmed/matched payroll with valid `confirmedAt` -> exact `confirmedAt` timestamp.
+ * - Otherwise -> local start of day on `scheduledFor`.
+ */
+export function effectivePayrollBoundary(payroll: PayrollLike): Date {
+  const isConfirmed = payroll.status === 'confirmed' || payroll.status === 'matched';
+  if (isConfirmed && payroll.confirmedAt) {
+    const confirmed = asDate(payroll.confirmedAt);
+    if (!Number.isNaN(confirmed.getTime())) {
+      return confirmed;
+    }
+  }
+  return startOfDay(payroll.scheduledFor);
+}
+
+const projectNextPayrollDate = (
+  anchorDate: Date | string,
+  preferredPaydayDay?: number | null
+): Date => {
+  const parsed = asDate(anchorDate);
+  const baseYear = parsed.getUTCFullYear();
+  const baseMonth = parsed.getUTCMonth();
+  const desiredDay =
+    preferredPaydayDay && Number.isInteger(preferredPaydayDay) && preferredPaydayDay >= 1 && preferredPaydayDay <= 31
+      ? preferredPaydayDay
+      : parsed.getUTCDate();
+
+  const targetMonthIndex = baseMonth + 1;
+  const targetYear = baseYear + Math.floor(targetMonthIndex / 12);
+  const targetMonthZero = targetMonthIndex % 12;
+  const daysInTargetMonth = new Date(Date.UTC(targetYear, targetMonthZero + 1, 0)).getUTCDate();
+  const clampedDay = Math.min(desiredDay, daysInTargetMonth);
+  return new Date(Date.UTC(targetYear, targetMonthZero, clampedDay, 12, 0, 0, 0));
+};
+
+const sameRef = (left: FinancialMonthRef, right: FinancialMonthRef) =>
+  left.year === right.year && left.month === right.month;
+
+export function getFinancialPeriods(
+  payrolls: PayrollLike[],
+  options?: { includeProjectedCurrent?: boolean; preferredPaydayDay?: number | null; now?: Date }
+): FinancialPeriod[] {
   const sorted = payrolls
     .filter((payroll) => !Number.isNaN(asDate(payroll.scheduledFor).getTime()))
     .slice()
-    .sort((left, right) => asDate(left.scheduledFor).getTime() - asDate(right.scheduledFor).getTime());
+    .sort((left, right) => effectivePayrollBoundary(left).getTime() - effectivePayrollBoundary(right).getTime());
 
   const periods: FinancialPeriod[] = [];
   for (let index = 0; index < sorted.length - 1; index += 1) {
     const startPayroll = sorted[index];
     const endPayroll = sorted[index + 1];
+    const startBoundary = effectivePayrollBoundary(startPayroll);
+    const endBoundary = effectivePayrollBoundary(endPayroll);
+    if (endBoundary.getTime() <= startBoundary.getTime()) continue;
     const endPayrollDate = asDate(endPayroll.scheduledFor);
     periods.push({
       startPayroll,
       endPayroll,
-      start: startOfDay(startPayroll.scheduledFor),
-      end: endOfPreviousDay(endPayroll.scheduledFor),
+      start: startBoundary,
+      end: new Date(endBoundary.getTime() - 1),
       year: endPayrollDate.getFullYear(),
       month: endPayrollDate.getMonth() + 1,
+      isProjectedEnd: false,
     });
   }
+
+  if (options?.includeProjectedCurrent && sorted.length > 0) {
+    const now = options.now ?? new Date();
+    const lastPayroll = sorted[sorted.length - 1];
+    const lastBoundary = effectivePayrollBoundary(lastPayroll);
+    if (now.getTime() >= lastBoundary.getTime()) {
+      let projectedEndDate = projectNextPayrollDate(lastPayroll.scheduledFor, options.preferredPaydayDay);
+      // If the last payroll is older than 1 month, advance month-by-month until projected end is after `now`
+      let guard = 0;
+      while (startOfDay(projectedEndDate).getTime() <= now.getTime() && guard < 24) {
+        projectedEndDate = projectNextPayrollDate(projectedEndDate, options.preferredPaydayDay);
+        guard += 1;
+      }
+      const projectedEndPayroll: PayrollLike = {
+        id: 'projected-next-payroll',
+        scheduledFor: projectedEndDate.toISOString(),
+        amount: lastPayroll.amount,
+        status: 'expected',
+      };
+      const projectedBoundary = startOfDay(projectedEndDate);
+      if (projectedBoundary.getTime() > lastBoundary.getTime()) {
+        periods.push({
+          startPayroll: lastPayroll,
+          endPayroll: projectedEndPayroll,
+          start: lastBoundary,
+          end: new Date(projectedBoundary.getTime() - 1),
+          year: projectedEndDate.getFullYear(),
+          month: projectedEndDate.getMonth() + 1,
+          isProjectedEnd: true,
+        });
+      }
+    }
+  }
+
   return periods;
 }
 
-export function getFinancialMonthBounds(payrolls: PayrollLike[], year: number, month: number): FinancialMonthBounds | null {
-  const period = getFinancialPeriods(payrolls).find((item) => item.year === year && item.month === month);
+export function getFinancialMonthBounds(
+  payrolls: PayrollLike[],
+  year: number,
+  month: number,
+  preferredPaydayDay?: number | null
+): FinancialMonthBounds | null {
+  const period = getFinancialPeriods(payrolls, {
+    includeProjectedCurrent: true,
+    preferredPaydayDay,
+  }).find((item) => item.year === year && item.month === month);
   return period ? { start: period.start, end: period.end } : null;
 }
 
-export function getFinancialMonthRef(date: Date, payrolls: PayrollLike[]): FinancialMonthRef | null {
-  const period = getFinancialPeriods(payrolls).find((item) => date >= item.start && date <= item.end);
+export function getFinancialMonthRef(
+  date: Date,
+  payrolls: PayrollLike[],
+  preferredPaydayDay?: number | null
+): FinancialMonthRef | null {
+  const period = getFinancialPeriods(payrolls, {
+    includeProjectedCurrent: true,
+    preferredPaydayDay,
+    now: date,
+  }).find((item) => date.getTime() >= item.start.getTime() && date.getTime() <= item.end.getTime());
   return period ? { year: period.year, month: period.month } : null;
 }
 
-export function getCurrentFinancialMonth(payrolls: PayrollLike[], now = new Date()): FinancialPeriod | null {
+export function getCurrentFinancialMonth(
+  payrolls: PayrollLike[],
+  now = new Date(),
+  preferredPaydayDay?: number | null
+): FinancialPeriod | null {
+  const periods = getFinancialPeriods(payrolls, {
+    includeProjectedCurrent: true,
+    preferredPaydayDay,
+    now,
+  });
+  const exactMatch = periods.find(
+    (item) => now.getTime() >= item.start.getTime() && now.getTime() <= item.end.getTime()
+  );
+  if (exactMatch) return exactMatch;
+
+  // Fallback for calendar-day lookup if exact timestamp fell just before an unconfirmed boundary
   const day = startOfDay(now);
-  return getFinancialPeriods(payrolls).find((item) => day >= item.start && day <= item.end) || null;
+  return periods.find((item) => day.getTime() >= item.start.getTime() && day.getTime() <= item.end.getTime()) || null;
 }
 
 export function getPreviousFinancialMonth(payrolls: PayrollLike[], current: FinancialMonthRef): FinancialPeriod | null {
-  const periods = getFinancialPeriods(payrolls);
+  const periods = getFinancialPeriods(payrolls, { includeProjectedCurrent: true });
   const index = periods.findIndex((item) => sameRef(item, current));
   return index > 0 ? periods[index - 1] : null;
 }
 
-export function getNextPayroll(payrolls: PayrollLike[], now = new Date()): PayrollLike | null {
+/**
+ * Returns true if the user has explicitly scheduled at least one future payroll
+ * strictly after `now` (ignoring projected placeholders).
+ */
+export function hasExplicitFuturePayroll(payrolls: PayrollLike[], now = new Date()): boolean {
   const today = startOfDay(now).getTime();
-  return payrolls
-    .filter((payroll) => startOfDay(payroll.scheduledFor).getTime() > today)
-    .sort((left, right) => asDate(left.scheduledFor).getTime() - asDate(right.scheduledFor).getTime())[0] || null;
+  return payrolls.some((payroll) => {
+    const dt = asDate(payroll.scheduledFor);
+    if (Number.isNaN(dt.getTime())) return false;
+    return startOfDay(dt).getTime() > today;
+  });
 }
 
-export function isInFinancialMonth(date: Date, payrolls: PayrollLike[], year: number, month: number): boolean {
-  const bounds = getFinancialMonthBounds(payrolls, year, month);
+export function getNextPayroll(
+  payrolls: PayrollLike[],
+  now = new Date(),
+  preferredPaydayDay?: number | null
+): PayrollLike | null {
+  const today = startOfDay(now).getTime();
+  const explicitNext = payrolls
+    .filter((payroll) => {
+      const dt = asDate(payroll.scheduledFor);
+      return !Number.isNaN(dt.getTime()) && startOfDay(dt).getTime() > today;
+    })
+    .sort((left, right) => asDate(left.scheduledFor).getTime() - asDate(right.scheduledFor).getTime())[0];
+
+  if (explicitNext) return explicitNext;
+
+  // Synthesize projected next payroll when user has an active/past payroll but hasn't planned next month yet
+  const current = getCurrentFinancialMonth(payrolls, now, preferredPaydayDay);
+  if (current?.isProjectedEnd) {
+    return current.endPayroll;
+  }
+  return null;
+}
+
+export function isInFinancialMonth(
+  date: Date,
+  payrolls: PayrollLike[],
+  year: number,
+  month: number,
+  preferredPaydayDay?: number | null
+): boolean {
+  const bounds = getFinancialMonthBounds(payrolls, year, month, preferredPaydayDay);
   if (!bounds) {
     return (
       (date.getUTCFullYear() === year && date.getUTCMonth() + 1 === month) ||
       (date.getFullYear() === year && date.getMonth() + 1 === month)
     );
   }
-  return date >= bounds.start && date <= bounds.end;
+  return date.getTime() >= bounds.start.getTime() && date.getTime() <= bounds.end.getTime();
 }
 
 export function financialMonthLabel(year: number, month: number): string {

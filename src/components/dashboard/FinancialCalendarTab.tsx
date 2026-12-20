@@ -1,10 +1,11 @@
 import React, { useMemo, useState, useEffect } from 'react';
 import { motion } from 'motion/react';
-import { ChevronLeft, ChevronRight, Landmark, Trash2, WalletCards, CalendarDays, TrendingUp, Repeat, Zap, CheckCircle2, ExternalLink, X } from 'lucide-react';
-import { Debt, Payroll, Transaction, Subscription, KPI, Wallet, InvestmentsData, CommitmentOccurrence } from '../../types';
+import { ChevronLeft, ChevronRight, Landmark, Trash2, WalletCards, CalendarDays, TrendingUp, Repeat, Zap, CheckCircle2, ExternalLink, X, ShieldCheck, ArrowRight } from 'lucide-react';
+import { CategoryBudget, Debt, Goal, Payroll, Transaction, Subscription, KPI, Wallet, InvestmentsData, CommitmentOccurrence } from '../../types';
 import { Button } from '../ui/Button';
 import { Card, CardContent, CardHeader, CardTitle } from '../ui/Card';
 import { CashFlowTab } from './CashFlowTab';
+import { PaydayCycleCloseoutBanner } from './PaydayCycleCloseoutBanner';
 import { dashboardService } from '../../services/api/dashboardService';
 import { useAuth } from '../../context/AuthContext';
 import { useCommitmentOccurrences } from '../../hooks/useCommitmentOccurrences';
@@ -38,6 +39,8 @@ interface FinancialCalendarTabProps {
   transactions: Transaction[];
   debts: Debt[];
   payrolls: Payroll[];
+  budgets?: CategoryBudget[];
+  goals?: Goal[];
   kpis?: KPI | null;
   subscriptions?: Subscription[];
   wallets?: Wallet[];
@@ -64,6 +67,8 @@ export const FinancialCalendarTab: React.FC<FinancialCalendarTabProps> = ({
   transactions,
   debts,
   payrolls,
+  budgets = [],
+  goals = [],
   kpis = null,
   subscriptions = [],
   wallets = [],
@@ -91,6 +96,9 @@ export const FinancialCalendarTab: React.FC<FinancialCalendarTabProps> = ({
   const [confirmedPayrollDate, setConfirmedPayrollDate] = useState(today);
   const [confirmedPayrollWalletId, setConfirmedPayrollWalletId] = useState('');
   const [payrollVarianceNotes, setPayrollVarianceNotes] = useState('');
+  const [runCloseoutSweep, setRunCloseoutSweep] = useState(true);
+  const [closeoutPreview, setCloseoutPreview] = useState<Awaited<ReturnType<typeof dashboardService.previewPayrollCloseout>> | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
   const [showOccurrences, setShowOccurrences] = useState(false);
   const [showAddRecurringIncome, setShowAddRecurringIncome] = useState(false);
   const [recIncomeTitle, setRecIncomeTitle] = useState('');
@@ -294,10 +302,69 @@ export const FinancialCalendarTab: React.FC<FinancialCalendarTabProps> = ({
   useEffect(() => {
     if (selectedPayroll) {
       setConfirmedPayrollWalletId(selectedPayroll.walletId || generatedTransaction?.walletId || preferredPayrollWalletId);
+      setRunCloseoutSweep(true);
     } else if (preferredPayrollWalletId) {
       setConfirmedPayrollWalletId(preferredPayrollWalletId);
     }
   }, [selectedPayroll?.id, selectedPayroll?.walletId, generatedTransaction?.walletId, preferredPayrollWalletId]);
+
+  // Live pre-confirm closeout & wallet-flow dry-run preview whenever an expected payroll is selected
+  useEffect(() => {
+    const isExpected =
+      Boolean(selectedPayroll) &&
+      !generatedTransaction &&
+      selectedPayroll?.status !== 'confirmed' &&
+      selectedPayroll?.status !== 'matched';
+
+    if (!token || !selectedPayroll || !isExpected) {
+      setCloseoutPreview(null);
+      setPreviewLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      setPreviewLoading(true);
+      try {
+        const parsedAmt = confirmedPayrollInput ? parseFloat(confirmedPayrollInput) : parseFloat(selectedPayroll.amount);
+        const res = await dashboardService.previewPayrollCloseout(
+          selectedPayroll.id,
+          {
+            confirmedAmount: Number.isFinite(parsedAmt) && parsedAmt > 0 ? parsedAmt : undefined,
+            confirmedDate: confirmedPayrollDate || selectedDate,
+            walletId: confirmedPayrollWalletId || selectedPayroll.walletId || preferredPayrollWalletId || undefined,
+            skipCloseout: !runCloseoutSweep,
+          },
+          token
+        );
+        if (!cancelled) {
+          setCloseoutPreview(res);
+        }
+      } catch {
+        if (!cancelled) setCloseoutPreview(null);
+      } finally {
+        if (!cancelled) setPreviewLoading(false);
+      }
+    }, 180);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    token,
+    selectedPayroll?.id,
+    selectedPayroll?.status,
+    selectedPayroll?.amount,
+    selectedPayroll?.walletId,
+    generatedTransaction?.id,
+    confirmedPayrollInput,
+    confirmedPayrollDate,
+    confirmedPayrollWalletId,
+    preferredPayrollWalletId,
+    selectedDate,
+    runCloseoutSweep,
+  ]);
 
   const days = new Date(Date.UTC(ref.year, ref.month + 1, 0)).getUTCDate();
   const offset = (new Date(Date.UTC(ref.year, ref.month, 1)).getUTCDay() + 6) % 7;
@@ -452,6 +519,18 @@ export const FinancialCalendarTab: React.FC<FinancialCalendarTabProps> = ({
         <CashFlowTab kpis={kpis || null} transactions={transactions} />
       ) : (
         <>
+          {/* Payday Rollover & Cycle Closeout Assistant (mounted exclusively on Calendar to keep Overview clean) */}
+          <PaydayCycleCloseoutBanner
+            kpis={kpis}
+            payrolls={payrolls}
+            budgets={budgets}
+            goals={goals}
+            wallets={wallets}
+            transactions={transactions}
+            setActiveTab={setActiveTab}
+            onDataChange={onDataChange}
+          />
+
           {/* Recurring subscriptions monthly status banner */}
           {(() => {
             const monthSubEvents = visible.filter(
@@ -686,7 +765,117 @@ export const FinancialCalendarTab: React.FC<FinancialCalendarTabProps> = ({
                           placeholder="Variance / bonus notes (optional)"
                           className="w-full rounded-md border border-gray-200 bg-white px-3 py-1.5 text-xs text-gray-900 dark:border-gray-700 dark:bg-gray-800 dark:text-white"
                         />
+
+                        {/* Live Pre-Confirm Closeout & Bank Flow Preview */}
+                        <div
+                          data-testid="payroll-closeout-preview"
+                          className="rounded-lg border border-indigo-200/80 dark:border-indigo-900/60 bg-indigo-50/40 dark:bg-indigo-950/25 p-2.5 space-y-2 text-[11px]"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-indigo-900 dark:text-indigo-200 flex items-center gap-1">
+                              <ShieldCheck className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                              Closeout &amp; Bank Flow Preview
+                            </span>
+                            {previewLoading && (
+                              <span className="text-[10px] text-indigo-600 dark:text-indigo-300">Updating…</span>
+                            )}
+                          </div>
+
+                          <label className="flex items-center gap-2 text-[11px] text-gray-700 dark:text-gray-300 cursor-pointer">
+                            <input
+                              data-testid="payroll-run-closeout-toggle"
+                              type="checkbox"
+                              checked={runCloseoutSweep}
+                              onChange={(e) => setRunCloseoutSweep(e.target.checked)}
+                              className="h-3.5 w-3.5 rounded border-gray-300 text-indigo-600 focus:ring-indigo-500"
+                            />
+                            <span>Run end-of-cycle sweep &amp; wallet recovery on confirm</span>
+                          </label>
+
+                          {closeoutPreview && (
+                            <div className="space-y-1.5 pt-1 border-t border-indigo-200/60 dark:border-indigo-800/50">
+                              {closeoutPreview.daysShifted !== 0 && (
+                                <p className="rounded bg-amber-50 dark:bg-amber-950/40 border border-amber-200/80 dark:border-amber-800/60 px-2 py-1 text-[11px] text-amber-800 dark:text-amber-200">
+                                  {closeoutPreview.daysShifted < 0
+                                    ? `Arriving ${Math.abs(closeoutPreview.daysShifted)}d early — moves this payroll from ${closeoutPreview.plannedDate} to ${closeoutPreview.effectiveDate} and cancels the ${closeoutPreview.plannedDate} auto-deposit.`
+                                    : `Arriving ${closeoutPreview.daysShifted}d later — moves this payroll from ${closeoutPreview.plannedDate} to ${closeoutPreview.effectiveDate}.`}
+                                </p>
+                              )}
+
+                              {closeoutPreview.protectedPayablesMad > 0 && (
+                                <div className="flex items-center justify-between gap-2 text-amber-800 dark:text-amber-300">
+                                  <span>
+                                    Protected bills due before {closeoutPreview.plannedDate} ({closeoutPreview.protectedBills.length})
+                                  </span>
+                                  <span className="font-mono font-semibold tabular-nums">
+                                    {closeoutPreview.protectedPayablesMad.toFixed(0)} MAD kept
+                                  </span>
+                                </div>
+                              )}
+
+                              {closeoutPreview.sweeps.length > 0 ? (
+                                <div className="space-y-0.5">
+                                  {closeoutPreview.sweeps.map((sw) => (
+                                    <div key={sw.sourceWalletId} className="flex items-center justify-between gap-2 text-gray-700 dark:text-gray-300">
+                                      <span className="truncate flex items-center gap-1">
+                                        <span>Sweep {sw.sourceWalletName}</span>
+                                        <ArrowRight className="h-2.5 w-2.5 shrink-0 text-gray-400" />
+                                        <span>{closeoutPreview.destinationWallet?.name || 'Savings'}</span>
+                                      </span>
+                                      <span className="font-mono font-semibold tabular-nums text-indigo-700 dark:text-indigo-300 shrink-0">
+                                        {sw.amountMad.toFixed(0)} MAD
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              ) : (
+                                <p className="text-gray-500 dark:text-gray-400">
+                                  {runCloseoutSweep
+                                    ? closeoutPreview.alreadyClosedCycle
+                                      ? 'This cycle was already swept.'
+                                      : 'No positive spendable balance to sweep to Savings.'
+                                    : 'End-of-cycle sweep skipped for this deposit.'}
+                                </p>
+                              )}
+
+                              <div className="flex items-center justify-between gap-2 text-emerald-700 dark:text-emerald-300 font-medium">
+                                <span>
+                                  Deposit salary → {closeoutPreview.depositWallet?.name || 'Deposit Bank'}
+                                </span>
+                                <span className="font-mono font-semibold tabular-nums">
+                                  +{closeoutPreview.salaryAmountMad.toFixed(0)} MAD
+                                </span>
+                              </div>
+
+                              {closeoutPreview.recoveries.length > 0 && (
+                                <div className="space-y-0.5">
+                                  {closeoutPreview.recoveries.map((rec) => (
+                                    <div key={rec.destinationCashWalletId} className="flex items-center justify-between gap-2 text-gray-700 dark:text-gray-300">
+                                      <span className="truncate flex items-center gap-1">
+                                        <span>Recover {rec.sourceBankWalletName}</span>
+                                        <ArrowRight className="h-2.5 w-2.5 shrink-0 text-gray-400" />
+                                        <span>{rec.destinationCashWalletName}</span>
+                                      </span>
+                                      <span className="font-mono font-semibold tabular-nums text-violet-700 dark:text-violet-300 shrink-0">
+                                        {rec.amountMad.toFixed(0)} MAD
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+
+                              <div className="flex items-center justify-between gap-2 pt-1 border-t border-indigo-200/60 dark:border-indigo-800/50 font-semibold text-gray-900 dark:text-white">
+                                <span>Resulting {closeoutPreview.depositWallet?.name || 'Bank'} balance</span>
+                                <span className="font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+                                  {closeoutPreview.projectedDepositWalletBalanceMad.toFixed(0)} MAD
+                                </span>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+
                         <Button
+                          data-testid="confirm-salary-receipt-btn"
                           className="w-full bg-emerald-600 hover:bg-emerald-700 text-white"
                           disabled={saving}
                           onClick={async () => {
@@ -697,19 +886,23 @@ export const FinancialCalendarTab: React.FC<FinancialCalendarTabProps> = ({
                                 : parseFloat(selectedPayroll.amount);
                               const chosenWalletId = confirmedPayrollWalletId || selectedPayroll.walletId || preferredPayrollWalletId || undefined;
                               const chosenWallet = wallets.find((w) => w.id === chosenWalletId);
+                              const effectiveConfirmedDate = confirmedPayrollDate || selectedDate;
                               const payload = buildPayrollConfirmPayload({
                                 confirmedAmount: actual,
-                                confirmedDate: confirmedPayrollDate || selectedDate,
+                                confirmedDate: effectiveConfirmedDate,
                                 walletId: chosenWalletId,
                                 varianceNotes: payrollVarianceNotes || undefined,
                               });
                               const res = await dashboardService.confirmPayroll(
                                 selectedPayroll.id,
-                                payload,
+                                { ...payload, skipCloseout: !runCloseoutSweep },
                                 token
                               );
                               setConfirmedPayrollInput('');
                               setPayrollVarianceNotes('');
+                              if (effectiveConfirmedDate) {
+                                setSelectedDate(effectiveConfirmedDate);
+                              }
                               await Promise.all([loadOccurrences(), Promise.resolve(onDataChange?.())]);
                               const varianceTxt =
                                 Math.abs(Number(res.variance || 0)) > 0.01

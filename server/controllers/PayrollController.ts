@@ -1,6 +1,7 @@
 import { Response } from 'express';
 import { AuthRequest } from '../../src/middleware/auth.js';
 import { payrollService } from '../services/PayrollService.js';
+import { cycleCloseoutService } from '../services/CycleCloseoutService.js';
 
 export class PayrollController {
   async getPayrolls(req: AuthRequest, res: Response) {
@@ -45,6 +46,15 @@ export class PayrollController {
       res.json(result);
     } catch (error: any) {
       res.status(error?.message === 'Payroll not found' ? 404 : 400).json({ error: error?.message || 'Unable to confirm payroll receipt' });
+    }
+  }
+
+  async previewCloseout(req: AuthRequest, res: Response) {
+    try {
+      const preview = await cycleCloseoutService.previewMonthlyCloseout(req.dbUser.id, req.params.id, req.body || {});
+      res.json(preview);
+    } catch (error: any) {
+      res.status(error?.message === 'Payroll not found' ? 404 : 400).json({ error: error?.message || 'Unable to preview payroll closeout' });
     }
   }
 }

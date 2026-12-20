@@ -21,13 +21,13 @@ interface CycleAutomationSettingsCardProps {
 
 const SWEEP_MODE_DESCRIPTIONS: Record<PocketSweepMode, string> = {
   bank_and_cash_recover:
-    'Sweeps 100% of leftover Main Bank and Cash to Savings at cycle close for exact saved analytics, then recovers your physical Cash balance from the incoming payroll so Cash stays accurate and counts inside the new cycle.',
+    'Protects unpaid bills due before your planned payday, sweeps 100% of remaining spendable wallets (Main Bank, secondary Banks, and Cash) to Savings at cycle close, then restores non-deposit spendable wallets strictly from your incoming payroll without ever going negative.',
   main_bank_only:
-    'Sweeps 100% of leftover Main Bank to Savings right before salary lands. Cash wallets stay untouched.',
+    'Protects unpaid bills due before your planned payday and sweeps remaining deposit-bank balance to Savings right before salary lands. Other wallets stay untouched.',
   safe_surplus_only:
-    'Sweeps only Safe-to-Spend surplus from Main Bank (leaving pending payables covered). Cash wallets stay untouched.',
+    'Sweeps only Safe-to-Spend surplus from your deposit bank (reserving all pending payables). Other wallets stay untouched.',
   all_pocket_no_recover:
-    'Sweeps 100% of both Main Bank and Cash balances to Savings without recovering Cash from the incoming payroll.',
+    'Protects bills due before planned payday and sweeps remaining Bank and Cash balances to Savings without recovering them from the incoming payroll.',
   disabled:
     'Disables automatic end-of-cycle pocket sweeps. Payday deposit, budget rollover, and next-payroll scheduling still follow your toggles below.',
 };
@@ -44,7 +44,7 @@ export const CycleAutomationSettingsCard: React.FC<CycleAutomationSettingsCardPr
     targetSavingsWalletId: null,
     targetGoalId: null,
     autoRolloverBudgets: true,
-    autoScheduleNextPayroll: true,
+    autoScheduleNextPayroll: false,
     autoYearlyCloseout: true,
     yearlyDriveBackup: true,
   });
@@ -230,7 +230,7 @@ export const CycleAutomationSettingsCard: React.FC<CycleAutomationSettingsCardPr
                   {
                     key: 'autoScheduleNextPayroll' as const,
                     title: "Auto-schedule next month's expected payroll",
-                    desc: 'Creates next month’s expected payday entry automatically so Safe-to-Spend and daily allowance stay calibrated.',
+                    desc: 'When off, Spex asks you for next month’s payday date directly so you stay in control. When on, automatically creates next month’s payroll on your usual planned payday.',
                   },
                   {
                     key: 'autoYearlyCloseout' as const,

@@ -6,6 +6,7 @@ import { transactionRepository } from '../repositories/TransactionRepository.js'
 import { walletService } from './WalletService.js';
 import { coreAuditService } from './CoreAuditService.js';
 import { cycleCloseoutService } from './CycleCloseoutService.js';
+import { isReimbursementIncome } from '../../src/lib/finance.js';
 
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
 const autoPayrollLocks = new Map<string, Promise<number>>();
@@ -215,15 +216,46 @@ export class PayrollService {
               new Date(a.scheduledFor).getTime() - new Date(b.scheduledFor).getTime()
           );
 
+        const recentTransactions = await transactionRepository.findAllByUserId(userId);
         let depositedCount = 0;
+
         for (const duePayroll of dueExpected) {
           const existingTx = await transactionRepository.findByPayrollId(duePayroll.id);
           if (existingTx) continue;
 
-          const scheduledDateStr = new Date(duePayroll.scheduledFor).toISOString().slice(0, 10);
+          const dueDate = new Date(duePayroll.scheduledFor);
+          const dueMonthKey = `${dueDate.getUTCFullYear()}-${String(dueDate.getUTCMonth() + 1).padStart(2, '0')}`;
+          const dueAmt = Number(duePayroll.amount || 0);
+
+          // Anti-duplicate guard 1: skip if another payroll in this same calendar month is already confirmed/matched
+          const alreadyConfirmedThisMonth = userPayrolls.some((other) => {
+            if (other.id === duePayroll.id) return false;
+            const st = (other as any).status;
+            if (st !== 'confirmed' && st !== 'matched') return false;
+            const otherDate = new Date((other as any).confirmedAt || other.scheduledFor);
+            if (Number.isNaN(otherDate.getTime())) return false;
+            const otherMonthKey = `${otherDate.getUTCFullYear()}-${String(otherDate.getUTCMonth() + 1).padStart(2, '0')}`;
+            return otherMonthKey === dueMonthKey;
+          });
+          if (alreadyConfirmedThisMonth) continue;
+
+          // Anti-duplicate guard 2: skip if a manual salary-like Income transaction was already logged within ±10 days
+          const tenDaysMs = 10 * 86_400_000;
+          const matchingManualSalaryTx = recentTransactions.find((tx: any) => {
+            if (tx.type !== 'Income' || tx.payrollId || isReimbursementIncome(tx)) return false;
+            const txDt = new Date(tx.createdAt);
+            if (Number.isNaN(txDt.getTime())) return false;
+            if (Math.abs(txDt.getTime() - dueDate.getTime()) > tenDaysMs) return false;
+            const txAmt = Number(tx.amount || 0);
+            if (dueAmt <= 0 || txAmt <= 0) return false;
+            return Math.abs(txAmt - dueAmt) / dueAmt <= 0.2;
+          });
+          if (matchingManualSalaryTx) continue;
+
+          const scheduledDateStr = dueDate.toISOString().slice(0, 10);
           try {
             const res = await this.confirmPayrollReceipt(userId, duePayroll.id, {
-              confirmedAmount: Number(duePayroll.amount || 0),
+              confirmedAmount: dueAmt,
               confirmedDate: scheduledDateStr,
               walletId: (duePayroll as any).walletId || undefined,
               status: 'confirmed',
@@ -322,8 +354,21 @@ export class PayrollService {
         : expectedAmt;
     if (actualAmt <= 0) throw new Error('Confirmed payroll amount must be greater than zero');
 
+    const originalScheduledFor = new Date(payroll.scheduledFor);
+    const originalPlannedDateStr = originalScheduledFor.toISOString().slice(0, 10);
     const variance = Number((actualAmt - expectedAmt).toFixed(2));
-    const receivedDate = dto.confirmedDate ? asCalendarDate(dto.confirmedDate) : new Date();
+    const now = new Date();
+    const todayUtcStr = now.toISOString().slice(0, 10);
+    // When confirming today, use actual current timestamp so morning pre-salary expenses
+    // remain in the closing financial month while salary and afternoon spend start the new month.
+    const receivedDate =
+      !dto.confirmedDate || dto.confirmedDate === todayUtcStr
+        ? now
+        : asCalendarDate(dto.confirmedDate);
+    const receivedDateStr = receivedDate.toISOString().slice(0, 10);
+    const plannedDayMs = new Date(`${originalPlannedDateStr}T12:00:00.000Z`).getTime();
+    const receivedDayMs = new Date(`${receivedDateStr}T12:00:00.000Z`).getTime();
+    const daysShifted = Math.round((receivedDayMs - plannedDayMs) / 86_400_000);
     const triggerSource = dto.triggerSource || 'manual_confirm';
 
     const targetWallet = await this.resolveTargetWallet(
@@ -343,15 +388,32 @@ export class PayrollService {
           actualAmt,
           targetWallet
             ? { id: targetWallet.id, name: targetWallet.name, type: targetWallet.type }
-            : null
+            : null,
+          originalScheduledFor
         );
       } catch (err) {
         console.error('[PayrollService] Pre-payroll monthly closeout error (proceeding safely with deposit):', err);
       }
     }
 
-    // PHASE 2: Deposit incoming salary transaction + double-entry journal
+    // PHASE 2: Deposit incoming salary transaction + double-entry journal & move scheduledFor to actual receivedDate
     const depositLabel = triggerSource === 'auto_payroll' ? 'Auto-deposited salary' : 'Confirmed salary deposit';
+    const timingNote =
+      daysShifted < 0
+        ? `Arrived ${Math.abs(daysShifted)}d early (originally planned ${originalPlannedDateStr})`
+        : daysShifted > 0
+        ? `Arrived ${daysShifted}d late (originally planned ${originalPlannedDateStr})`
+        : null;
+    const defaultVarianceNote =
+      variance < 0
+        ? 'Short-paid vs expected'
+        : variance > 0
+        ? 'Overpaid / bonus included'
+        : 'Matched expected amount';
+    const combinedVarianceNotes =
+      dto.varianceNotes ||
+      (timingNote ? `${timingNote} · ${defaultVarianceNote}` : defaultVarianceNote);
+
     const { updatedPayroll, createdTx } = await db.transaction(async (txDb) => {
       const createdTx = await transactionRepository.create(
         {
@@ -384,14 +446,15 @@ export class PayrollService {
       const [updatedPayroll] = await txDb
         .update(payrolls)
         .set({
+          // Sync scheduledFor to actual receivedDate so Calendar marker moves from e.g. 25th -> 19th
+          // and no ghost expected payroll remains on the original date.
+          scheduledFor: receivedDate,
           status: dto.status || 'confirmed',
           walletId: targetWalletId,
           confirmedAmount: String(actualAmt),
           confirmedAt: receivedDate,
           varianceAmount: String(variance),
-          varianceNotes:
-            dto.varianceNotes ||
-            (variance < 0 ? 'Short-paid vs expected' : variance > 0 ? 'Overpaid / bonus included' : 'Matched expected amount'),
+          varianceNotes: combinedVarianceNotes,
         })
         .where(and(eq(payrolls.id, payroll.id), eq(payrolls.userId, userId)))
         .returning();
@@ -413,21 +476,22 @@ export class PayrollService {
       return { updatedPayroll, createdTx };
     });
 
-    // PHASE 3: Run Post-Deposit Monthly Closeout (Cash Pocket Recovery from incoming payroll,
-    // Budget Rollover, Next Payroll Auto-Schedule, Snapshot, Audit Log & optional Yearly Closeout)
+    // PHASE 3: Run Post-Deposit Monthly Closeout (Spendable Wallet Recovery from incoming payroll,
+    // Budget Rollover, optional Next Payroll Auto-Schedule, Snapshot, Audit Log & optional Yearly Closeout)
     let closeoutSummary: any = null;
     if (!dto.skipCloseout && preCloseoutResult) {
       try {
         closeoutSummary = await cycleCloseoutService.completeMonthlyPostPayrollCloseout(
           userId,
-          payroll,
+          updatedPayroll || payroll,
           receivedDate,
           actualAmt,
           targetWallet
             ? { id: targetWallet.id, name: targetWallet.name, type: targetWallet.type }
             : null,
           preCloseoutResult,
-          triggerSource
+          triggerSource,
+          originalScheduledFor
         );
       } catch (err) {
         console.error('[PayrollService] Post-payroll monthly closeout notice:', err);
