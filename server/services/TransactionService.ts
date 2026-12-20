@@ -1294,7 +1294,9 @@ export class TransactionService {
       userId,
       {
         scheduledFor: payrollDate,
+        confirmedAt: payrollDate,
         amount: String(amount),
+        confirmedAmount: String(amount),
       },
       exec
     );

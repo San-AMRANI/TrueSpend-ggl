@@ -51,19 +51,20 @@ test('bank_and_cash_recover sweeps Bank + Cash to Savings and recovers Cash from
   assert.equal(plan.cashRecoveries[0].destinationCashWalletId, 'w-cash');
   assert.equal(plan.cashRecoveries[0].amountMad, 20);
 
-  // Simulate payday on 2026-11-25 at 14:00:00Z with:
-  //  - Morning coffee (-50 MAD) at 09:30:00Z (MUST stay in closing month!)
-  //  - Pre-deposit sweeps at 13:59:30Z & 13:59:34Z (MUST stay in closing month!)
-  //  - Salary deposit (+10,000 MAD) at 14:00:00Z (starts NEW month!)
-  //  - Cash recovery (+20 MAD Bank -> Cash) at 14:00:02Z (inside NEW month!)
-  //  - Afternoon dinner (-100 MAD) at 20:00:00Z (inside NEW month!)
+  // Simulate payday on 2026-11-25 with clean calendar-day boundaries (matching f3f779db):
+  //  - Pre-payday coffee (-50 MAD) on 2026-11-24T19:30:00Z (MUST stay in closing month!)
+  //  - Pre-deposit sweeps on 2026-11-24T21:59:30Z & 21:59:34Z (MUST stay in closing month!)
+  //  - Salary deposit (+10,000 MAD) on 2026-11-25T14:00:00Z (starts NEW month!)
+  //  - Cash recovery (+20 MAD Bank -> Cash) on 2026-11-25T14:00:02Z (inside NEW month!)
+  //  - Afternoon dinner (-100 MAD) on 2026-11-25T20:00:00Z (inside NEW month!)
   const receivedDate = new Date('2026-11-25T14:00:00.000Z');
-  const morningCoffeeTs = new Date('2026-11-25T09:30:00.000Z');
+  const prevDayCoffeeTs = new Date('2026-11-24T19:30:00.000Z');
   const bankSweepTs = computeClosingSweepTimestamp(receivedDate, 0);
   const cashSweepTs = computeClosingSweepTimestamp(receivedDate, 4);
   const cashRecoverTs = computeCashRecoveryTimestamp(receivedDate, 0);
   const afternoonDinnerTs = new Date('2026-11-25T20:00:00.000Z');
 
+  assert.equal(bankSweepTs.toISOString().slice(0, 10), '2026-11-24', 'sweep must land on the day before payday');
   assert.ok(bankSweepTs.getTime() < receivedDate.getTime(), 'sweep must be strictly before salary deposit');
   assert.ok(cashRecoverTs.getTime() > receivedDate.getTime(), 'recovery must be strictly after salary deposit');
 
@@ -75,12 +76,12 @@ test('bank_and_cash_recover sweeps Bank + Cash to Savings and recovers Cash from
 
   const transactions = [
     {
-      id: 'tx-morning-coffee',
+      id: 'tx-prev-day-coffee',
       type: 'Expense' as const,
       amount: '50',
       walletId: 'w-bank',
       category: '☕ Coffee & Quick Food',
-      createdAt: morningCoffeeTs.toISOString(),
+      createdAt: prevDayCoffeeTs.toISOString(),
     },
     {
       id: 'tx-sweep-bank',
@@ -121,14 +122,14 @@ test('bank_and_cash_recover sweeps Bank + Cash to Savings and recovers Cash from
 
   const liquidWallets = WALLETS.filter((w) => w.id !== 'w-cc');
 
-  // 1) Just before salary arrives (2026-11-25T13:59:50Z): closing cycle includes morning coffee & 470 MAD swept!
+  // 1) Just before midnight closing Nov 24 (2026-11-24T23:55Z): closing cycle includes coffee & 470 MAD swept!
   const closingState = computeFinancialState({
     transactions: transactions.slice(0, 3) as any,
     payrolls: payrolls as any,
     debts: [],
     budgets: [],
     wallets: liquidWallets as any,
-    now: new Date('2026-11-25T13:59:50.000Z'),
+    now: new Date('2026-11-24T23:55:00.000Z'),
   });
   assert.equal(closingState.walletBalances['w-bank'], 0);
   assert.equal(closingState.walletBalances['w-cash'], 0);
@@ -141,7 +142,7 @@ test('bank_and_cash_recover sweeps Bank + Cash to Savings and recovers Cash from
   //    - Main Bank holds 9,980 MAD
   //    - Savings Reserve holds 3,470 MAD
   //    - Safe-to-Spend is EXACTLY 10,000 MAD
-  //    - Morning coffee & closing sweeps are NOT counted in new cycle!
+  //    - Previous day's coffee & closing sweeps are NOT counted in new cycle!
   const incomingState = computeFinancialState({
     transactions: transactions as any,
     payrolls: payrolls as any,

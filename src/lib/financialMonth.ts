@@ -1,9 +1,10 @@
 /**
- * Financial periods are defined by consecutive calendar payrolls.
- * - Confirmed/matched payrolls with a `confirmedAt` timestamp establish an exact
- *   timestamp boundary so same-day pre-salary expenses stay in the closing month
- *   while salary and post-salary expenses belong to the new month.
- * - Expected payrolls establish a start-of-day boundary on `scheduledFor`.
+ * Financial periods are defined by consecutive calendar payrolls (matching f3f779db):
+ * - A period starts at start-of-day on one payroll date (`scheduledFor`) and ends at
+ *   23:59:59.999 on the day strictly BEFORE the next payroll date.
+ * - This keeps every payday transaction (including date-picker T12:00:00Z entries)
+ *   cleanly inside the new salary cycle and ensures pre-deposit closeout sweeps
+ *   (dated the evening before payday) stay cleanly inside the closing cycle.
  * - If a past/active payroll exists with no future payroll configured yet, an
  *   open projected period (`isProjectedEnd: true`) is synthesized so live KPIs,
  *   daily allowance, and forecasts remain healthy until the user schedules the
@@ -44,19 +45,19 @@ const startOfDay = (value: string | Date) => {
   return new Date(date.getFullYear(), date.getMonth(), date.getDate(), 0, 0, 0, 0);
 };
 
+const endOfPreviousDay = (value: string | Date) => {
+  const date = startOfDay(value);
+  date.setMilliseconds(-1);
+  return date;
+};
+
 /**
- * Returns the exact boundary timestamp for a payroll:
- * - Confirmed/matched payroll with valid `confirmedAt` -> exact `confirmedAt` timestamp.
- * - Otherwise -> local start of day on `scheduledFor`.
+ * Returns the canonical calendar-day start boundary for a payroll (`startOfDay(scheduledFor)`).
+ * Using clean day boundaries (instead of midday `confirmedAt`) ensures manual date-picker
+ * expenses logged on payday (T12:00:00Z) stay in the new salary cycle rather than leaking
+ * backwards into the closing period.
  */
 export function effectivePayrollBoundary(payroll: PayrollLike): Date {
-  const isConfirmed = payroll.status === 'confirmed' || payroll.status === 'matched';
-  if (isConfirmed && payroll.confirmedAt) {
-    const confirmed = asDate(payroll.confirmedAt);
-    if (!Number.isNaN(confirmed.getTime())) {
-      return confirmed;
-    }
-  }
   return startOfDay(payroll.scheduledFor);
 }
 
@@ -104,7 +105,7 @@ export function getFinancialPeriods(
       startPayroll,
       endPayroll,
       start: startBoundary,
-      end: new Date(endBoundary.getTime() - 1),
+      end: endOfPreviousDay(endPayroll.scheduledFor),
       year: endPayrollDate.getFullYear(),
       month: endPayrollDate.getMonth() + 1,
       isProjectedEnd: false,
@@ -135,7 +136,7 @@ export function getFinancialPeriods(
           startPayroll: lastPayroll,
           endPayroll: projectedEndPayroll,
           start: lastBoundary,
-          end: new Date(projectedBoundary.getTime() - 1),
+          end: endOfPreviousDay(projectedEndDate),
           year: projectedEndDate.getFullYear(),
           month: projectedEndDate.getMonth() + 1,
           isProjectedEnd: true,
@@ -268,4 +269,131 @@ export function financialPeriodLabel(period: FinancialPeriod): string {
 /** All complete configured financial periods, newest first. */
 export function getFinancialMonthsFromTransactions(_transactions: { createdAt: string }[], payrolls: PayrollLike[]): FinancialPeriod[] {
   return getFinancialPeriods(payrolls).slice().reverse();
+}
+
+/**
+ * Exact timestamp membership check for any FinancialPeriod or FinancialMonthBounds.
+ * Always use this instead of inclusive YYYY-MM-DD string comparisons so payday
+ * boundary transactions are never counted in two adjacent periods.
+ */
+export function isInPeriodBounds(
+  value: Date | string | number,
+  bounds: FinancialMonthBounds
+): boolean {
+  const ms = typeof value === 'number' ? value : asDate(value).getTime();
+  if (Number.isNaN(ms)) return false;
+  return ms >= bounds.start.getTime() && ms <= bounds.end.getTime();
+}
+
+export interface PayrollBoundaryIssue {
+  code: 'same_day_collision' | 'duplicate_month' | 'boundary_inversion';
+  payrollId: string;
+  conflictingPayrollId: string;
+  message: string;
+}
+
+const utcDayKey = (value: Date | string): string => {
+  const d = asDate(value);
+  return Number.isNaN(d.getTime()) ? '' : d.toISOString().slice(0, 10);
+};
+
+const utcMonthKey = (value: Date | string): string => {
+  const d = asDate(value);
+  if (Number.isNaN(d.getTime())) return '';
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+};
+
+/**
+ * Validates that a candidate payroll date/timestamp will not collide on the same
+ * calendar day or calendar month with any existing payroll or invert boundary ordering.
+ */
+export function checkPayrollDateBoundaryConflict(
+  candidateDate: Date | string,
+  payrolls: PayrollLike[],
+  excludePayrollId?: string
+): PayrollBoundaryIssue | null {
+  const candidate = asDate(candidateDate);
+  if (Number.isNaN(candidate.getTime())) return null;
+
+  const candidateDay = utcDayKey(candidate);
+  const candidateMonth = utcMonthKey(candidate);
+  const candidateMs = candidate.getTime();
+
+  for (const other of payrolls) {
+    if (excludePayrollId && other.id === excludePayrollId) continue;
+    const otherBoundary = effectivePayrollBoundary(other);
+    if (Number.isNaN(otherBoundary.getTime())) continue;
+
+    const otherDay = utcDayKey(otherBoundary);
+    const otherMonth = utcMonthKey(other.scheduledFor);
+
+    if (otherDay === candidateDay) {
+      return {
+        code: 'same_day_collision',
+        payrollId: excludePayrollId || 'candidate',
+        conflictingPayrollId: other.id,
+        message: `Another payroll already lands on ${otherDay}. Choose a different date so financial periods stay cleanly separated.`,
+      };
+    }
+
+    if (otherMonth === candidateMonth) {
+      return {
+        code: 'duplicate_month',
+        payrollId: excludePayrollId || 'candidate',
+        conflictingPayrollId: other.id,
+        message: `Calendar month ${candidateMonth} already has a payroll on ${otherDay}. Edit or confirm that payroll instead of creating a second boundary.`,
+      };
+    }
+
+    // Prevent confirming a payroll too close (within 1 hour) of an existing boundary timestamp
+    if (Math.abs(candidateMs - otherBoundary.getTime()) < 60 * 60 * 1000) {
+      return {
+        code: 'boundary_inversion',
+        payrollId: excludePayrollId || 'candidate',
+        conflictingPayrollId: other.id,
+        message: `This salary timestamp is too close to the payroll on ${otherDay}. Pick a date strictly separated from adjacent paydays.`,
+      };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Scans all payrolls for duplicate-month, same-day, or timestamp-inverted boundaries.
+ */
+export function validatePayrollBoundaries(payrolls: PayrollLike[]): PayrollBoundaryIssue[] {
+  const issues: PayrollBoundaryIssue[] = [];
+  const valid = payrolls.filter((p) => !Number.isNaN(effectivePayrollBoundary(p).getTime()));
+
+  for (let i = 0; i < valid.length; i += 1) {
+    for (let j = i + 1; j < valid.length; j += 1) {
+      const a = valid[i];
+      const b = valid[j];
+      const aBoundary = effectivePayrollBoundary(a);
+      const bBoundary = effectivePayrollBoundary(b);
+      const aDay = utcDayKey(aBoundary);
+      const bDay = utcDayKey(bBoundary);
+      const aMonth = utcMonthKey(a.scheduledFor);
+      const bMonth = utcMonthKey(b.scheduledFor);
+
+      if (aDay === bDay) {
+        issues.push({
+          code: 'same_day_collision',
+          payrollId: a.id,
+          conflictingPayrollId: b.id,
+          message: `Two payrolls share the same boundary date (${aDay}), which can collapse a financial period.`,
+        });
+      } else if (aMonth === bMonth) {
+        issues.push({
+          code: 'duplicate_month',
+          payrollId: a.id,
+          conflictingPayrollId: b.id,
+          message: `Multiple payrolls exist in ${aMonth} (${aDay} and ${bDay}).`,
+        });
+      }
+    }
+  }
+
+  return issues;
 }

@@ -147,44 +147,77 @@ export function generateFinancialPeriodsLedger(
   transactions: Transaction[],
   payrolls: (Payroll | PayrollLike)[],
   currentTotalLiquidity: number,
-  wallets: Wallet[] = []
+  wallets: Wallet[] = [],
+  now: Date = new Date()
 ): FinancialPeriodLedgerEntry[] {
   const periods = getFinancialPeriods(payrolls);
   if (periods.length === 0) return [];
 
-  const cashFlowDays = generateHistoricalCashFlow(transactions, currentTotalLiquidity);
-  // Ascending chronological order of cash flow days
-  const daysAsc = cashFlowDays.slice().reverse();
-  const todayStr = format(new Date(), 'yyyy-MM-dd');
-
-  const getBalanceBeforeDate = (dateStr: string): number => {
-    // Find first transaction day on or after dateStr; its openingBalance is the exact balance before dateStr
-    const firstOnOrAfter = daysAsc.find((d) => d.date >= dateStr);
-    if (firstOnOrAfter) return firstOnOrAfter.openingBalance;
-    // If all transactions are before dateStr, return the latest closing balance
-    return daysAsc.length > 0 ? daysAsc[daysAsc.length - 1].closingBalance : currentTotalLiquidity;
+  const getTxNetChange = (t: Transaction): number => {
+    const amt = parseFloat(t.amount) || 0;
+    if (t.type === 'Income') return amt;
+    if (t.type === 'Expense' || t.type === 'Debt Repayment') return -amt;
+    return 0;
   };
 
-  const getBalanceAtEndOfDate = (dateStr: string): number => {
-    // Find the latest transaction day on or before dateStr; its closingBalance is the exact balance at the end of dateStr
-    for (let i = daysAsc.length - 1; i >= 0; i--) {
-      if (daysAsc[i].date <= dateStr) {
-        return daysAsc[i].closingBalance;
-      }
+  // Timestamp-exact transaction index (mirrors generateHistoricalCashFlow's netChange convention)
+  const timedTxs: Array<{ ts: number; netChange: number; tx: Transaction }> = [];
+  for (const tx of transactions) {
+    const ts = new Date(tx.createdAt).getTime();
+    if (Number.isNaN(ts)) continue;
+    timedTxs.push({ ts, netChange: getTxNetChange(tx), tx });
+  }
+  timedTxs.sort((a, b) => a.ts - b.ts);
+
+  // Suffix sum: suffixNet[i] = total netChange of all transactions at indices >= i
+  const suffixNet = new Array<number>(timedTxs.length + 1).fill(0);
+  for (let i = timedTxs.length - 1; i >= 0; i--) {
+    suffixNet[i] = suffixNet[i + 1] + timedTxs[i].netChange;
+  }
+
+  // First index where timedTxs[i].ts >= targetMs
+  const lowerBound = (targetMs: number): number => {
+    let lo = 0;
+    let hi = timedTxs.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (timedTxs[mid].ts < targetMs) lo = mid + 1;
+      else hi = mid;
     }
-    return daysAsc.length > 0 ? daysAsc[0].openingBalance : currentTotalLiquidity;
+    return lo;
   };
+
+  // First index where timedTxs[i].ts > targetMs
+  const upperBound = (targetMs: number): number => {
+    let lo = 0;
+    let hi = timedTxs.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (timedTxs[mid].ts <= targetMs) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  };
+
+  const getBalanceBeforeTimestamp = (startMs: number): number =>
+    currentTotalLiquidity - suffixNet[lowerBound(startMs)];
+
+  const getBalanceAtOrBeforeTimestamp = (endMs: number): number =>
+    currentTotalLiquidity - suffixNet[upperBound(endMs)];
+
+  const nowMs = now.getTime();
 
   return periods.map((p) => {
+    const startMs = p.start.getTime();
+    const endMs = p.end.getTime();
     const startStr = format(p.start, 'yyyy-MM-dd');
     const endStr = format(p.end, 'yyyy-MM-dd');
-    const isCurrent = todayStr >= startStr && todayStr <= endStr;
-    const isFuture = startStr > todayStr;
+    const isCurrent = nowMs >= startMs && nowMs <= endMs;
+    const isFuture = startMs > nowMs;
 
-    const periodTxs = transactions.filter((t) => {
-      const d = toDateStr(t.createdAt);
-      return d >= startStr && d <= endStr;
-    });
+    const firstIdx = lowerBound(startMs);
+    const afterIdx = upperBound(endMs);
+    const periodTxs = timedTxs.slice(firstIdx, afterIdx).map((item) => item.tx);
 
     let salaryIncome = 0;
     let otherIncome = 0;
@@ -268,16 +301,11 @@ export function generateFinancialPeriodsLedger(
       otherIncome = Math.max(0, totalIncome - salaryIncome);
     }
 
-    const openingLiquidity = isFuture
-      ? currentTotalLiquidity
-      : Math.round(getBalanceBeforeDate(startStr) * 100) / 100;
-
-    const effectiveEndStr = isCurrent ? todayStr : endStr;
-    const closingLiquidity = isFuture
-      ? currentTotalLiquidity
-      : isCurrent
-      ? Math.round(currentTotalLiquidity * 100) / 100
-      : Math.round(getBalanceAtEndOfDate(effectiveEndStr) * 100) / 100;
+    // Timestamp-exact balances guarantee:
+    //   openingLiquidity + netCashflowSaved === closingLiquidity
+    //   and period[i].closingLiquidity === period[i+1].openingLiquidity
+    const openingLiquidity = Math.round(getBalanceBeforeTimestamp(startMs) * 100) / 100;
+    const closingLiquidity = Math.round(getBalanceAtOrBeforeTimestamp(endMs) * 100) / 100;
 
     // Physical wallet cashflow change includes physical reimbursement inflows vs gross outflow
     const netCashflowSaved = Math.round((totalIncome + reimbursementInflow - grossOutflow) * 100) / 100;
@@ -319,5 +347,49 @@ export function generateFinancialPeriodsLedger(
       transactionCount: periodTxs.length,
     };
   });
+}
+
+export interface PeriodsLedgerIntegrityReport {
+  isHealthy: boolean;
+  activeCount: number;
+  chainBreaks: Array<{ fromLabel: string; toLabel: string; diff: number }>;
+  reconciliationMismatches: Array<{ label: string; diff: number }>;
+}
+
+/**
+ * Runtime integrity check guaranteeing:
+ *  - At most 1 period is marked Active (`isCurrent`).
+ *  - Every period satisfies `openingLiquidity + netCashflowSaved === closingLiquidity`.
+ *  - Every adjacent pair satisfies `prev.closingLiquidity === next.openingLiquidity`.
+ */
+export function verifyPeriodsLedgerIntegrity(
+  ledger: FinancialPeriodLedgerEntry[],
+  tolerance = 0.02
+): PeriodsLedgerIntegrityReport {
+  const activeCount = ledger.filter((p) => p.isCurrent).length;
+  const chainBreaks: PeriodsLedgerIntegrityReport['chainBreaks'] = [];
+  const reconciliationMismatches: PeriodsLedgerIntegrityReport['reconciliationMismatches'] = [];
+
+  for (let i = 0; i < ledger.length; i++) {
+    const p = ledger[i];
+    const diff = Math.round((p.openingLiquidity + p.netCashflowSaved - p.closingLiquidity) * 100) / 100;
+    if (Math.abs(diff) > tolerance) {
+      reconciliationMismatches.push({ label: p.label, diff });
+    }
+    if (i < ledger.length - 1) {
+      const next = ledger[i + 1];
+      const chainDiff = Math.round((p.closingLiquidity - next.openingLiquidity) * 100) / 100;
+      if (Math.abs(chainDiff) > tolerance) {
+        chainBreaks.push({ fromLabel: p.label, toLabel: next.label, diff: chainDiff });
+      }
+    }
+  }
+
+  return {
+    isHealthy: activeCount <= 1 && chainBreaks.length === 0 && reconciliationMismatches.length === 0,
+    activeCount,
+    chainBreaks,
+    reconciliationMismatches,
+  };
 }
 

@@ -48,11 +48,11 @@ export class CycleRetrospectiveService {
     const periods = getFinancialPeriods(payrolls);
 
     const now = new Date();
-    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const nowMs = now.getTime();
 
     if (periods.length >= 1) {
-      return periods.map((p, idx) => {
-        const isCurrent = today >= p.start && today <= p.end;
+      return periods.map((p) => {
+        const isCurrent = nowMs >= p.start.getTime() && nowMs <= p.end.getTime();
         const startStr = p.start.toISOString().split('T')[0];
         const endStr = p.end.toISOString().split('T')[0];
         const label = `${p.start.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} – ${p.end.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}`;
@@ -168,8 +168,18 @@ export class CycleRetrospectiveService {
       walletService.getWallets(userId),
     ]);
 
-    const cycleStart = new Date(selectedCycle.startDate + 'T00:00:00.000Z');
-    const cycleEnd = new Date(selectedCycle.endDate + 'T23:59:59.999Z');
+    const exactPeriods = getFinancialPeriods(payrolls);
+    const resolveCycleBounds = (cycle: CyclePeriodSummary): { start: Date; end: Date } => {
+      const exact = exactPeriods.find((p) => `cycle-${p.year}-${p.month}` === cycle.id);
+      if (exact) return { start: exact.start, end: exact.end };
+      return {
+        start: new Date(cycle.startDate + 'T00:00:00.000Z'),
+        end: new Date(cycle.endDate + 'T23:59:59.999Z'),
+      };
+    };
+
+    const { start: cycleStart, end: cycleEnd } = resolveCycleBounds(selectedCycle);
+    const cycleStartDay = new Date(selectedCycle.startDate + 'T00:00:00.000Z');
     const cycleEndMidnight = new Date(selectedCycle.endDate + 'T00:00:00.000Z');
     const now = new Date();
     const todayMidnightUtc = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
@@ -177,23 +187,25 @@ export class CycleRetrospectiveService {
     // Exact inclusive calendar day count between startDate and endDate (e.g. Oct 25 to Nov 24 = 31 days)
     const totalDays = Math.max(
       1,
-      Math.round((cycleEndMidnight.getTime() - cycleStart.getTime()) / (1000 * 60 * 60 * 24)) + 1
+      Math.round((cycleEndMidnight.getTime() - cycleStartDay.getTime()) / (1000 * 60 * 60 * 24)) + 1
     );
     const elapsedDays = selectedCycle.isCurrent
       ? Math.max(
           1,
           Math.min(
             totalDays,
-            Math.round((todayMidnightUtc.getTime() - cycleStart.getTime()) / (1000 * 60 * 60 * 24)) + 1
+            Math.round((todayMidnightUtc.getTime() - cycleStartDay.getTime()) / (1000 * 60 * 60 * 24)) + 1
           )
         )
       : totalDays;
     const daysRemaining = Math.max(0, totalDays - elapsedDays);
 
-    // Filter transactions for this cycle
+    // Filter transactions for this cycle using exact payroll boundary timestamps
+    const cycleStartMs = cycleStart.getTime();
+    const cycleEndMs = cycleEnd.getTime();
     const cycleTransactions = allTx.filter((tx) => {
-      const d = new Date(tx.createdAt);
-      return d >= cycleStart && d <= cycleEnd;
+      const txMs = new Date(tx.createdAt).getTime();
+      return !Number.isNaN(txMs) && txMs >= cycleStartMs && txMs <= cycleEndMs;
     });
 
     // Inflows, Outflows, Investments, Debts
@@ -283,7 +295,7 @@ export class CycleRetrospectiveService {
     let daysOverAllowanceCount = 0;
 
     for (let dayIdx = 0; dayIdx < elapsedDays; dayIdx++) {
-      const dayDate = new Date(cycleStart.getTime() + dayIdx * 24 * 60 * 60 * 1000);
+      const dayDate = new Date(cycleStartDay.getTime() + dayIdx * 24 * 60 * 60 * 1000);
       const dayDateStr = dayDate.toISOString().split('T')[0];
       const spent = dailySpendMap.get(dayDateStr) || 0;
       runningCumulative += spent;
@@ -523,12 +535,13 @@ export class CycleRetrospectiveService {
     const currentIndex = availableCycles.findIndex((c) => c.id === selectedCycle.id);
     if (currentIndex >= 0 && currentIndex < availableCycles.length - 1) {
       const prevCycle = availableCycles[currentIndex + 1];
-      const prevStart = new Date(prevCycle.startDate + 'T00:00:00.000Z');
-      const prevEnd = new Date(prevCycle.endDate + 'T23:59:59.999Z');
+      const { start: prevStart, end: prevEnd } = resolveCycleBounds(prevCycle);
+      const prevStartMs = prevStart.getTime();
+      const prevEndMs = prevEnd.getTime();
 
       const prevTx = allTx.filter((t) => {
-        const d = new Date(t.createdAt);
-        return d >= prevStart && d <= prevEnd;
+        const txMs = new Date(t.createdAt).getTime();
+        return !Number.isNaN(txMs) && txMs >= prevStartMs && txMs <= prevEndMs;
       });
 
       const prevPayroll = payrolls.find((p) => {

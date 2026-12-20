@@ -14,6 +14,10 @@ import {
   isVariableSubscription,
   getSubscriptionProjectionDatesForMonth,
 } from '../../lib/subscriptionCycles';
+import {
+  checkPayrollDateBoundaryConflict,
+  validatePayrollBoundaries,
+} from '../../lib/financialMonth';
 
 type EventKind = 'income' | 'expense' | 'transfer' | 'debt' | 'payroll' | 'goal' | 'subscription' | 'dca' | 'investment' | 'occurrence';
 type CalendarEvent = {
@@ -298,6 +302,15 @@ export const FinancialCalendarTab: React.FC<FinancialCalendarTabProps> = ({
   const generatedTransaction = selectedPayroll ? transactions.find((transaction) => transaction.payrollId === selectedPayroll.id) : undefined;
   const resolvedPayrollWalletId = generatedTransaction?.walletId || selectedPayroll?.walletId || preferredPayrollWalletId;
   const resolvedPayrollWallet = wallets.find((w) => w.id === resolvedPayrollWalletId) || null;
+  const confirmBoundaryConflict = useMemo(() => {
+    if (!selectedPayroll || generatedTransaction || selectedPayroll.status === 'confirmed' || selectedPayroll.status === 'matched') {
+      return null;
+    }
+    const effectiveDate = confirmedPayrollDate || selectedDate;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(effectiveDate)) return null;
+    return checkPayrollDateBoundaryConflict(`${effectiveDate}T12:00:00.000Z`, payrolls, selectedPayroll.id);
+  }, [selectedPayroll, generatedTransaction, confirmedPayrollDate, selectedDate, payrolls]);
+  const existingBoundaryIssues = useMemo(() => validatePayrollBoundaries(payrolls), [payrolls]);
 
   useEffect(() => {
     if (selectedPayroll) {
@@ -870,14 +883,28 @@ export const FinancialCalendarTab: React.FC<FinancialCalendarTabProps> = ({
                                   {closeoutPreview.projectedDepositWalletBalanceMad.toFixed(0)} MAD
                                 </span>
                               </div>
+                              <p className="text-[10px] text-gray-500 dark:text-gray-400">
+                                Cycle cutoff: end-of-cycle sweep posts on the evening before payday; salary and all payday expenses open the new cycle.
+                              </p>
                             </div>
                           )}
                         </div>
 
+                        {(confirmBoundaryConflict || existingBoundaryIssues.length > 0) && (
+                          <div
+                            data-testid="payroll-boundary-warning"
+                            className="rounded-lg border border-rose-200 dark:border-rose-900/60 bg-rose-50/80 dark:bg-rose-950/30 px-2.5 py-2 text-[11px] text-rose-800 dark:text-rose-200"
+                          >
+                            {confirmBoundaryConflict
+                              ? confirmBoundaryConflict.message
+                              : existingBoundaryIssues[0].message}
+                          </div>
+                        )}
+
                         <Button
                           data-testid="confirm-salary-receipt-btn"
                           className="w-full bg-emerald-600 hover:bg-emerald-700 text-white"
-                          disabled={saving}
+                          disabled={saving || Boolean(confirmBoundaryConflict)}
                           onClick={async () => {
                             setSaving(true);
                             try {

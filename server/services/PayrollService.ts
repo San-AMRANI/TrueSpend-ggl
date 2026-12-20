@@ -7,6 +7,7 @@ import { walletService } from './WalletService.js';
 import { coreAuditService } from './CoreAuditService.js';
 import { cycleCloseoutService } from './CycleCloseoutService.js';
 import { isReimbursementIncome } from '../../src/lib/finance.js';
+import { checkPayrollDateBoundaryConflict } from '../../src/lib/financialMonth.js';
 
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
 const autoPayrollLocks = new Map<string, Promise<number>>();
@@ -88,6 +89,12 @@ export class PayrollService {
     const existingForMonth = await payrollRepository.findForMonth(userId, start, end);
     if (existingForMonth) throw new Error('This calendar month already has a payroll. Edit the existing entry in Transactions after it is posted.');
 
+    const allUserPayrolls = await payrollRepository.findAllByUserId(userId);
+    const boundaryConflict = checkPayrollDateBoundaryConflict(scheduledFor, allUserPayrolls as any);
+    if (boundaryConflict) {
+      throw new Error(boundaryConflict.message);
+    }
+
     const targetWallet = await this.resolveTargetWallet(userId, dto.walletId);
 
     const created = await payrollRepository.create({
@@ -131,6 +138,15 @@ export class PayrollService {
       const existingForMonth = await payrollRepository.findForMonth(userId, start, end, payrollId);
       if (existingForMonth) {
         throw new Error('This calendar month already has a different payroll.');
+      }
+      const allUserPayrolls = await payrollRepository.findAllByUserId(userId);
+      const boundaryConflict = checkPayrollDateBoundaryConflict(
+        scheduledFor,
+        allUserPayrolls as any,
+        payrollId
+      );
+      if (boundaryConflict) {
+        throw new Error(boundaryConflict.message);
       }
       updates.scheduledFor = scheduledFor;
     }
@@ -292,14 +308,27 @@ export class PayrollService {
 
     for (const payroll of userPayrolls) {
       const existingTx = await transactionRepository.findByPayrollId(payroll.id);
-      if (existingTx && (payroll as any).status === 'expected') {
+      if (!existingTx) continue;
+      const txCreatedAt = existingTx.createdAt ? new Date(existingTx.createdAt) : null;
+      const existingConfirmedAt = (payroll as any).confirmedAt ? new Date((payroll as any).confirmedAt) : null;
+      const existingScheduledFor = payroll.scheduledFor ? new Date(payroll.scheduledFor) : null;
+      const timestampDrifted =
+        Boolean(txCreatedAt && !Number.isNaN(txCreatedAt.getTime())) &&
+        (!existingConfirmedAt ||
+          Math.abs(existingConfirmedAt.getTime() - txCreatedAt!.getTime()) > 1000 ||
+          !existingScheduledFor ||
+          Math.abs(existingScheduledFor.getTime() - txCreatedAt!.getTime()) > 1000);
+
+      if ((payroll as any).status === 'expected' || timestampDrifted) {
+        const anchorDate = txCreatedAt && !Number.isNaN(txCreatedAt.getTime()) ? txCreatedAt : new Date();
         await db
           .update(payrolls)
           .set({
-            status: 'confirmed',
+            status: (payroll as any).status === 'matched' ? 'matched' : 'confirmed',
             walletId: (payroll as any).walletId || existingTx.walletId || null,
+            scheduledFor: anchorDate,
             confirmedAmount: String(existingTx.amount),
-            confirmedAt: existingTx.createdAt || new Date(),
+            confirmedAt: anchorDate,
             varianceAmount: String(
               (Number(existingTx.amount || 0) - Number(payroll.amount || 0)).toFixed(2)
             ),
@@ -359,13 +388,25 @@ export class PayrollService {
     const variance = Number((actualAmt - expectedAmt).toFixed(2));
     const now = new Date();
     const todayUtcStr = now.toISOString().slice(0, 10);
-    // When confirming today, use actual current timestamp so morning pre-salary expenses
-    // remain in the closing financial month while salary and afternoon spend start the new month.
+    // Record exact confirmation timestamp when confirming today (or noon UTC for a chosen date).
+    // Financial period boundaries remain clean calendar days (`startOfDay` on payday through
+    // `endOfPreviousDay` before next payday) matching commit f3f779db.
     const receivedDate =
       !dto.confirmedDate || dto.confirmedDate === todayUtcStr
         ? now
         : asCalendarDate(dto.confirmedDate);
     const receivedDateStr = receivedDate.toISOString().slice(0, 10);
+    // Boundary protection: prevent confirming a salary on a date/month that collides with another payroll
+    const allUserPayrolls = await payrollRepository.findAllByUserId(userId);
+    const boundaryConflict = checkPayrollDateBoundaryConflict(
+      receivedDate,
+      allUserPayrolls as any,
+      payroll.id
+    );
+    if (boundaryConflict) {
+      throw new Error(boundaryConflict.message);
+    }
+
     const plannedDayMs = new Date(`${originalPlannedDateStr}T12:00:00.000Z`).getTime();
     const receivedDayMs = new Date(`${receivedDateStr}T12:00:00.000Z`).getTime();
     const daysShifted = Math.round((receivedDayMs - plannedDayMs) / 86_400_000);

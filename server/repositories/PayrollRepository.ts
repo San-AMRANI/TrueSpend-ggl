@@ -65,7 +65,14 @@ export class PayrollRepository {
   async update(
     id: string,
     userId: string,
-    data: Partial<{ scheduledFor: Date; amount: string; walletId: string | null }>,
+    data: Partial<{
+      scheduledFor: Date;
+      amount: string;
+      walletId: string | null;
+      confirmedAt: Date | null;
+      confirmedAmount: string | null;
+      varianceAmount: string | null;
+    }>,
     exec: DbExecutor = db
   ) {
     await this.ensureSchema();

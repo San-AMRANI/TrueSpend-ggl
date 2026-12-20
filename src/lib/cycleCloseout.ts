@@ -178,15 +178,24 @@ const toIsoDateDay = (value: Date | string | null | undefined): string | null =>
 };
 
 /**
- * Returns a timestamp strictly BEFORE `receivedDate` (same calendar day, right before
- * the salary deposit lands) so:
- *  - Pre-salary expenses on payday stay in the closing financial month.
- *  - Pre-deposit sweeps land right after those morning expenses and strictly inside the closing month.
- *  - Salary deposit at `receivedDate` starts the new financial month cleanly.
+ * Returns a timestamp strictly on the day BEFORE `receivedDate` (21:59:30Z–21:59:58Z)
+ * so pre-deposit closeout sweeps belong cleanly to the closing financial period
+ * under calendar-day period boundaries across UTC, Morocco (UTC+1), and Americas timezones.
  */
 export function computeClosingSweepTimestamp(receivedDate: Date, offsetSeconds = 0): Date {
-  const secondsBefore = Math.max(2, 30 - Math.max(0, Math.min(28, offsetSeconds)));
-  return new Date(receivedDate.getTime() - secondsBefore * 1000);
+  const prevDayEndUtc = new Date(
+    Date.UTC(
+      receivedDate.getUTCFullYear(),
+      receivedDate.getUTCMonth(),
+      receivedDate.getUTCDate() - 1,
+      21,
+      59,
+      30,
+      0
+    )
+  );
+  const clampedOffset = Math.max(0, Math.min(28, offsetSeconds));
+  return new Date(prevDayEndUtc.getTime() + clampedOffset * 1000);
 }
 
 /**

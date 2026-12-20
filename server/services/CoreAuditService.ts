@@ -2034,12 +2034,27 @@ export class CoreAuditService {
             .where(eq(debts.id, debt.id));
         }
       } else if (isFull && occ.sourceType === 'payroll') {
+        let effectiveConfirmedAt = new Date(`${actualDate}T12:00:00.000Z`);
+        if (txId) {
+          const [linkedTx] = await txDb
+            .select({ createdAt: transactions.createdAt })
+            .from(transactions)
+            .where(and(eq(transactions.id, txId), eq(transactions.userId, userId)))
+            .limit(1);
+          if (linkedTx?.createdAt) {
+            const txDt = new Date(linkedTx.createdAt);
+            if (!Number.isNaN(txDt.getTime())) {
+              effectiveConfirmedAt = txDt;
+            }
+          }
+        }
         await txDb
           .update(payrolls)
           .set({
             status: 'confirmed',
+            scheduledFor: effectiveConfirmedAt,
             confirmedAmount: String(cumulativePaid),
-            confirmedAt: new Date(`${actualDate}T12:00:00.000Z`),
+            confirmedAt: effectiveConfirmedAt,
             varianceAmount: String(variance),
             ...(dto.walletId ? { walletId: dto.walletId } : {}),
           })
