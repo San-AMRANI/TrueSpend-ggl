@@ -50,37 +50,37 @@ function makeTx(
   };
 }
 
-test('generateFinancialPeriodsLedger does not double-count payday salaries or boundary-day expenses', () => {
+test('generateFinancialPeriodsLedger matches f3f779db clean calendar-day boundaries without leaking payday bills backward', () => {
   const payrolls: Payroll[] = [
-    makePayroll('p-oct', '2026-10-23T14:30:00.000Z', '17519.88', 'confirmed', '2026-10-23T14:30:00.000Z'),
-    makePayroll('p-nov', '2026-11-25T15:10:00.000Z', '17519.88', 'confirmed', '2026-11-25T15:10:00.000Z'),
-    makePayroll('p-dec', '2026-12-19T13:05:00.000Z', '17519.88', 'confirmed', '2026-12-19T13:05:00.000Z'),
+    makePayroll('p-oct', '2026-10-23T14:30:00.000Z', '17519.88', 'confirmed', '2026-10-23T18:30:00.000Z'),
+    makePayroll('p-nov', '2026-11-25T15:10:00.000Z', '17519.88', 'confirmed', '2026-11-25T19:10:00.000Z'),
+    makePayroll('p-dec', '2026-12-19T13:05:00.000Z', '17519.88', 'confirmed', '2026-12-19T17:05:00.000Z'),
     makePayroll('p-jan', '2027-01-23T00:00:00.000Z', '17519.88', 'expected', null),
   ];
 
   const transactions: Transaction[] = [
     // Opening prior-cycle balance builder
     makeTx('tx-seed', '2026-10-20T09:00:00.000Z', 'Income', '2800.00', '📥 Income'),
-    // Morning expense on Oct 23 BEFORE Oct salary -> belongs BEFORE p-oct
-    makeTx('tx-oct-pre', '2026-10-23T10:00:00.000Z', 'Expense', '139.32', '☕ Coffee & Quick Food'),
-    // Oct 23 salary + post-salary spend
+    // Day before Oct payday -> belongs BEFORE p-oct
+    makeTx('tx-oct-prev', '2026-10-22T18:00:00.000Z', 'Expense', '139.32', '☕ Coffee & Quick Food'),
+    // Oct 23 salary + manual T12:00:00Z payday bill -> BOTH belong to Oct 23 – Nov 24
     makeTx('tx-oct-sal', '2026-10-23T14:30:00.000Z', 'Income', '17519.88', '📥 Income', { payrollId: 'p-oct' }),
     makeTx('tx-oct-exp', '2026-11-10T12:00:00.000Z', 'Expense', '5000.00', '🏠 Housing & Rent'),
-    // Morning expense on Nov 25 BEFORE Nov salary -> belongs to Oct 23 – Nov 25
-    makeTx('tx-nov-pre', '2026-11-25T09:30:00.000Z', 'Expense', '1443.82', '🛒 Groceries'),
-    // Nov 25 salary + post-salary same-day expense -> belongs to Nov 25 – Dec 19
+    // Day before Nov payday -> belongs to Oct 23 – Nov 24
+    makeTx('tx-nov-prev', '2026-11-24T20:00:00.000Z', 'Expense', '1443.82', '🛒 Groceries'),
+    // Nov 25 manual T12:00:00Z bill (even before confirmedAt 19:10Z!) + Nov 25 salary -> BOTH belong to Nov 25 – Dec 18
+    makeTx('tx-nov-bill-noon', '2026-11-25T12:00:00.000Z', 'Expense', '1380.00', '🏠 Housing & Rent'),
     makeTx('tx-nov-sal', '2026-11-25T15:10:00.000Z', 'Income', '17519.88', '📥 Income', { payrollId: 'p-nov' }),
     makeTx('tx-nov-post', '2026-11-25T18:45:00.000Z', 'Expense', '1489.00', '🍔 Dining & Takeaway'),
     makeTx('tx-nov-exp', '2026-12-05T11:00:00.000Z', 'Expense', '5863.16', '🛒 Groceries'),
-    // Morning expense on Dec 19 BEFORE Dec salary -> belongs to Nov 25 – Dec 19
-    makeTx('tx-dec-pre', '2026-12-19T08:15:00.000Z', 'Expense', '12.33', '☕ Coffee & Quick Food'),
-    // Dec 19 salary + post-salary active-period expenses -> belongs to Dec 19 – Jan 23
+    // Day before Dec payday -> belongs to Nov 25 – Dec 18
+    makeTx('tx-dec-prev', '2026-12-18T19:15:00.000Z', 'Expense', '12.33', '☕ Coffee & Quick Food'),
+    // Dec 19 salary + payday expenses -> ALL belong to Dec 19 – Jan 22
     makeTx('tx-dec-sal', '2026-12-19T13:05:00.000Z', 'Income', '17519.88', '📥 Income', { payrollId: 'p-dec' }),
     makeTx('tx-dec-exp1', '2026-12-19T15:00:00.000Z', 'Expense', '23.67', '🚗 Transportation'),
     makeTx('tx-dec-exp2', '2026-12-19T17:00:00.000Z', 'Expense', '174.00', '🍔 Dining & Takeaway'),
   ];
 
-  // Calculate exact current liquidity from all transactions
   const currentTotalLiquidity = transactions.reduce((sum, t) => {
     const amt = parseFloat(t.amount);
     if (t.type === 'Income') return sum + amt;
@@ -88,7 +88,6 @@ test('generateFinancialPeriodsLedger does not double-count payday salaries or bo
     return sum;
   }, 0);
 
-  // `now` is ON payday Dec 19, 2026 after the salary landed
   const nowOnPayday = new Date('2026-12-19T18:00:00.000Z');
   const ledger = generateFinancialPeriodsLedger(transactions, payrolls, currentTotalLiquidity, [], nowOnPayday);
 
@@ -96,19 +95,28 @@ test('generateFinancialPeriodsLedger does not double-count payday salaries or bo
 
   const [octPeriod, novPeriod, decPeriod] = ledger;
 
-  // Each salary must be counted ONCE, never doubled to 35,039.76
+  // Clean disjoint calendar-day ranges matching f3f779db
+  assert.equal(octPeriod.startDate, '2026-10-23');
+  assert.equal(octPeriod.endDate, '2026-11-24');
+  assert.equal(novPeriod.startDate, '2026-11-25');
+  assert.equal(novPeriod.endDate, '2026-12-18');
+  assert.equal(decPeriod.startDate, '2026-12-19');
+  assert.equal(decPeriod.endDate, '2027-01-22');
+
+  // Each salary counted strictly ONCE
   assert.equal(octPeriod.totalIncome, 17519.88);
   assert.equal(novPeriod.totalIncome, 17519.88);
   assert.equal(decPeriod.totalIncome, 17519.88);
 
-  // Pre-salary vs post-salary same-day attribution
-  assert.equal(octPeriod.transactionCount, 3); // sal + nov-10 exp + nov-25 morning
-  assert.equal(novPeriod.transactionCount, 4); // sal + nov-25 evening + dec-05 exp + dec-19 morning
+  // Nov 25 noon bill MUST be in Nov 25 – Dec 18 (NOT leaked backward into Oct 23 – Nov 24!)
+  assert.equal(octPeriod.transactionCount, 3); // sal + nov-10 exp + nov-24 groceries
+  assert.equal(novPeriod.transactionCount, 5); // nov-25 noon bill + sal + nov-25 evening + dec-05 exp + dec-18 coffee
   assert.equal(decPeriod.transactionCount, 3); // sal + dec-19 15:00 + dec-19 17:00
+  assert.equal(octPeriod.spentOnObligations, 6443.82); // 5000 + 1443.82 (does NOT include 1380!)
 
   // Total counted transactions === total transactions inside the 3 periods (zero double counting)
   const totalCounted = ledger.reduce((sum, p) => sum + p.transactionCount, 0);
-  assert.equal(totalCounted, 10);
+  assert.equal(totalCounted, 11);
 
   // Strictly ONE active period even on payday itself
   const activePeriods = ledger.filter((p) => p.isCurrent);
@@ -117,25 +125,9 @@ test('generateFinancialPeriodsLedger does not double-count payday salaries or bo
   assert.equal(activePeriods[0].year, 2027);
   assert.equal(novPeriod.isCurrent, false);
 
-  // Exact per-period reconciliation: opening + netCashflowSaved === closing
-  for (const period of ledger) {
-    assert.ok(
-      Math.abs(period.openingLiquidity + period.netCashflowSaved - period.closingLiquidity) < 0.01,
-      `Period ${period.label}: ${period.openingLiquidity} + ${period.netCashflowSaved} !== ${period.closingLiquidity}`
-    );
-  }
-
-  // Exact chaining across consecutive periods: prev.closing === next.opening
-  for (let i = 0; i < ledger.length - 1; i++) {
-    assert.ok(
-      Math.abs(ledger[i].closingLiquidity - ledger[i + 1].openingLiquidity) < 0.01,
-      `Chain break between ${ledger[i].label} (${ledger[i].closingLiquidity}) and ${ledger[i + 1].label} (${ledger[i + 1].openingLiquidity})`
-    );
-  }
-
-  // Active period closing liquidity matches live total liquidity
+  // Full mathematical integrity
+  assert.equal(verifyPeriodsLedgerIntegrity(ledger).isHealthy, true);
   assert.equal(decPeriod.closingLiquidity, Math.round(currentTotalLiquidity * 100) / 100);
-  // Prior period closing liquidity must NOT equal active period closing liquidity
   assert.notEqual(novPeriod.closingLiquidity, decPeriod.closingLiquidity);
 });
 

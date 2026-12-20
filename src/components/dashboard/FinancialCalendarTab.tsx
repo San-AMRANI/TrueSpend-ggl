@@ -884,7 +884,7 @@ export const FinancialCalendarTab: React.FC<FinancialCalendarTabProps> = ({
                                 </span>
                               </div>
                               <p className="text-[10px] text-gray-500 dark:text-gray-400">
-                                Exact cutoff: expenses before confirmation stay in the closing cycle; salary and later expenses open the new cycle.
+                                Cycle cutoff: end-of-cycle sweep posts on the evening before payday; salary and all payday expenses open the new cycle.
                               </p>
                             </div>
                           )}

@@ -388,8 +388,9 @@ export class PayrollService {
     const variance = Number((actualAmt - expectedAmt).toFixed(2));
     const now = new Date();
     const todayUtcStr = now.toISOString().slice(0, 10);
-    // When confirming today, use actual current timestamp so morning pre-salary expenses
-    // remain in the closing financial month while salary and afternoon spend start the new month.
+    // Record exact confirmation timestamp when confirming today (or noon UTC for a chosen date).
+    // Financial period boundaries remain clean calendar days (`startOfDay` on payday through
+    // `endOfPreviousDay` before next payday) matching commit f3f779db.
     const receivedDate =
       !dto.confirmedDate || dto.confirmedDate === todayUtcStr
         ? now
