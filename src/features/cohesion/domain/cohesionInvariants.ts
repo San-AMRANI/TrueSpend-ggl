@@ -9,7 +9,7 @@
  * - Exposes exact Safe-to-Spend composition using BigInt minor-unit arithmetic (§4.1).
  */
 
-import { addMoney, roundMoney, subMoney, sumMoney } from '../../../lib/money';
+import { addMoney, roundMoney, subMoney, sumMoney } from '../../../lib/money.js';
 
 export interface WalletForGoalAudit {
   id: string;

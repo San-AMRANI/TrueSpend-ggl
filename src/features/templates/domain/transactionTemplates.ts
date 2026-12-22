@@ -1,5 +1,5 @@
-import { normalizeMerchantName } from '../../../lib/merchantIntelligence';
-import { roundMoney } from '../../../lib/money';
+import { normalizeMerchantName } from '../../../lib/merchantIntelligence.js';
+import { roundMoney } from '../../../lib/money.js';
 
 export type SmartTemplateTransactionType = 'Expense' | 'Income' | 'Transfer';
 

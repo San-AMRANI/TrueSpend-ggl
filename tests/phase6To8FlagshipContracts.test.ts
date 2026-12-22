@@ -417,4 +417,63 @@ describe('Milestone 5 Architecture Hygiene: Pure Domain Isolation', () => {
       assert.doesNotMatch(src, /\bwindow\b|\bdocument\b/);
     });
   }
+
+  it('all relative ESM imports reachable from api/index.ts and server.ts include explicit .js extensions (Vercel Node ESM safety)', () => {
+    const root = process.cwd();
+    const visited = new Set<string>();
+    const violations: string[] = [];
+
+    const resolveTarget = (baseFile: string, spec: string): string | null => {
+      const dir = path.dirname(baseFile);
+      const raw = path.resolve(dir, spec);
+      const stripped = raw.replace(/\.js$/, '');
+      for (const cand of [
+        `${stripped}.ts`,
+        `${stripped}.tsx`,
+        path.join(stripped, 'index.ts'),
+        path.join(stripped, 'index.tsx'),
+        raw,
+      ]) {
+        if (fs.existsSync(cand) && fs.statSync(cand).isFile()) return cand;
+      }
+      return null;
+    };
+
+    const walk = (file: string) => {
+      if (visited.has(file)) return;
+      visited.add(file);
+      const content = fs.readFileSync(file, 'utf8');
+      const staticRe =
+        /(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['"](\.[^'"]+)['"]/g;
+      const dynamicRe = /\bimport\s*\(\s*['"](\.[^'"]+)['"]\s*\)/g;
+
+      for (const re of [staticRe, dynamicRe]) {
+        let match: RegExpExecArray | null;
+        while ((match = re.exec(content)) !== null) {
+          const spec = match[1];
+          const isTypeOnly = /^(?:import|export)\s+type\s/.test(match[0]);
+          const target = resolveTarget(file, spec);
+          if (
+            !isTypeOnly &&
+            !spec.endsWith('.js') &&
+            !spec.endsWith('.json') &&
+            !spec.endsWith('.css')
+          ) {
+            violations.push(`${path.relative(root, file)} -> ${spec}`);
+          }
+          if (target && !target.endsWith('.json') && !target.endsWith('.css')) {
+            walk(target);
+          }
+        }
+      }
+    };
+
+    for (const entry of ['api/index.ts', 'server.ts']) {
+      const full = path.resolve(root, entry);
+      if (fs.existsSync(full)) walk(full);
+    }
+
+    assert.ok(visited.size >= 50, `Expected full server graph walk, got ${visited.size} files`);
+    assert.deepEqual(violations, []);
+  });
 });

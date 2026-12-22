@@ -1,6 +1,6 @@
-import { getAccountSubtypeMeta, isCreditLiabilitySubtype } from '../../../lib/accountTaxonomy';
-import { addMoney, roundMoney, subMoney } from '../../../lib/money';
-import { deduplicateForecastObligations } from '../../cohesion/domain/cohesionInvariants';
+import { getAccountSubtypeMeta, isCreditLiabilitySubtype } from '../../../lib/accountTaxonomy.js';
+import { addMoney, roundMoney, subMoney } from '../../../lib/money.js';
+import { deduplicateForecastObligations } from '../../cohesion/domain/cohesionInvariants.js';
 
 export type WalletForecastHorizonDays = 7 | 30 | 90;
 export type WalletForecastScenario = 'expected' | 'conservative' | 'optimistic';
