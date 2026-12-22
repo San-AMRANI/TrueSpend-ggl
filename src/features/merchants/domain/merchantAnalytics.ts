@@ -10,9 +10,9 @@
  * - Deterministic recurring cadence detection and neutral, explainable statistical anomalies.
  */
 
-import { normalizeCategory } from '../../../lib/categories';
-import { addMoney, roundMoney, subMoney } from '../../../lib/money';
-import { normalizeMerchantName } from '../../../lib/merchantIntelligence';
+import { normalizeCategory } from '../../../lib/categories.js';
+import { addMoney, roundMoney, subMoney } from '../../../lib/money.js';
+import { normalizeMerchantName } from '../../../lib/merchantIntelligence.js';
 
 export const MERCHANT_NORMALIZER_VERSION = '2.0.0';
 
