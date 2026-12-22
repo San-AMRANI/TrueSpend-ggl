@@ -19,9 +19,18 @@ import {
 import { Button } from '../../ui/Button';
 import { Input } from '../../ui/Input';
 import { Select } from '../../ui/Select';
+import { StatusBadge } from '../../ui/StatusBadge';
 import type { Transaction, Wallet, WalletsWorkbenchSection } from '../../../types';
 import { dashboardService } from '../../../services/api/dashboardService';
 import { expenseCategories } from '../../../lib/categories';
+import {
+  evaluateCaptureSafety,
+  getCaptureSourceLabel,
+  isPendingReviewStatus,
+  matchesReviewInboxFilter,
+  scoreDuplicateCandidate,
+  type ReviewInboxFilterMode,
+} from '../../../features/capture/domain/reviewLifecycle';
 
 const toSafeNum = (value: unknown, fallback = 0): number => {
   const n = Number(value);
@@ -69,14 +78,25 @@ export const WorkbenchAuditPanels: React.FC<WorkbenchAuditPanelsProps> = ({
   const [bulkStmtBusy, setBulkStmtBusy] = useState(false);
 
   // Review Inbox state
-  const [reviewStatusFilter, setReviewStatusFilter] = useState<'pending' | 'all'>('pending');
+  const [reviewStatusFilter, setReviewStatusFilter] = useState<ReviewInboxFilterMode>('pending');
   const [reviewSearch, setReviewSearch] = useState<string>('');
   const [reviewSourceFilter, setReviewSourceFilter] = useState<string>('all');
   const [reviewEdits, setReviewEdits] = useState<
-    Record<string, { description?: string; amount?: string; category?: string; walletId?: string; linkedTxId?: string }>
+    Record<
+      string,
+      {
+        description?: string;
+        amount?: string;
+        category?: string;
+        walletId?: string;
+        linkedTxId?: string;
+        dismissReason?: string;
+      }
+    >
   >({});
   const [expandedProvenance, setExpandedProvenance] = useState<Record<string, boolean>>({});
   const [bulkReviewBusy, setBulkReviewBusy] = useState(false);
+  const [showBulkApprovePreview, setShowBulkApprovePreview] = useState(false);
 
   // Journal filter
   const [journalSearch, setJournalSearch] = useState('');
@@ -501,14 +521,70 @@ export const WorkbenchAuditPanels: React.FC<WorkbenchAuditPanelsProps> = ({
   }
 
   if (activeSection === 'review_inbox') {
-    const pendingItems = (reviewInbox.items || []).filter(
-      (item: any) => item.status === 'Captured' || item.status === 'Needs Review',
-    );
-    const highConfPending = pendingItems.filter((item: any) => Number(item.confidenceScore || 0) >= 0.85);
-    const pendingTotal = pendingItems.reduce((sum: number, item: any) => sum + Math.abs(Number(item.parsedAmount || 0)), 0);
+    const recentLedgerForDupCheck = transactions.slice(0, 60).map((tx) => ({
+      amount: tx.amount,
+      date: (tx.createdAt || '').slice(0, 10),
+      description: tx.notes || tx.category || '',
+      type: tx.type,
+      walletId: tx.walletId,
+    }));
 
-    const displayedReviewItems = (reviewInbox.items || []).filter((item: any) => {
-      if (reviewStatusFilter === 'pending' && item.status !== 'Captured' && item.status !== 'Needs Review') {
+    const enrichedReviewItems = (reviewInbox.items || []).map((item: any) => {
+      let bestDupScore = 0;
+      if (isPendingReviewStatus(item.status)) {
+        for (const ledgerTx of recentLedgerForDupCheck) {
+          const dup = scoreDuplicateCandidate(
+            {
+              amount: item.parsedAmount,
+              date: item.parsedDate,
+              description: item.parsedDescription,
+              type: item.parsedType,
+              walletId: item.walletId,
+            },
+            ledgerTx
+          );
+          if (dup.score > bestDupScore) bestDupScore = dup.score;
+        }
+      }
+      const safety = evaluateCaptureSafety({
+        status: item.status,
+        sourceType: item.sourceType,
+        confidenceScore: item.confidenceScore,
+        parsedAmount: item.parsedAmount,
+        parsedDescription: item.parsedDescription,
+        parsedCategory: item.parsedCategory,
+        walletId: item.walletId,
+        duplicateScore: bestDupScore,
+      });
+      return { item, safety };
+    });
+
+    const pendingEnriched = enrichedReviewItems.filter((entry: any) =>
+      isPendingReviewStatus(entry.item.status)
+    );
+    const safeBulkEligible = pendingEnriched.filter(
+      (entry: any) => entry.safety.eligibleForSafeBulkApprove
+    );
+    const needsCorrectionCount = pendingEnriched.filter(
+      (entry: any) => entry.safety.needsCorrection
+    ).length;
+    const possibleDupCount = enrichedReviewItems.filter((entry: any) =>
+      matchesReviewInboxFilter(entry.item.status, 'possible_duplicate', entry.safety)
+    ).length;
+    const failedCount = enrichedReviewItems.filter((entry: any) =>
+      matchesReviewInboxFilter(entry.item.status, 'failed', entry.safety)
+    ).length;
+    const completedCount = enrichedReviewItems.filter((entry: any) =>
+      matchesReviewInboxFilter(entry.item.status, 'completed', entry.safety)
+    ).length;
+
+    const pendingTotal = pendingEnriched.reduce(
+      (sum: number, entry: any) => sum + Math.abs(Number(entry.item.parsedAmount || 0)),
+      0
+    );
+
+    const displayedReviewItems = enrichedReviewItems.filter(({ item, safety }: any) => {
+      if (!matchesReviewInboxFilter(item.status, reviewStatusFilter, safety)) {
         return false;
       }
       if (reviewSourceFilter !== 'all' && item.sourceType !== reviewSourceFilter) {
@@ -521,6 +597,15 @@ export const WorkbenchAuditPanels: React.FC<WorkbenchAuditPanelsProps> = ({
       return true;
     });
 
+    const reviewFilterTabs: Array<{ id: ReviewInboxFilterMode; label: string; count: number }> = [
+      { id: 'pending', label: 'Pending', count: pendingEnriched.length },
+      { id: 'needs_correction', label: 'Needs Fix', count: needsCorrectionCount },
+      { id: 'possible_duplicate', label: 'Duplicates', count: possibleDupCount },
+      { id: 'failed', label: 'Failed', count: failedCount },
+      { id: 'completed', label: 'Completed', count: completedCount },
+      { id: 'all', label: 'All', count: enrichedReviewItems.length },
+    ];
+
     return (
       <div className="rounded-xl border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 p-4 sm:p-5 space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
@@ -530,37 +615,22 @@ export const WorkbenchAuditPanels: React.FC<WorkbenchAuditPanelsProps> = ({
               Financial Review Inbox ({displayedReviewItems.length})
             </h4>
             <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5 font-mono tabular-nums">
-              {pendingItems.length} awaiting triage · {fmtFixed(pendingTotal, 2)} MAD total · {highConfPending.length} high-confidence
+              {pendingEnriched.length} awaiting triage · {fmtFixed(pendingTotal, 2)} MAD total · {safeBulkEligible.length} safe for bulk approve
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {highConfPending.length > 0 && (
+            {safeBulkEligible.length > 0 && (
               <Button
                 type="button"
                 size="sm"
                 disabled={bulkReviewBusy}
-                onClick={async () => {
-                  setBulkReviewBusy(true);
-                  try {
-                    const defaultWalletId = wallets.find((w) => w.isMain)?.id || wallets[0]?.id || '';
-                    for (const item of highConfPending.slice(0, 10)) {
-                      await reviewInbox.decideItem(item.id, {
-                        action: 'post_transaction',
-                        walletId: item.walletId || defaultWalletId,
-                        category: item.parsedCategory,
-                        amount: Number(item.parsedAmount),
-                        description: item.parsedDescription,
-                      });
-                    }
-                    onNotice(`Approved & posted ${Math.min(highConfPending.length, 10)} high-confidence inbox items.`);
-                  } finally {
-                    setBulkReviewBusy(false);
-                  }
-                }}
+                onClick={() => setShowBulkApprovePreview((prev) => !prev)}
                 className="h-8 text-xs bg-emerald-600 hover:bg-emerald-700 text-white gap-1"
               >
                 <CheckCheck className="h-3.5 w-3.5" />
-                {bulkReviewBusy ? 'Posting...' : `Approve High-Conf (${highConfPending.length})`}
+                {showBulkApprovePreview
+                  ? 'Hide Bulk Preview'
+                  : `Review Safe Bulk (${Math.min(safeBulkEligible.length, 10)})`}
               </Button>
             )}
             <Button
@@ -577,6 +647,73 @@ export const WorkbenchAuditPanels: React.FC<WorkbenchAuditPanelsProps> = ({
           </div>
         </div>
 
+        {showBulkApprovePreview && safeBulkEligible.length > 0 && (
+          <div className="rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 p-3.5 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <p className="text-xs font-bold text-emerald-900 dark:text-emerald-200">
+                  Safe Bulk Approval Preview ({Math.min(safeBulkEligible.length, 10)} unambiguous items)
+                </p>
+                <p className="text-[11px] text-emerald-700 dark:text-emerald-300">
+                  Only high-confidence, non-duplicate items below 1,500 MAD are included. High-impact and uncertain items remain one-by-one.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={bulkReviewBusy}
+                  onClick={() => setShowBulkApprovePreview(false)}
+                  className="h-7 text-xs"
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={bulkReviewBusy}
+                  onClick={async () => {
+                    setBulkReviewBusy(true);
+                    try {
+                      const defaultWalletId = wallets.find((w) => w.isMain)?.id || wallets[0]?.id || '';
+                      const batch = safeBulkEligible.slice(0, 10);
+                      for (const { item } of batch) {
+                        await reviewInbox.decideItem(item.id, {
+                          action: 'post_transaction',
+                          walletId: item.walletId || defaultWalletId,
+                          category: item.parsedCategory,
+                          amount: Number(item.parsedAmount),
+                          description: item.parsedDescription,
+                        });
+                      }
+                      setShowBulkApprovePreview(false);
+                      onNotice(`Approved & posted ${batch.length} verified inbox items.`);
+                    } finally {
+                      setBulkReviewBusy(false);
+                    }
+                  }}
+                  className="h-7 text-xs bg-emerald-600 hover:bg-emerald-700 text-white"
+                >
+                  {bulkReviewBusy ? 'Posting...' : 'Confirm & Post Batch'}
+                </Button>
+              </div>
+            </div>
+            <ul className="divide-y divide-emerald-200/70 dark:divide-emerald-900/40 text-xs">
+              {safeBulkEligible.slice(0, 10).map(({ item, safety }: any) => (
+                <li key={item.id} className="py-1.5 flex items-center justify-between gap-2">
+                  <span className="truncate text-emerald-950 dark:text-emerald-100 font-medium">
+                    {item.parsedDescription} · <span className="text-emerald-700 dark:text-emerald-300">{item.parsedCategory}</span>
+                  </span>
+                  <span className="font-mono tabular-nums shrink-0 text-emerald-900 dark:text-emerald-200">
+                    {fmtFixed(item.parsedAmount, 2)} {item.parsedCurrency || 'MAD'} ({Math.round(safety.normalizedConfidence * 100)}%)
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
             <div className="relative">
@@ -586,43 +723,40 @@ export const WorkbenchAuditPanels: React.FC<WorkbenchAuditPanelsProps> = ({
                 value={reviewSearch}
                 onChange={(e) => setReviewSearch(e.target.value)}
                 placeholder="Search inbox..."
+                aria-label="Search review inbox"
                 className="h-8 pl-8 pr-3 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-xs w-44"
               />
             </div>
             <Select
               value={reviewSourceFilter}
               onChange={(e) => setReviewSourceFilter(e.target.value)}
-              className="h-8 text-xs w-36"
+              aria-label="Filter by capture source"
+              className="h-8 text-xs w-40"
             >
               <option value="all">All Sources</option>
+              <option value="bank_notification">Bank Notifications</option>
               <option value="receipt_ocr">OCR Receipts</option>
+              <option value="voice_draft">Voice Drafts</option>
               <option value="statement_row">Statement Rows</option>
               <option value="rule_draft">Rule Drafts</option>
+              <option value="suspected_duplicate">Possible Duplicates</option>
             </Select>
           </div>
-          <div className="flex rounded-lg border border-gray-200 dark:border-gray-700 overflow-hidden text-xs">
-            <button
-              type="button"
-              onClick={() => setReviewStatusFilter('pending')}
-              className={`px-2.5 py-1 font-medium ${
-                reviewStatusFilter === 'pending'
-                  ? 'bg-indigo-600 text-white'
-                  : 'bg-white dark:bg-gray-800 text-gray-600 dark:text-gray-300'
-              }`}
-            >
-              Pending ({pendingItems.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setReviewStatusFilter('all')}
-              className={`px-2.5 py-1 font-medium ${
-                reviewStatusFilter === 'all'
-                  ? 'bg-indigo-600 text-white'
-                  : 'bg-white dark:bg-gray-800 text-gray-600 dark:text-gray-300'
-              }`}
-            >
-              All History ({reviewInbox.items.length})
-            </button>
+          <div className="flex flex-wrap rounded-lg border border-gray-200 dark:border-gray-700 overflow-hidden text-xs">
+            {reviewFilterTabs.map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setReviewStatusFilter(tab.id)}
+                className={`px-2.5 py-1 font-medium transition-colors ${
+                  reviewStatusFilter === tab.id
+                    ? 'bg-indigo-600 text-white'
+                    : 'bg-white dark:bg-gray-800 text-gray-600 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-700'
+                }`}
+              >
+                {tab.label} ({tab.count})
+              </button>
+            ))}
           </div>
         </div>
 
@@ -635,16 +769,26 @@ export const WorkbenchAuditPanels: React.FC<WorkbenchAuditPanelsProps> = ({
           </div>
         ) : (
           <div className="space-y-2.5 max-h-96 overflow-y-auto pr-1">
-            {displayedReviewItems.map((item: any) => {
+            {displayedReviewItems.map(({ item, safety }: any) => {
               const edit = reviewEdits[item.id] || {};
               const descVal = edit.description ?? item.parsedDescription;
               const amtVal = edit.amount ?? String(item.parsedAmount ?? '0');
               const catVal = edit.category ?? item.parsedCategory;
               const walletVal = edit.walletId ?? item.walletId ?? wallets.find((w) => w.isMain)?.id ?? wallets[0]?.id ?? '';
               const linkTxVal = edit.linkedTxId ?? item.linkedTransactionId ?? '';
-              const isPending = item.status === 'Captured' || item.status === 'Needs Review';
+              const isPending = isPendingReviewStatus(item.status);
               const isBusy = reviewInbox.busyId === item.id;
               const isProvOpen = Boolean(expandedProvenance[item.id]);
+              const badgeStatus: 'positive' | 'negative' | 'warning' | 'info' | 'neutral' =
+                item.status === 'Posted' || item.status === 'Linked'
+                  ? 'positive'
+                  : item.status === 'Rejected' || item.status === 'Duplicate'
+                  ? 'neutral'
+                  : safety.severity === 'high_risk'
+                  ? 'negative'
+                  : safety.severity === 'caution'
+                  ? 'warning'
+                  : 'info';
 
               return (
                 <div
@@ -652,11 +796,14 @@ export const WorkbenchAuditPanels: React.FC<WorkbenchAuditPanelsProps> = ({
                   className="rounded-lg border border-gray-200 dark:border-gray-800 bg-gray-50/40 dark:bg-gray-800/30 p-3 text-xs space-y-2.5"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                       <span className="font-bold text-gray-900 dark:text-white text-sm">{item.parsedDescription}</span>
-                      <span className="text-[11px] text-gray-500">
-                        {item.sourceType.replace(/_/g, ' ')} · {item.status} · {item.parsedDate} ·{' '}
-                        <span className="font-mono">{(Number(item.confidenceScore || 0) * 100).toFixed(0)}% conf</span>
+                      <StatusBadge status={badgeStatus} showDot>
+                        {item.status}
+                      </StatusBadge>
+                      <span className="text-[11px] text-gray-500 dark:text-gray-400">
+                        {getCaptureSourceLabel(item.sourceType)} · {item.parsedDate} ·{' '}
+                        <span className="font-mono">{Math.round(safety.normalizedConfidence * 100)}% conf</span>
                       </span>
                     </div>
                     <div className="flex items-center gap-2">
@@ -674,6 +821,13 @@ export const WorkbenchAuditPanels: React.FC<WorkbenchAuditPanelsProps> = ({
                       )}
                     </div>
                   </div>
+
+                  {isPending && safety.reviewReasons.length > 0 && (
+                    <div className="rounded-md border border-amber-200/80 dark:border-amber-900/50 bg-amber-50/70 dark:bg-amber-950/25 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200">
+                      <span className="font-semibold">Why this needs review:</span>{' '}
+                      {safety.reviewReasons.join(' · ')}
+                    </div>
+                  )}
 
                   {isProvOpen && item.rawPayloadJson && (
                     <pre className="rounded bg-gray-900 text-gray-100 p-2 text-[10px] font-mono overflow-x-auto max-h-28">

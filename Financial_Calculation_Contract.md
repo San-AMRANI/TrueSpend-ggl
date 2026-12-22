@@ -10,7 +10,11 @@
 **Definition**: The true discretionary balance available for spending before next payday without dipping into Emergency Buffer, Investment Capital, or pending obligations.
 - **Pending Payables**: Open `Payable` debt remaining balances + `creditCardLiabilityTotal`
 - **Safe to Spend**: `Total Liquidity - Emergency Buffer - Investment Reserve - Pending Payables`
-- **Daily Allowance**: `(max(0, Opening Liquidity - Opening Emergency Buffer - Opening Investment Reserve) + Today's Non-Reimbursement Income) / Days Until Payday` (0 if `daysUntilPayday === 0`).
+- **Daily Allowance**: `max(0, Safe to Spend + Today's Spendable Living Expenses) / Days Until Payday` (0 if `daysUntilPayday === 0`). Re-adding today's spendable living expenses keeps the daily allowance cap steady while spending normally, while reacting immediately on the same day to Savings/Investment transfers, pending payable bills, emergency buffer updates, or new income.
+- **Daily Remaining**: `Daily Allowance - Daily Spent` (net living expenses today, excluding Savings/Investment reserve allocations and portfolio reconciliations).
+- **Daily Usage %**: `(Daily Spent / Daily Allowance) * 100` (or `100` when `Daily Allowance <= 0` and `Daily Spent > 0`).
+
+> Authoritative specification, rounding rules, and payday calendar-day boundaries: [`docs/modernization/FINANCIAL_CALCULATION_SPEC.md`](./docs/modernization/FINANCIAL_CALCULATION_SPEC.md).
 
 ## 3. Runway
 **Definition**: The number of days the user can sustain their current living spending pace using Safe to Spend.

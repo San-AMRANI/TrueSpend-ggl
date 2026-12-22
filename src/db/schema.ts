@@ -1277,6 +1277,51 @@ export const wishlistItemsRelations = relations(wishlistItems, ({ one }) => ({
   }),
 }));
 
+export const transactionTemplates = pgTable(
+  'transaction_templates',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    userId: uuid('user_id').references(() => users.id, { onDelete: 'cascade' }).notNull(),
+    name: text('name').notNull(),
+    transactionType: text('transaction_type').notNull(), // 'Expense' | 'Income' | 'Transfer'
+    defaultAmount: decimal('default_amount'),
+    currency: text('currency').default('MAD').notNull(),
+    sourceWalletId: uuid('source_wallet_id').references(() => wallets.id, { onDelete: 'set null' }),
+    destinationWalletId: uuid('destination_wallet_id').references(() => wallets.id, { onDelete: 'set null' }),
+    category: text('category'),
+    merchantCanonical: text('merchant_canonical'),
+    notesTemplate: text('notes_template'),
+    contextId: uuid('context_id').references(() => financialContexts.id, { onDelete: 'set null' }),
+    isFavorite: boolean('is_favorite').default(false).notNull(),
+    usageCount: integer('usage_count').default(0).notNull(),
+    lastUsedAt: timestamp('last_used_at'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('transaction_templates_user_usage_idx').on(table.userId, table.isFavorite, table.usageCount),
+  ]
+);
+
+export const transactionTemplatesRelations = relations(transactionTemplates, ({ one }) => ({
+  user: one(users, {
+    fields: [transactionTemplates.userId],
+    references: [users.id],
+  }),
+  sourceWallet: one(wallets, {
+    fields: [transactionTemplates.sourceWalletId],
+    references: [wallets.id],
+  }),
+  destinationWallet: one(wallets, {
+    fields: [transactionTemplates.destinationWalletId],
+    references: [wallets.id],
+  }),
+  context: one(financialContexts, {
+    fields: [transactionTemplates.contextId],
+    references: [financialContexts.id],
+  }),
+}));
+
 
 
 

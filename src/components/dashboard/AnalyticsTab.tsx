@@ -45,6 +45,13 @@ import {
 } from '../../lib/finance';
 import { computeMerchantIntelligence } from '../../lib/merchantIntelligence';
 import {
+  buildMerchantIntelligenceSuite,
+  type UserMerchantAliasRule,
+} from '../../features/merchants/domain/merchantAnalytics';
+import { MerchantDetailPanel } from './MerchantDetailPanel';
+import { useAuth } from '../../context/AuthContext';
+import { getApiUrl } from '../../lib/capacitorBridge';
+import {
   financialPeriodLabel,
   financialMonthLabel,
   getFinancialMonthsFromTransactions,
@@ -129,8 +136,11 @@ export const AnalyticsTab: React.FC<AnalyticsTabProps> = ({
   investmentsData = null,
   setActiveTab,
 }) => {
+  const { token } = useAuth();
   const [subView, setSubView] = useState<AnalyticsSubView>('overview');
   const [selectedCategory, setSelectedCategory] = useState<string | null>(null);
+  const [selectedMerchantKey, setSelectedMerchantKey] = useState<string | null>(null);
+  const [localConfirmedAliases, setLocalConfirmedAliases] = useState<UserMerchantAliasRule[]>([]);
   const deferredAnalyticsMonth = useDeferredValue(analyticsMonth);
 
   const currentTotalLiquidity = useMemo(() => {
@@ -801,15 +811,76 @@ export const AnalyticsTab: React.FC<AnalyticsTabProps> = ({
     [transactions],
   );
 
+  const merchantSuite = useMemo(() => {
+    const walletNameById = new Map(wallets.map((w) => [w.id, w.name]));
+    return buildMerchantIntelligenceSuite(
+      transactions.map((t) => ({
+        id: t.id,
+        type: t.type,
+        amount: t.amount,
+        category: t.category,
+        notes: t.notes,
+        walletId: t.walletId,
+        walletName: t.walletId ? walletNameById.get(t.walletId) || null : null,
+        createdAt: t.createdAt,
+        reimbursableAmount: t.reimbursableAmount,
+      })),
+      localConfirmedAliases
+    );
+  }, [transactions, wallets, localConfirmedAliases]);
+
+  const selectedMerchantProfile = useMemo(
+    () =>
+      selectedMerchantKey
+        ? merchantSuite.merchants.find(
+            (m) =>
+              m.merchantKey === selectedMerchantKey ||
+              m.canonicalName.toLowerCase() === selectedMerchantKey.toLowerCase()
+          ) || null
+        : null,
+    [merchantSuite, selectedMerchantKey]
+  );
+
+  const handleSaveMerchantAlias = async (
+    canonicalName: string,
+    aliases: string[],
+    defaultCategory?: string
+  ) => {
+    setLocalConfirmedAliases((prev) => [
+      ...prev.filter((a) => a.canonicalName.toLowerCase() !== canonicalName.toLowerCase()),
+      {
+        id: `local-${canonicalName.toLowerCase()}`,
+        canonicalName,
+        normalizedName: canonicalName.toLowerCase(),
+        aliases,
+        defaultCategory: defaultCategory || null,
+      },
+    ]);
+    if (!token) return;
+    await fetch(getApiUrl('/api/merchants/aliases'), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ canonicalName, aliases, defaultCategory }),
+    });
+  };
+
   const merchantData = useMemo(() => {
     const periodIntel = computeMerchantIntelligence(filteredTransactions);
     const driftByName = new Map(
       merchantIntelligence.merchants.map((m) => [m.merchant.toLowerCase(), m]),
     );
+    const suiteByName = new Map(
+      merchantSuite.merchants.map((m) => [m.canonicalName.toLowerCase(), m]),
+    );
     return periodIntel.merchants.slice(0, 10).map((m) => {
       const full = driftByName.get(m.merchant.toLowerCase());
+      const profile = suiteByName.get(m.merchant.toLowerCase());
       return {
         name: m.merchant,
+        merchantKey: profile?.merchantKey || m.merchant.toLowerCase(),
         total: m.totalSpend,
         count: m.txCount,
         category: m.primaryCategory,
@@ -817,9 +888,11 @@ export const AnalyticsTab: React.FC<AnalyticsTabProps> = ({
         rawVariants: m.rawVariants,
         driftPct: full?.driftPct ?? null,
         driftDeltaMad: full?.driftDeltaMad ?? 0,
+        isRecurring: profile?.recurring.isLikelyRecurring ?? false,
+        anomalyCount: profile?.anomalies.length ?? 0,
       };
     });
-  }, [filteredTransactions, merchantIntelligence]);
+  }, [filteredTransactions, merchantIntelligence, merchantSuite]);
 
   // Spending Spikes & Outlier Detector
   const spendingSpikes = useMemo(() => {
@@ -2631,6 +2704,15 @@ export const AnalyticsTab: React.FC<AnalyticsTabProps> = ({
             </Card>
           )}
 
+          {selectedMerchantProfile && (
+            <MerchantDetailPanel
+              profile={selectedMerchantProfile}
+              transactions={transactions}
+              onClose={() => setSelectedMerchantKey(null)}
+              onSaveAlias={handleSaveMerchantAlias}
+            />
+          )}
+
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             {/* Top Normalized Merchants Leaderboard */}
             <Card>
@@ -2647,15 +2729,25 @@ export const AnalyticsTab: React.FC<AnalyticsTabProps> = ({
                   )}
                 </CardTitle>
                 <p className="text-xs text-gray-500 dark:text-gray-400">
-                  Card descriptors and city suffixes are automatically unified into canonical merchants with 30-day drift tracking.
+                  Card descriptors and city suffixes are automatically unified into canonical merchants. Click any merchant to inspect history, cadence, anomalies, or confirm alias rules.
                 </p>
               </CardHeader>
               <CardContent>
                 <div className="space-y-3">
                   {merchantData.map((m, idx) => (
-                    <div
+                    <button
                       key={m.name}
-                      className="flex items-center justify-between gap-3 p-3 rounded-xl border border-gray-100 dark:border-gray-800 bg-white dark:bg-gray-800/50"
+                      type="button"
+                      onClick={() =>
+                        setSelectedMerchantKey((prev) =>
+                          prev === m.merchantKey ? null : m.merchantKey
+                        )
+                      }
+                      className={`w-full text-left flex items-center justify-between gap-3 p-3 rounded-xl border transition-colors ${
+                        selectedMerchantKey === m.merchantKey
+                          ? 'border-indigo-500 bg-indigo-50/40 dark:bg-indigo-950/30'
+                          : 'border-gray-100 dark:border-gray-800 bg-white dark:bg-gray-800/50 hover:border-indigo-300 dark:hover:border-indigo-800'
+                      }`}
                     >
                       <div className="flex items-center gap-3 min-w-0">
                         <span className="w-6 h-6 rounded-full bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 text-xs font-bold flex items-center justify-center shrink-0">
@@ -2670,6 +2762,16 @@ export const AnalyticsTab: React.FC<AnalyticsTabProps> = ({
                                 className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-300"
                               >
                                 {m.variantsCount} merged
+                              </span>
+                            )}
+                            {m.isRecurring && (
+                              <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-emerald-500/10 text-emerald-700 dark:text-emerald-300">
+                                recurring
+                              </span>
+                            )}
+                            {m.anomalyCount > 0 && (
+                              <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-amber-500/10 text-amber-700 dark:text-amber-300">
+                                {m.anomalyCount} unusual
                               </span>
                             )}
                             {m.driftPct !== null && Math.abs(m.driftPct) >= 20 && (
@@ -2696,7 +2798,7 @@ export const AnalyticsTab: React.FC<AnalyticsTabProps> = ({
                           {m.total.toFixed(2)} MAD
                         </p>
                       </div>
-                    </div>
+                    </button>
                   ))}
                   {merchantData.length === 0 && (
                     <p className="py-6 text-center text-sm text-gray-500 dark:text-gray-400">

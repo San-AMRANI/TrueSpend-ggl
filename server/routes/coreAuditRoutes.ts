@@ -1,6 +1,12 @@
 import { Router } from 'express';
 import { requireAuth, requireFeature, AuthRequest } from '../../src/middleware/auth.js';
 import { coreAuditService } from '../services/CoreAuditService.js';
+import {
+  assertUuidParam,
+  sendApiError,
+  validateCreateReviewItemPayload,
+  validateReviewDecisionPayload,
+} from '../utils/apiContract.js';
 
 const router = Router();
 
@@ -87,27 +93,30 @@ router.get('/audit/review-inbox', requireAuth, requireFeature('review.inbox'), a
     const items = status ? allItems.filter((item) => item.status === status) : allItems;
     res.json(items);
   } catch (error: any) {
-    res.status(500).json({ error: error?.message || 'Failed to load review inbox' });
+    sendApiError(res, error, 'Failed to load review inbox', 500);
   }
 });
 
 router.post('/audit/review-inbox', requireAuth, requireFeature('review.inbox'), async (req: any, res) => {
   try {
     const authReq = req as AuthRequest;
-    const item = await coreAuditService.createReviewItem(authReq.dbUser.id, req.body);
+    const validated = validateCreateReviewItemPayload(req.body);
+    const item = await coreAuditService.createReviewItem(authReq.dbUser.id, validated);
     res.status(201).json(item);
   } catch (error: any) {
-    res.status(400).json({ error: error?.message || 'Failed to create review item' });
+    sendApiError(res, error, 'Failed to create review item', 400);
   }
 });
 
 router.post('/audit/review-inbox/:id/decide', requireAuth, requireFeature('review.inbox'), async (req: any, res) => {
   try {
     const authReq = req as AuthRequest;
-    const result = await coreAuditService.decideReviewItem(authReq.dbUser.id, req.params.id, req.body);
+    const itemId = assertUuidParam(req.params.id, 'review item id');
+    const validated = validateReviewDecisionPayload(req.body);
+    const result = await coreAuditService.decideReviewItem(authReq.dbUser.id, itemId, validated);
     res.json(result);
   } catch (error: any) {
-    res.status(400).json({ error: error?.message || 'Failed to process review decision' });
+    sendApiError(res, error, 'Failed to process review decision', 400);
   }
 });
 

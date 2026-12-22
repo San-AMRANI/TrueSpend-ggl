@@ -263,6 +263,17 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
   }, [notifications.unreadCount]);
 
   useEffect(() => {
+    const pendingCount = Array.isArray(operationalRadar?.pendingReviews)
+      ? operationalRadar.pendingReviews.length
+      : 0;
+    window.dispatchEvent(
+      new CustomEvent('truespend:pendingReviewCount', {
+        detail: pendingCount,
+      })
+    );
+  }, [operationalRadar?.pendingReviews]);
+
+  useEffect(() => {
     const handleSetTab = (e: any) => {
       delete (window as any).__truespendPendingWidgetAction;
       setActiveTab(e.detail);

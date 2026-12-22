@@ -2,6 +2,7 @@ import { Response } from 'express';
 import { AuthRequest } from '../../src/middleware/auth.js';
 import { parseReceiptWithGemini, receiptProposalAction } from '../services/ReceiptExtractionService.js';
 import { coreAuditService } from '../services/CoreAuditService.js';
+import { ApiError, sendApiError } from '../utils/apiContract.js';
 
 export const parseReceipt = async (req: AuthRequest, res: Response) => {
   try {
@@ -10,7 +11,9 @@ export const parseReceipt = async (req: AuthRequest, res: Response) => {
     const walletId = typeof req.body?.walletId === 'string' ? req.body.walletId : undefined;
 
     if (!text.trim() && (!image || !image.data)) {
-      return res.status(400).json({ error: 'Receipt image or OCR text is required' });
+      throw new ApiError(400, 'VALIDATION_ERROR', 'Receipt image or OCR text is required', {
+        field: 'text',
+      });
     }
 
     const proposal = await parseReceiptWithGemini({ text, image, walletId });
@@ -42,6 +45,6 @@ export const parseReceipt = async (req: AuthRequest, res: Response) => {
     });
   } catch (error: any) {
     console.error('Receipt parse error:', error);
-    res.status(500).json({ error: error.message || 'Failed to parse receipt' });
+    sendApiError(res, error, 'Failed to parse receipt', 500);
   }
 };

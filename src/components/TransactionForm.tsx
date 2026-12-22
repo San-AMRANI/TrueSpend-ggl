@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Button } from './ui/Button';
 import { Input } from './ui/Input';
 import { Select } from './ui/Select';
@@ -14,6 +14,17 @@ import {
 import { findMatchingExpectedPayroll } from '../lib/cycleCloseout';
 import { getApiUrl } from '../lib/capacitorBridge';
 import { dashboardService } from '../services/api/dashboardService';
+import {
+  computeEqualFriendSplits,
+  computePartialPaymentFromPaid,
+  computePartialPaymentFromToggle,
+  computePartialPaymentFromTotal,
+  computePartialPaymentFromUnpaid,
+  computePartialPaymentPreset,
+  computeReimbursableSummary,
+  resolveAssignedTransactionCategory,
+  validateTransactionFormInput,
+} from '../features/transactions/domain/transactionRules';
 import { MedicalClaimSection } from './MedicalClaimSection';
 import {
   DEFAULT_MEDICAL_INSURANCE_PROFILE,
@@ -27,7 +38,13 @@ import {
   type MedicalMedicineTier,
   type MedicalSettlementMode,
 } from '../lib/medicalInsurance';
-import { Trash2, AlertCircle, Plus, Users, Clock, Percent, Landmark, Layers, CheckCircle2 } from 'lucide-react';
+import {
+  resolveTemplateForForm,
+  detectTemplateSuggestions,
+  type TransactionTemplateRecord,
+  type SmartTemplateSuggestion,
+} from '../features/templates/domain/transactionTemplates';
+import { Trash2, AlertCircle, Plus, Users, Clock, Percent, Landmark, Layers, CheckCircle2, BookmarkPlus, Zap, Star } from 'lucide-react';
 
 type FormData = {
   amount: string;
@@ -95,9 +112,28 @@ export default function TransactionForm({
   const { token } = useAuth();
   const isEditing = Boolean(transaction);
   const [loading, setLoading] = useState(false);
+  const isSubmittingRef = useRef(false);
   const [isDeleting, setIsDeleting] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [error, setError] = useState('');
+
+  // Phase 8: Smart Transaction Templates (prefill & confirm only; never auto-posts)
+  const [savedTemplates, setSavedTemplates] = useState<TransactionTemplateRecord[]>([]);
+  const [appliedTemplateId, setAppliedTemplateId] = useState<string | null>(null);
+  const [templateIdempotencyKey, setTemplateIdempotencyKey] = useState<string | null>(null);
+  const [templateWarnings, setTemplateWarnings] = useState<string[]>([]);
+  const [savingTemplate, setSavingTemplate] = useState(false);
+  const [templateNotice, setTemplateNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    const handleEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !isSubmittingRef.current && !isDeleting) {
+        onCancel?.();
+      }
+    };
+    window.addEventListener('keydown', handleEscape);
+    return () => window.removeEventListener('keydown', handleEscape);
+  }, [isDeleting, onCancel]);
   const [formData, setFormData] = useState<FormData>(() => {
     const base = emptyForm(wallets);
     if (initialType) base.type = initialType;
@@ -181,6 +217,134 @@ export default function TransactionForm({
       window.removeEventListener('medical-insurance:changed', onProfileChanged);
     };
   }, [token]);
+
+  useEffect(() => {
+    if (!token || isEditing) return;
+    let active = true;
+    fetch(getApiUrl('/api/transaction-templates'), {
+      headers: { Authorization: `Bearer ${token}` },
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (active && Array.isArray(data?.templates)) {
+          setSavedTemplates(data.templates);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [token, isEditing]);
+
+  const templateSuggestions: SmartTemplateSuggestion[] = React.useMemo(
+    () =>
+      isEditing
+        ? []
+        : detectTemplateSuggestions(
+            transactions.map((t) => ({
+              id: t.id,
+              type: t.type,
+              amount: t.amount,
+              category: t.category,
+              notes: t.notes,
+              walletId: t.walletId,
+              createdAt: t.createdAt,
+            })),
+            savedTemplates
+          ).slice(0, 3),
+    [isEditing, transactions, savedTemplates]
+  );
+
+  const handleApplyTemplate = (tpl: TransactionTemplateRecord) => {
+    const resolved = resolveTemplateForForm(tpl, wallets || []);
+    setFormData((prev) => ({
+      ...prev,
+      type: resolved.type,
+      amount: resolved.amount || prev.amount,
+      walletId: resolved.walletId || prev.walletId,
+      toWalletId: resolved.toWalletId || prev.toWalletId,
+      category: resolved.category || prev.category,
+      notes: resolved.notes || prev.notes,
+      contextId: resolved.contextId,
+    }));
+    setAppliedTemplateId(resolved.templateId);
+    setTemplateIdempotencyKey(resolved.idempotencyKey);
+    setTemplateWarnings(resolved.warnings);
+    setTemplateNotice(`Prefilled from "${tpl.name}". Review details and click Save Transaction.`);
+  };
+
+  const handleSaveCurrentAsTemplate = async (override?: {
+    name: string;
+    transactionType: 'Expense' | 'Income' | 'Transfer';
+    defaultAmount?: number | null;
+    sourceWalletId?: string | null;
+    destinationWalletId?: string | null;
+    category?: string | null;
+    notesTemplate?: string | null;
+  }) => {
+    if (!token) return;
+    const txType =
+      override?.transactionType ||
+      (formData.type === 'Expense' || formData.type === 'Income' || formData.type === 'Transfer'
+        ? formData.type
+        : null);
+    if (!txType) return;
+
+    const rawName =
+      override?.name ||
+      formData.notes.trim() ||
+      (formData.category ? formData.category.replace(/^[^\w]+/, '').trim() : '') ||
+      `${txType} Template`;
+    const parsedAmt =
+      override?.defaultAmount !== undefined
+        ? override.defaultAmount
+        : Number.parseFloat(formData.amount) > 0
+          ? Number.parseFloat(formData.amount)
+          : null;
+
+    setSavingTemplate(true);
+    setTemplateNotice(null);
+    try {
+      const res = await fetch(getApiUrl('/api/transaction-templates'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          name: rawName.slice(0, 80),
+          transactionType: txType,
+          defaultAmount: parsedAmt,
+          sourceWalletId:
+            override?.sourceWalletId !== undefined
+              ? override.sourceWalletId
+              : formData.walletId || null,
+          destinationWalletId:
+            txType === 'Transfer'
+              ? override?.destinationWalletId !== undefined
+                ? override.destinationWalletId
+                : formData.toWalletId || null
+              : null,
+          category:
+            override?.category !== undefined ? override.category : formData.category || null,
+          notesTemplate:
+            override?.notesTemplate !== undefined
+              ? override.notesTemplate
+              : formData.notes.trim() || null,
+          contextId: formData.contextId || null,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (res.ok && json?.template) {
+        setSavedTemplates((prev) => [json.template, ...prev]);
+        setTemplateNotice(`Saved template "${json.template.name}".`);
+      } else {
+        setError(json?.error || 'Could not save template.');
+      }
+    } finally {
+      setSavingTemplate(false);
+    }
+  };
 
   const handleUpdateMedicalProfile = async (next: MedicalInsuranceProfile) => {
     setMedicalProfile(next);
@@ -466,10 +630,8 @@ export default function TransactionForm({
   };
 
   const splitEqually = () => {
-    const amount = Number.parseFloat(formData.amount);
-    if (!Number.isFinite(amount) || amount <= 0 || splits.length === 0) return;
-    const totalPeople = splits.length + 1; // user + each split contact
-    const share = (amount / totalPeople).toFixed(2);
+    const share = computeEqualFriendSplits(formData.amount, splits.length);
+    if (!share) return;
     setSplits((prev) => prev.map((s) => ({ ...s, reimbursable_amount: share })));
   };
 
@@ -477,13 +639,11 @@ export default function TransactionForm({
   const handleTogglePartialPayment = (checked: boolean) => {
     setIsPartialPayment(checked);
     if (checked) {
-      const currentAmt = Number.parseFloat(formData.amount) || 0;
-      if (currentAmt > 0 && !unpaidAmountInput) {
-        // Default: treat current amount as total bill and split 50% paid now / 50% still owed
-        const half = (currentAmt / 2).toFixed(2);
-        setTotalBillInput(currentAmt.toFixed(2));
-        setFormData((prev) => ({ ...prev, amount: half }));
-        setUnpaidAmountInput(half);
+      const next = computePartialPaymentFromToggle(formData.amount, unpaidAmountInput);
+      if (next) {
+        setTotalBillInput(next.totalBill);
+        setFormData((prev) => ({ ...prev, amount: next.paidNow }));
+        setUnpaidAmountInput(next.unpaid);
       }
       if (!unpaidContactName && formData.notes.trim()) {
         setUnpaidContactName(formData.notes.trim());
@@ -493,152 +653,91 @@ export default function TransactionForm({
 
   const handleTotalBillChange = (val: string) => {
     setTotalBillInput(val);
-    const total = Number.parseFloat(val);
-    const paid = Number.parseFloat(formData.amount) || 0;
-    if (Number.isFinite(total) && total > paid) {
-      setUnpaidAmountInput((total - paid).toFixed(2));
-    } else if (Number.isFinite(total) && total > 0 && paid === 0) {
-      const half = (total / 2).toFixed(2);
-      setFormData((prev) => ({ ...prev, amount: half }));
-      setUnpaidAmountInput(half);
+    const next = computePartialPaymentFromTotal(val, formData.amount);
+    if (next) {
+      if (next.paidNow !== undefined) {
+        setFormData((prev) => ({ ...prev, amount: next.paidNow! }));
+      }
+      setUnpaidAmountInput(next.unpaid);
     }
   };
 
   const handlePaidNowChange = (val: string) => {
     setFormData((prev) => ({ ...prev, amount: val }));
     if (isPartialPayment) {
-      const paid = Number.parseFloat(val) || 0;
-      const total = Number.parseFloat(totalBillInput) || 0;
-      const unpaid = Number.parseFloat(unpaidAmountInput) || 0;
-      if (total > paid) {
-        setUnpaidAmountInput((total - paid).toFixed(2));
-      } else if (unpaid > 0) {
-        setTotalBillInput((paid + unpaid).toFixed(2));
+      const next = computePartialPaymentFromPaid(val, totalBillInput, unpaidAmountInput);
+      if (next?.unpaid !== undefined) {
+        setUnpaidAmountInput(next.unpaid);
+      } else if (next?.totalBill !== undefined) {
+        setTotalBillInput(next.totalBill);
       }
     }
   };
 
   const handleUnpaidAmountChange = (val: string) => {
     setUnpaidAmountInput(val);
-    const unpaid = Number.parseFloat(val) || 0;
-    const paid = Number.parseFloat(formData.amount) || 0;
-    if (paid > 0 || unpaid > 0) {
-      setTotalBillInput((paid + unpaid).toFixed(2));
+    const next = computePartialPaymentFromUnpaid(val, formData.amount);
+    if (next) {
+      setTotalBillInput(next.totalBill);
     }
   };
 
   const applyPartialPreset = (paidRatio: number) => {
-    const baseTotal =
-      Number.parseFloat(totalBillInput) ||
-      (Number.parseFloat(formData.amount) || 0) + (Number.parseFloat(unpaidAmountInput) || 0);
-    if (!Number.isFinite(baseTotal) || baseTotal <= 0) return;
-    const nextPaid = Number((baseTotal * paidRatio).toFixed(2));
-    const nextUnpaid = Number((baseTotal - nextPaid).toFixed(2));
-    setTotalBillInput(baseTotal.toFixed(2));
-    setFormData((prev) => ({ ...prev, amount: nextPaid.toFixed(2) }));
-    setUnpaidAmountInput(nextUnpaid.toFixed(2));
+    const next = computePartialPaymentPreset(
+      totalBillInput,
+      formData.amount,
+      unpaidAmountInput,
+      paidRatio
+    );
+    if (!next) return;
+    setTotalBillInput(next.totalBill);
+    setFormData((prev) => ({ ...prev, amount: next.paidNow }));
+    setUnpaidAmountInput(next.unpaid);
   };
 
-  const totalExpenseAmount = Number.parseFloat(formData.amount) || 0;
-  const totalReimbursable = isSplit
-    ? splits.reduce((sum, s) => sum + (Number.parseFloat(s.reimbursable_amount) || 0), 0)
-    : 0;
-  const myNetExpense = Math.max(0, totalExpenseAmount - totalReimbursable);
+  const { totalExpenseAmount, totalReimbursable, myNetExpense } = computeReimbursableSummary(
+    formData.amount,
+    splits,
+    isSplit
+  );
 
   const unpaidNumeric = isPartialPayment ? Number.parseFloat(unpaidAmountInput) || 0 : 0;
   const computedTotalBill = totalExpenseAmount + unpaidNumeric;
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (isSubmittingRef.current) return;
     setError('');
+
+    const validation = validateTransactionFormInput({
+      type: formData.type,
+      amount: formData.amount,
+      walletId: formData.walletId,
+      toWalletId: formData.toWalletId,
+      isSplit,
+      splits,
+      isPartialPayment,
+      unpaidAmountInput,
+      unpaidContactName,
+      loanContactName,
+      loanGivenContactName,
+    });
+    if (!validation.valid) {
+      setError(validation.error || 'Please review the transaction details.');
+      return;
+    }
+
     const amount = Number.parseFloat(formData.amount);
-    if (!Number.isFinite(amount) || amount <= 0) {
-      setError('Enter the amount paid now (must be greater than zero).');
-      return;
-    }
-    if (
-      formData.type === 'Transfer' &&
-      formData.toWalletId &&
-      formData.walletId === formData.toWalletId
-    ) {
-      setError('Source and destination wallets must be different.');
-      return;
-    }
 
-    if (formData.type === 'Expense' && isSplit) {
-      const validSplits = splits.filter(
-        (s) => s.linked_contact_name.trim() || Number.parseFloat(s.reimbursable_amount) > 0
-      );
-      if (validSplits.length === 0) {
-        setError('Please specify at least one person and their reimbursable amount.');
-        return;
-      }
-      for (let i = 0; i < validSplits.length; i++) {
-        const s = validSplits[i];
-        const amt = Number.parseFloat(s.reimbursable_amount);
-        if (!s.linked_contact_name.trim()) {
-          setError(`Please enter the name for split #${i + 1}.`);
-          return;
-        }
-        if (!Number.isFinite(amt) || amt <= 0) {
-          setError(
-            `Reimbursable amount for ${s.linked_contact_name || `split #${i + 1}`} must be greater than zero.`
-          );
-          return;
-        }
-      }
-      if (totalReimbursable > amount) {
-        setError(
-          `Total reimbursable amount (${totalReimbursable.toFixed(2)} MAD) cannot exceed the amount paid now (${amount.toFixed(2)} MAD).`
-        );
-        return;
-      }
-    }
-
-    if (formData.type === 'Expense' && isPartialPayment) {
-      const unpaid = Number.parseFloat(unpaidAmountInput);
-      if (!Number.isFinite(unpaid) || unpaid <= 0) {
-        setError('Please enter the remaining unpaid amount you still owe.');
-        return;
-      }
-      if (!unpaidContactName.trim()) {
-        setError('Please enter who you still owe for the remaining unpaid balance.');
-        return;
-      }
-    }
-
-    if (formData.type === 'Loan Received' && !loanContactName.trim()) {
-      setError('Enter the person you need to repay.');
-      return;
-    }
-
-    if (formData.type === 'Loan Given' && !loanGivenContactName.trim()) {
-      setError('Enter the person you lent money to.');
-      return;
-    }
-
+    isSubmittingRef.current = true;
     setLoading(true);
     try {
       const destWallet = (wallets || []).find((w) => w.id === formData.toWalletId);
-      const destType = destWallet?.type?.toLowerCase();
-      let assignedCategory = formData.category;
-      if (formData.type === 'Loan Received') {
-        assignedCategory = '🤝 Loan Received';
-      } else if (formData.type === 'Loan Given') {
-        assignedCategory = '🤝 Loan Given';
-      } else if (formData.type === 'Transfer') {
-        if (destType === 'investment') {
-          assignedCategory = '📈 Investments';
-        } else if (destType === 'savings') {
-          assignedCategory = '🛟 Emergency & goals Fund';
-        } else if (
-          !assignedCategory ||
-          assignedCategory === '📈 Investments' ||
-          assignedCategory === '🛟 Emergency & goals Fund'
-        ) {
-          assignedCategory = '🔄 Transfer';
-        }
-      }
+      let assignedCategory = resolveAssignedTransactionCategory(
+        formData.type,
+        formData.category,
+        destWallet?.type
+      );
 
       let validatedCategorySplits: Array<{ category: string; amount: number }> | null = null;
       if (formData.type === 'Expense' && isCategorySplit) {
@@ -807,6 +906,9 @@ export default function TransactionForm({
               unpaid_due_date: isPartialPayment && unpaidDueDate ? unpaidDueDate : undefined,
             }
           : {}),
+        ...(!isEditing && templateIdempotencyKey
+          ? { idempotencyKey: templateIdempotencyKey }
+          : {}),
       };
       const response = await fetch(
         getApiUrl(isEditing ? `/api/transactions/${transaction!.id}` : '/api/transactions'),
@@ -820,6 +922,16 @@ export default function TransactionForm({
       if (!response.ok) {
         if (response.status === 401) window.dispatchEvent(new Event('auth:unauthorized'));
         throw new Error(data.error || 'Unable to save the transaction.');
+      }
+
+      if (!isEditing && appliedTemplateId && token) {
+        fetch(getApiUrl(`/api/transaction-templates/${appliedTemplateId}/record-use`), {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        }).catch(() => {});
+        setAppliedTemplateId(null);
+        setTemplateIdempotencyKey(null);
+        setTemplateWarnings([]);
       }
 
       if (!isEditing && formData.type === 'Expense' && declareAsAsset) {
@@ -891,6 +1003,7 @@ export default function TransactionForm({
       console.error(err);
       setError(err instanceof Error ? err.message : 'Unable to save the transaction.');
     } finally {
+      isSubmittingRef.current = false;
       setLoading(false);
     }
   };
@@ -905,11 +1018,16 @@ export default function TransactionForm({
     !(activeCategories as readonly string[]).includes(formData.category);
 
   return (
-    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 backdrop-blur-sm p-4 overflow-y-auto animate-in fade-in duration-200">
+    <div
+      className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 backdrop-blur-sm p-4 overflow-y-auto animate-in fade-in duration-200"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="tx-form-title"
+    >
       <div className="w-full max-w-lg m-auto animate-in zoom-in-95 duration-200">
         <Card className="shadow-2xl border-gray-200 dark:border-gray-700">
           <CardHeader className="flex flex-row items-center justify-between gap-3 pb-3 border-b border-gray-100 dark:border-gray-800">
-            <CardTitle>{isEditing ? 'Edit Transaction' : 'Log Transaction'}</CardTitle>
+            <CardTitle id="tx-form-title">{isEditing ? 'Edit Transaction' : 'Log Transaction'}</CardTitle>
             <Button
               type="button"
               variant="ghost"
@@ -934,6 +1052,86 @@ export default function TransactionForm({
                     new transaction if the type needs to change.
                   </p>
                 )
+              )}
+
+              {/* Phase 8: Smart Transaction Templates Quick Prefill Bar */}
+              {!isEditing && (savedTemplates.length > 0 || templateSuggestions.length > 0) && (
+                <div className="rounded-xl border border-indigo-100 dark:border-indigo-900/50 bg-indigo-50/40 dark:bg-indigo-950/20 p-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-indigo-700 dark:text-indigo-300 flex items-center gap-1.5">
+                      <Zap className="h-3.5 w-3.5" />
+                      Quick Templates (Prefill &amp; Confirm)
+                    </span>
+                    <span className="text-[10px] text-gray-500 dark:text-gray-400">
+                      Never auto-posts
+                    </span>
+                  </div>
+                  {savedTemplates.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {savedTemplates.slice(0, 8).map((tpl) => (
+                        <button
+                          key={tpl.id}
+                          type="button"
+                          onClick={() => handleApplyTemplate(tpl)}
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium border transition-colors ${
+                            appliedTemplateId === tpl.id
+                              ? 'border-indigo-500 bg-indigo-600 text-white'
+                              : 'border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-gray-800 dark:text-gray-200 hover:border-indigo-400'
+                          }`}
+                        >
+                          {tpl.isFavorite && <Star className="h-3 w-3 text-amber-400 fill-amber-400" />}
+                          <span>{tpl.name}</span>
+                          {tpl.defaultAmount ? (
+                            <span className="font-mono text-[10px] opacity-80">
+                              {tpl.defaultAmount.toFixed(0)} MAD
+                            </span>
+                          ) : null}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {templateSuggestions.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-indigo-100/70 dark:border-indigo-900/40">
+                      <span className="text-[10px] text-gray-500 dark:text-gray-400">
+                        Frequent patterns:
+                      </span>
+                      {templateSuggestions.map((s) => (
+                        <button
+                          key={s.signature}
+                          type="button"
+                          disabled={savingTemplate}
+                          onClick={() =>
+                            handleSaveCurrentAsTemplate({
+                              name: s.suggestedName,
+                              transactionType: s.transactionType,
+                              defaultAmount: s.defaultAmount,
+                              sourceWalletId: s.sourceWalletId,
+                              category: s.category,
+                              notesTemplate: s.notesTemplate,
+                            })
+                          }
+                          title={s.reason}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-dashed border-indigo-300 dark:border-indigo-800 bg-white/80 dark:bg-gray-900/60 text-[11px] text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/50"
+                        >
+                          <Plus className="h-3 w-3" />
+                          Save &ldquo;{s.suggestedName}&rdquo; ({s.occurrences}×)
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {templateWarnings.map((w, idx) => (
+                    <p key={idx} className="text-[11px] text-amber-700 dark:text-amber-300 flex items-center gap-1">
+                      <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                      {w}
+                    </p>
+                  ))}
+                  {templateNotice && (
+                    <p className="text-[11px] text-emerald-700 dark:text-emerald-300 flex items-center gap-1">
+                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                      {templateNotice}
+                    </p>
+                  )}
+                </div>
               )}
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div className="space-y-2">
@@ -1886,6 +2084,21 @@ export default function TransactionForm({
               )}
 
               <div className="flex flex-col sm:flex-row gap-2 pt-2">
+                {!isEditing &&
+                  (formData.type === 'Expense' ||
+                    formData.type === 'Income' ||
+                    formData.type === 'Transfer') && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      disabled={loading || savingTemplate || !isEditable}
+                      onClick={() => handleSaveCurrentAsTemplate()}
+                      className="text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800 hover:bg-indigo-50 dark:hover:bg-indigo-950/30"
+                    >
+                      <BookmarkPlus className="mr-2 h-4 w-4" />
+                      {savingTemplate ? 'Saving...' : 'Save as Template'}
+                    </Button>
+                  )}
                 {isEditing && !isPayroll && onDelete && !confirmDelete && (
                   <Button
                     type="button"
@@ -1901,6 +2114,7 @@ export default function TransactionForm({
                 <Button
                   type="submit"
                   className="flex-1"
+                  aria-busy={loading}
                   disabled={loading || isDeleting || !isEditable}
                 >
                   {loading ? 'Saving...' : isEditing ? 'Save Changes' : 'Save Transaction'}
