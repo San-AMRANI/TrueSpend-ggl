@@ -74,7 +74,8 @@ test('PGlite migration runner initializes clean DB, records ledger checksum, and
       'journal_lines',
       'cycle_closeout_runs',
       'wishlist_items',
-      'schema_migrations',
+      'transaction_templates',
+      '_truespend_schema_migrations',
       '_truespend_schema_meta',
     ]) {
       assert.equal(tableNames.has(expected), true, `Expected table ${expected} to exist`);
@@ -120,6 +121,18 @@ test('migration runner upgrades safely from an older legacy schema fixture while
     await executor.query(
       `INSERT INTO "_truespend_schema_meta" ("id", "schema_version") VALUES (1, 2025010101)`
     );
+    // Also simulate a pre-existing incompatible schema_migrations table (e.g. from an older tool)
+    await executor.query(
+      `CREATE TABLE "schema_migrations" (
+        "id" serial PRIMARY KEY,
+        "hash" text NOT NULL,
+        "created_at" bigint NOT NULL
+      )`
+    );
+    await executor.query(
+      `INSERT INTO "schema_migrations" ("hash", "created_at") VALUES ('legacy_hash_0001', 1700000000)`
+    );
+
     const legacyUserId = crypto.randomUUID();
     await executor.query(
       `INSERT INTO "users" ("id", "email", "password_hash", "name") VALUES ($1, $2, $3, $4)`,
@@ -129,6 +142,11 @@ test('migration runner upgrades safely from an older legacy schema fixture while
     const upgrade = await runSchemaMigrations(executor);
     assert.equal(upgrade.skipped, false);
     assert.equal(upgrade.version, CURRENT_SCHEMA_VERSION);
+
+    // Confirm pre-existing schema_migrations table was NOT touched or broken
+    const foreignMigrations = await executor.query(`SELECT "hash" FROM "schema_migrations"`);
+    assert.equal(foreignMigrations.rows.length, 1);
+    assert.equal(foreignMigrations.rows[0].hash, 'legacy_hash_0001');
 
     // Confirm legacy user row survived and new columns were added
     const userRes = await executor.query(
@@ -175,9 +193,9 @@ test('failed required DDL statement NEVER advances schema version, records failu
     );
     assert.equal(Number(metaAfterFailure.rows[0].schema_version), 1001);
 
-    // schema_migrations ledger MUST record failed status & failed_label
+    // _truespend_schema_migrations ledger MUST record failed status & failed_label
     const ledgerAfterFailure = await executor.query(
-      `SELECT "status", "failed_label", "error_message" FROM "schema_migrations" WHERE "version" = 1002`
+      `SELECT "status", "failed_label", "error_message" FROM "_truespend_schema_migrations" WHERE "version" = 1002`
     );
     assert.equal(ledgerAfterFailure.rows[0].status, 'failed');
     assert.equal(ledgerAfterFailure.rows[0].failed_label, 'broken required alter');
@@ -203,7 +221,7 @@ test('failed required DDL statement NEVER advances schema version, records failu
     assert.equal(Number(metaAfterRecovery.rows[0].schema_version), 1002);
 
     const ledgerAfterRecovery = await executor.query(
-      `SELECT "status", "failed_label", "optional_warnings_count" FROM "schema_migrations" WHERE "version" = 1002`
+      `SELECT "status", "failed_label", "optional_warnings_count" FROM "_truespend_schema_migrations" WHERE "version" = 1002`
     );
     assert.equal(ledgerAfterRecovery.rows[0].status, 'applied');
     assert.equal(ledgerAfterRecovery.rows[0].failed_label, null);

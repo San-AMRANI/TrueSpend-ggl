@@ -1547,7 +1547,7 @@ export function computeMigrationChecksum(statements: ReadonlyArray<DDLStatement>
 
 async function ensureMigrationLedgerTables(pool: MigrationQueryExecutor): Promise<void> {
   await pool.query(
-    `CREATE TABLE IF NOT EXISTS "schema_migrations" (
+    `CREATE TABLE IF NOT EXISTS "_truespend_schema_migrations" (
       "version" bigint PRIMARY KEY,
       "checksum" text NOT NULL,
       "description" text NOT NULL DEFAULT '',
@@ -1592,13 +1592,13 @@ export async function runSchemaMigrations(
   const requiredStatements = statements.filter((s) => !s.optional);
   const optionalStatements = statements.filter((s) => s.optional);
 
-  // Fast path: verify BOTH legacy meta stamp AND schema_migrations ledger checksum/status
+  // Fast path: verify BOTH legacy meta stamp AND _truespend_schema_migrations ledger checksum/status
   if (!options?.force) {
     try {
       const [metaRes, ledgerRes] = await Promise.all([
         pool.query(`SELECT "schema_version" FROM "_truespend_schema_meta" WHERE "id" = 1 LIMIT 1`),
         pool.query(
-          `SELECT "version", "checksum", "status" FROM "schema_migrations" WHERE "version" = $1 LIMIT 1`,
+          `SELECT "version", "checksum", "status" FROM "_truespend_schema_migrations" WHERE "version" = $1 LIMIT 1`,
           [targetVersion]
         ),
       ]);
@@ -1630,7 +1630,7 @@ export async function runSchemaMigrations(
 
   // Mark migration attempt as running in the ledger before applying DDL
   await pool.query(
-    `INSERT INTO "schema_migrations" (
+    `INSERT INTO "_truespend_schema_migrations" (
       "version", "checksum", "description", "status",
       "statements_total", "statements_applied", "optional_warnings_count",
       "failed_label", "error_message", "metadata_json", "applied_at"
@@ -1656,7 +1656,7 @@ export async function runSchemaMigrations(
   );
 
   // Run required DDL sequentially to preserve enum/table/FK ordering.
-  // If ANY required statement fails, record the failure in schema_migrations and DO NOT advance _truespend_schema_meta.
+  // If ANY required statement fails, record the failure in _truespend_schema_migrations and DO NOT advance _truespend_schema_meta.
   let requiredApplied = 0;
   for (const stmt of requiredStatements) {
     try {
@@ -1667,7 +1667,7 @@ export async function runSchemaMigrations(
       console.error(`[DB Init] Required migration failed (${stmt.label}):`, sanitizedMsg);
       try {
         await pool.query(
-          `UPDATE "schema_migrations"
+          `UPDATE "_truespend_schema_migrations"
            SET "status" = 'failed',
                "statements_applied" = $2,
                "failed_label" = $3,
@@ -1710,7 +1710,7 @@ export async function runSchemaMigrations(
     optionalWarningLabels: optionalWarnings.map((w) => w.label),
   });
   await pool.query(
-    `UPDATE "schema_migrations"
+    `UPDATE "_truespend_schema_migrations"
      SET "status" = 'applied',
          "statements_applied" = $2,
          "optional_warnings_count" = $3,
@@ -1753,7 +1753,7 @@ export async function getSchemaMigrationStatus(pool?: MigrationQueryExecutor): P
     const [metaRes, ledgerRes] = await Promise.all([
       executor.query(`SELECT "schema_version" FROM "_truespend_schema_meta" WHERE "id" = 1 LIMIT 1`),
       executor.query(
-        `SELECT "version", "checksum", "status" FROM "schema_migrations" ORDER BY "version" DESC LIMIT 1`
+        `SELECT "version", "checksum", "status" FROM "_truespend_schema_migrations" ORDER BY "version" DESC LIMIT 1`
       ),
     ]);
     const metaVersion = metaRes.rows?.[0]?.schema_version ? Number(metaRes.rows[0].schema_version) : null;
