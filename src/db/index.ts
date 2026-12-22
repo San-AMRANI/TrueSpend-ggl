@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { PGlite } from '@electric-sql/pglite';
@@ -175,7 +176,13 @@ export async function closeDatabase(): Promise<void> {
   }
 }
 
-const CORE_DDL_STATEMENTS: Array<{ sql: string; optional?: boolean; label: string }> = [
+export interface DDLStatement {
+  sql: string;
+  optional?: boolean;
+  label: string;
+}
+
+export const CORE_DDL_STATEMENTS: DDLStatement[] = [
   // Enum types (idempotent)
   {
     label: 'enum transaction_type',
@@ -1475,17 +1482,297 @@ const CORE_DDL_STATEMENTS: Array<{ sql: string; optional?: boolean; label: strin
   },
   {
     label: 'users.medical_insurance_json',
-    optional: true,
     sql: `ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "medical_insurance_json" text`,
   },
   {
     label: 'transactions.medical_claim_json',
-    optional: true,
     sql: `ALTER TABLE "transactions" ADD COLUMN IF NOT EXISTS "medical_claim_json" text`,
+  },
+  {
+    label: 'table transaction_templates',
+    sql: `CREATE TABLE IF NOT EXISTS "transaction_templates" (
+      "id" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,
+      "user_id" uuid NOT NULL REFERENCES "users"("id") ON DELETE CASCADE,
+      "name" text NOT NULL,
+      "transaction_type" text NOT NULL,
+      "default_amount" numeric,
+      "currency" text DEFAULT 'MAD' NOT NULL,
+      "source_wallet_id" uuid REFERENCES "wallets"("id") ON DELETE SET NULL,
+      "destination_wallet_id" uuid REFERENCES "wallets"("id") ON DELETE SET NULL,
+      "category" text,
+      "merchant_canonical" text,
+      "notes_template" text,
+      "context_id" uuid REFERENCES "financial_contexts"("id") ON DELETE SET NULL,
+      "is_favorite" boolean DEFAULT false NOT NULL,
+      "usage_count" integer DEFAULT 0 NOT NULL,
+      "last_used_at" timestamp,
+      "created_at" timestamp DEFAULT now() NOT NULL,
+      "updated_at" timestamp DEFAULT now() NOT NULL
+    )`,
+  },
+  {
+    label: 'idx transaction_templates_user_usage_idx',
+    optional: true,
+    sql: `CREATE INDEX IF NOT EXISTS "transaction_templates_user_usage_idx" ON "transaction_templates"("user_id", "is_favorite", "usage_count" DESC)`,
   },
 ];
 
-const CURRENT_SCHEMA_VERSION = 2026121901;
+export const CURRENT_SCHEMA_VERSION = 2026122202;
+export const SCHEMA_MIGRATION_DESCRIPTION = 'TrueSpend 2.0 Flagship schema (Smart Transaction Templates)';
+
+export interface MigrationQueryExecutor {
+  query: (text: string, params?: any[]) => Promise<{ rows: any[] }>;
+}
+
+export interface MigrationRunResult {
+  version: number;
+  checksum: string;
+  skipped: boolean;
+  requiredTotal: number;
+  requiredApplied: number;
+  optionalTotal: number;
+  optionalApplied: number;
+  optionalWarnings: Array<{ label: string; message: string }>;
+}
+
+export function computeMigrationChecksum(statements: ReadonlyArray<DDLStatement>): string {
+  const hash = crypto.createHash('sha256');
+  for (const stmt of statements) {
+    if (!stmt.optional) {
+      hash.update(`${stmt.label}\n${stmt.sql.trim()}\n---\n`, 'utf8');
+    }
+  }
+  return hash.digest('hex');
+}
+
+async function ensureMigrationLedgerTables(pool: MigrationQueryExecutor): Promise<void> {
+  await pool.query(
+    `CREATE TABLE IF NOT EXISTS "schema_migrations" (
+      "version" bigint PRIMARY KEY,
+      "checksum" text NOT NULL,
+      "description" text NOT NULL DEFAULT '',
+      "status" text NOT NULL DEFAULT 'running',
+      "statements_total" integer NOT NULL DEFAULT 0,
+      "statements_applied" integer NOT NULL DEFAULT 0,
+      "optional_warnings_count" integer NOT NULL DEFAULT 0,
+      "failed_label" text,
+      "error_message" text,
+      "metadata_json" text NOT NULL DEFAULT '{}',
+      "applied_at" timestamp NOT NULL DEFAULT now()
+    )`
+  );
+  await pool.query(
+    `CREATE TABLE IF NOT EXISTS "_truespend_schema_meta" (
+      "id" integer PRIMARY KEY,
+      "schema_version" bigint NOT NULL,
+      "updated_at" timestamp DEFAULT now()
+    )`
+  );
+  // Upgrade legacy integer column if an older instance created schema_version as int4
+  try {
+    await pool.query(`ALTER TABLE "_truespend_schema_meta" ALTER COLUMN "schema_version" TYPE bigint`);
+  } catch {
+    // Already bigint or table newly created
+  }
+}
+
+export async function runSchemaMigrations(
+  pool: MigrationQueryExecutor,
+  options?: {
+    statements?: ReadonlyArray<DDLStatement>;
+    version?: number;
+    description?: string;
+    force?: boolean;
+  }
+): Promise<MigrationRunResult> {
+  const statements = options?.statements ?? CORE_DDL_STATEMENTS;
+  const targetVersion = options?.version ?? CURRENT_SCHEMA_VERSION;
+  const description = options?.description ?? SCHEMA_MIGRATION_DESCRIPTION;
+  const checksum = computeMigrationChecksum(statements);
+  const requiredStatements = statements.filter((s) => !s.optional);
+  const optionalStatements = statements.filter((s) => s.optional);
+
+  // Fast path: verify BOTH legacy meta stamp AND schema_migrations ledger checksum/status
+  if (!options?.force) {
+    try {
+      const [metaRes, ledgerRes] = await Promise.all([
+        pool.query(`SELECT "schema_version" FROM "_truespend_schema_meta" WHERE "id" = 1 LIMIT 1`),
+        pool.query(
+          `SELECT "version", "checksum", "status" FROM "schema_migrations" WHERE "version" = $1 LIMIT 1`,
+          [targetVersion]
+        ),
+      ]);
+      const metaVersion = Number(metaRes.rows?.[0]?.schema_version);
+      const ledgerRow = ledgerRes.rows?.[0];
+      if (
+        metaVersion === targetVersion &&
+        ledgerRow &&
+        ledgerRow.status === 'applied' &&
+        ledgerRow.checksum === checksum
+      ) {
+        return {
+          version: targetVersion,
+          checksum,
+          skipped: true,
+          requiredTotal: requiredStatements.length,
+          requiredApplied: 0,
+          optionalTotal: optionalStatements.length,
+          optionalApplied: 0,
+          optionalWarnings: [],
+        };
+      }
+    } catch {
+      // Ledger or meta table not initialized yet — proceed with migration run
+    }
+  }
+
+  await ensureMigrationLedgerTables(pool);
+
+  // Mark migration attempt as running in the ledger before applying DDL
+  await pool.query(
+    `INSERT INTO "schema_migrations" (
+      "version", "checksum", "description", "status",
+      "statements_total", "statements_applied", "optional_warnings_count",
+      "failed_label", "error_message", "metadata_json", "applied_at"
+    ) VALUES ($1, $2, $3, 'running', $4, 0, 0, NULL, NULL, $5, now())
+    ON CONFLICT ("version") DO UPDATE SET
+      "checksum" = EXCLUDED."checksum",
+      "description" = EXCLUDED."description",
+      "status" = 'running',
+      "statements_total" = EXCLUDED."statements_total",
+      "statements_applied" = 0,
+      "optional_warnings_count" = 0,
+      "failed_label" = NULL,
+      "error_message" = NULL,
+      "metadata_json" = EXCLUDED."metadata_json",
+      "applied_at" = now()`,
+    [
+      targetVersion,
+      checksum,
+      description,
+      requiredStatements.length,
+      JSON.stringify({ optionalTotal: optionalStatements.length }),
+    ]
+  );
+
+  // Run required DDL sequentially to preserve enum/table/FK ordering.
+  // If ANY required statement fails, record the failure in schema_migrations and DO NOT advance _truespend_schema_meta.
+  let requiredApplied = 0;
+  for (const stmt of requiredStatements) {
+    try {
+      await pool.query(stmt.sql);
+      requiredApplied += 1;
+    } catch (err: any) {
+      const sanitizedMsg = String(err?.message || err || 'Unknown migration error').slice(0, 500);
+      console.error(`[DB Init] Required migration failed (${stmt.label}):`, sanitizedMsg);
+      try {
+        await pool.query(
+          `UPDATE "schema_migrations"
+           SET "status" = 'failed',
+               "statements_applied" = $2,
+               "failed_label" = $3,
+               "error_message" = $4,
+               "applied_at" = now()
+           WHERE "version" = $1`,
+          [targetVersion, requiredApplied, stmt.label, sanitizedMsg]
+        );
+      } catch (ledgerErr: any) {
+        console.error('[DB Init] Could not record failed migration status:', ledgerErr?.message || ledgerErr);
+      }
+      throw err;
+    }
+  }
+
+  // Run optional optimization/index statements in parallel chunks; notices do not block required schema readiness
+  const optionalWarnings: Array<{ label: string; message: string }> = [];
+  let optionalApplied = 0;
+  const CHUNK_SIZE = 8;
+  for (let i = 0; i < optionalStatements.length; i += CHUNK_SIZE) {
+    const chunk = optionalStatements.slice(i, i + CHUNK_SIZE);
+    await Promise.all(
+      chunk.map(async (stmt) => {
+        try {
+          await pool.query(stmt.sql);
+          optionalApplied += 1;
+        } catch (err: any) {
+          const message = String(err?.message || err || 'Optional DDL notice').slice(0, 240);
+          optionalWarnings.push({ label: stmt.label, message });
+          console.warn(`[DB Init] Optional migration notice (${stmt.label}):`, message);
+        }
+      })
+    );
+  }
+
+  // Only after ALL required statements succeeded, mark ledger applied and advance schema version meta
+  const metadataJson = JSON.stringify({
+    optionalTotal: optionalStatements.length,
+    optionalApplied,
+    optionalWarningLabels: optionalWarnings.map((w) => w.label),
+  });
+  await pool.query(
+    `UPDATE "schema_migrations"
+     SET "status" = 'applied',
+         "statements_applied" = $2,
+         "optional_warnings_count" = $3,
+         "failed_label" = NULL,
+         "error_message" = NULL,
+         "metadata_json" = $4,
+         "applied_at" = now()
+     WHERE "version" = $1`,
+    [targetVersion, requiredApplied, optionalWarnings.length, metadataJson]
+  );
+
+  await pool.query(
+    `INSERT INTO "_truespend_schema_meta" ("id", "schema_version", "updated_at")
+     VALUES (1, $1, now())
+     ON CONFLICT ("id") DO UPDATE SET "schema_version" = EXCLUDED."schema_version", "updated_at" = now()`,
+    [targetVersion]
+  );
+
+  return {
+    version: targetVersion,
+    checksum,
+    skipped: false,
+    requiredTotal: requiredStatements.length,
+    requiredApplied,
+    optionalTotal: optionalStatements.length,
+    optionalApplied,
+    optionalWarnings,
+  };
+}
+
+export async function getSchemaMigrationStatus(pool?: MigrationQueryExecutor): Promise<{
+  targetVersion: number;
+  appliedVersion: number | null;
+  status: string;
+  checksumMatch: boolean;
+}> {
+  const executor = pool ?? createPool();
+  const expectedChecksum = computeMigrationChecksum(CORE_DDL_STATEMENTS);
+  try {
+    const [metaRes, ledgerRes] = await Promise.all([
+      executor.query(`SELECT "schema_version" FROM "_truespend_schema_meta" WHERE "id" = 1 LIMIT 1`),
+      executor.query(
+        `SELECT "version", "checksum", "status" FROM "schema_migrations" ORDER BY "version" DESC LIMIT 1`
+      ),
+    ]);
+    const metaVersion = metaRes.rows?.[0]?.schema_version ? Number(metaRes.rows[0].schema_version) : null;
+    const latest = ledgerRes.rows?.[0];
+    return {
+      targetVersion: CURRENT_SCHEMA_VERSION,
+      appliedVersion: metaVersion,
+      status: latest?.status || (metaVersion === CURRENT_SCHEMA_VERSION ? 'applied' : 'uninitialized'),
+      checksumMatch: Boolean(latest && latest.checksum === expectedChecksum && latest.status === 'applied'),
+    };
+  } catch {
+    return {
+      targetVersion: CURRENT_SCHEMA_VERSION,
+      appliedVersion: null,
+      status: 'uninitialized',
+      checksumMatch: false,
+    };
+  }
+}
 
 export async function ensureDatabaseSchema(): Promise<void> {
   if (!global._schemaReadyPromise) {
@@ -1521,57 +1808,7 @@ export async function ensureDatabaseSchema(): Promise<void> {
         }
       }
 
-      // Fast path: 1-query schema version check avoids re-running 220+ DDL statements on every cold start
-      try {
-        const metaRes = await pool.query(
-          `SELECT "schema_version" FROM "_truespend_schema_meta" WHERE "id" = 1 LIMIT 1`
-        );
-        if (Number(metaRes.rows?.[0]?.schema_version) === CURRENT_SCHEMA_VERSION) {
-          return;
-        }
-      } catch {
-        // Table doesn't exist yet — proceed with full schema initialization
-      }
-
-      const criticalStatements = CORE_DDL_STATEMENTS.filter((s) => !s.optional);
-      const optionalStatements = CORE_DDL_STATEMENTS.filter((s) => s.optional);
-
-      // Run critical statements sequentially (or batched in pg) to preserve FK/enum ordering
-      for (const stmt of criticalStatements) {
-        try {
-          await pool.query(stmt.sql);
-        } catch (err: any) {
-          console.error(`[DB Init] Critical migration error (${stmt.label}):`, err?.message || err);
-          throw err;
-        }
-      }
-
-      // Run optional ALTER/INDEX statements in parallel chunks of 8 instead of 1-by-1 serial round-trips
-      const CHUNK_SIZE = 8;
-      for (let i = 0; i < optionalStatements.length; i += CHUNK_SIZE) {
-        const chunk = optionalStatements.slice(i, i + CHUNK_SIZE);
-        await Promise.all(
-          chunk.map(async (stmt) => {
-            try {
-              await pool.query(stmt.sql);
-            } catch (err: any) {
-              console.warn(`[DB Init] Optional migration notice (${stmt.label}):`, err?.message || err);
-            }
-          })
-        );
-      }
-
-      try {
-        await pool.query(
-          `CREATE TABLE IF NOT EXISTS "_truespend_schema_meta" ("id" integer PRIMARY KEY, "schema_version" integer NOT NULL, "updated_at" timestamp DEFAULT now())`
-        );
-        await pool.query(
-          `INSERT INTO "_truespend_schema_meta" ("id", "schema_version", "updated_at") VALUES (1, $1, now()) ON CONFLICT ("id") DO UPDATE SET "schema_version" = EXCLUDED."schema_version", "updated_at" = now()`,
-          [CURRENT_SCHEMA_VERSION]
-        );
-      } catch (err: any) {
-        console.warn('[DB Init] Schema meta stamp notice:', err?.message || err);
-      }
+      await runSchemaMigrations(pool);
     })().catch((err) => {
       global._schemaReadyPromise = undefined;
       throw err;

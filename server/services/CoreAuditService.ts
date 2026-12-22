@@ -29,6 +29,13 @@ import {
 } from '../../src/db/schema.js';
 import { pushService } from './PushService.js';
 import { getGlCodeForWallet, isCreditLiabilitySubtype } from '../../src/lib/accountTaxonomy.js';
+import { isJournalBalanced, mulMoney, roundMoney } from '../../src/lib/money.js';
+import {
+  assertValidReviewTransition,
+  mapDecisionActionToTargetStatus,
+  normalizeConfidenceScore,
+} from '../../src/features/capture/domain/reviewLifecycle.js';
+import { ApiError } from '../utils/apiContract.js';
 
 export type DbExecutor = typeof db | Parameters<Parameters<typeof db.transaction>[0]>[0];
 
@@ -338,11 +345,10 @@ export class CoreAuditService {
         options.preloadedWallets
       );
 
-      const totalDebit = lines.reduce((sum, l) => sum + Number(l.debitMad || 0), 0);
-      const totalCredit = lines.reduce((sum, l) => sum + Number(l.creditMad || 0), 0);
-      if (Math.abs(totalDebit - totalCredit) > 0.01) {
+      const balanceCheck = isJournalBalanced(lines, 'MAD');
+      if (!balanceCheck.balanced) {
         throw new Error(
-          `Double-entry accounting invariant violation: debits (${totalDebit.toFixed(2)}) != credits (${totalCredit.toFixed(2)})`
+          `Double-entry accounting invariant violation: debits (${balanceCheck.totalDebits.toFixed(2)}) != credits (${balanceCheck.totalCredits.toFixed(2)})`
         );
       }
 
@@ -1134,8 +1140,8 @@ export class CoreAuditService {
         userId,
         sourceType: dto.sourceType || 'receipt_ocr',
         status: 'Needs Review',
-        confidenceScore: String(dto.confidenceScore ?? 0.85),
-        parsedAmount: String(Math.abs(Number(dto.parsedAmount || 0))),
+        confidenceScore: String(normalizeConfidenceScore(dto.confidenceScore ?? 0.85)),
+        parsedAmount: String(Math.abs(roundMoney(dto.parsedAmount || 0, 2))),
         parsedCurrency: (dto.parsedCurrency || 'MAD').toUpperCase(),
         parsedDate: dto.parsedDate || new Date().toISOString().slice(0, 10),
         parsedDescription: dto.parsedDescription || 'Captured Financial Item',
@@ -1165,39 +1171,16 @@ export class CoreAuditService {
       .select()
       .from(financialReviewItems)
       .where(and(eq(financialReviewItems.id, itemId), eq(financialReviewItems.userId, userId)));
-    if (!item) throw new Error('Review item not found');
-
-    if (decision.action === 'reject' || decision.action === 'mark_duplicate') {
-      const [updated] = await db
-        .update(financialReviewItems)
-        .set({
-          status: decision.action === 'reject' ? 'Rejected' : 'Duplicate',
-          decisionNotes: decision.decisionNotes || null,
-          updatedAt: new Date(),
-        })
-        .where(and(eq(financialReviewItems.id, itemId), eq(financialReviewItems.userId, userId)))
-        .returning();
-      return { item: updated, transaction: null };
-    }
-
-    if (decision.action === 'link_existing') {
-      const targetTxId = decision.linkedTransactionId || item.linkedTransactionId;
-      if (!targetTxId) throw new Error('Please select an existing transaction to link');
-      const [updated] = await db
-        .update(financialReviewItems)
-        .set({
-          status: 'Linked',
-          linkedTransactionId: targetTxId,
-          decisionNotes: decision.decisionNotes || 'Linked to existing transaction',
-          updatedAt: new Date(),
-        })
-        .where(and(eq(financialReviewItems.id, itemId), eq(financialReviewItems.userId, userId)))
-        .returning();
-      return { item: updated, transaction: null };
+    if (!item) {
+      throw new ApiError(404, 'NOT_FOUND', 'Review item not found');
     }
 
     // Idempotency: if already posted atomically, return existing linked transaction
-    if (item.status === 'Posted' && item.linkedTransactionId) {
+    if (
+      decision.action === 'post_transaction' &&
+      item.status === 'Posted' &&
+      item.linkedTransactionId
+    ) {
       const [existingLinkedTx] = await db
         .select()
         .from(transactions)
@@ -1208,15 +1191,66 @@ export class CoreAuditService {
       }
     }
 
+    // Enforce explicit Review Inbox lifecycle state machine (Phase 5 / Roadmap §5.1)
+    const targetStatus = mapDecisionActionToTargetStatus(decision.action);
+    assertValidReviewTransition(item.status, targetStatus);
+
+    if (decision.action === 'reject' || decision.action === 'mark_duplicate') {
+      const [updated] = await db
+        .update(financialReviewItems)
+        .set({
+          status: targetStatus,
+          decisionNotes: decision.decisionNotes || null,
+          updatedAt: new Date(),
+        })
+        .where(and(eq(financialReviewItems.id, itemId), eq(financialReviewItems.userId, userId)))
+        .returning();
+      return { item: updated, transaction: null };
+    }
+
+    if (decision.action === 'link_existing') {
+      const targetTxId = decision.linkedTransactionId || item.linkedTransactionId;
+      if (!targetTxId) {
+        throw new ApiError(400, 'VALIDATION_ERROR', 'Please select an existing transaction to link');
+      }
+      // Enforce tenant ownership on target transaction before linking
+      const [ownedTx] = await db
+        .select({ id: transactions.id })
+        .from(transactions)
+        .where(and(eq(transactions.id, targetTxId), eq(transactions.userId, userId)))
+        .limit(1);
+      if (!ownedTx) {
+        throw new ApiError(404, 'NOT_FOUND', 'Linked transaction not found in your account.');
+      }
+
+      const [updated] = await db
+        .update(financialReviewItems)
+        .set({
+          status: 'Linked',
+          linkedTransactionId: ownedTx.id,
+          decisionNotes: decision.decisionNotes || 'Linked to existing transaction',
+          updatedAt: new Date(),
+        })
+        .where(and(eq(financialReviewItems.id, itemId), eq(financialReviewItems.userId, userId)))
+        .returning();
+      return { item: updated, transaction: null };
+    }
+
     const idempKey = `review-item-${item.id}`;
-    const nativeAmt = Number(decision.amount ?? item.parsedAmount ?? 0);
+    const nativeAmt = roundMoney(decision.amount ?? item.parsedAmount ?? 0, 2);
+    if (!Number.isFinite(nativeAmt) || nativeAmt <= 0) {
+      throw new ApiError(400, 'VALIDATION_ERROR', 'Transaction amount must be greater than zero.');
+    }
 
     // Post as a verified transaction + balanced journal entry inside one atomic DB transaction
     return await db.transaction(async (txDb) => {
       const userWallets = await txDb.select().from(wallets).where(eq(wallets.userId, userId));
+      if (decision.walletId && !userWallets.some((w) => w.id === decision.walletId)) {
+        throw new ApiError(403, 'FORBIDDEN', 'Selected wallet does not belong to your account.');
+      }
       const targetWalletId =
         decision.walletId ||
-        item.walletId ||
+        (item.walletId && userWallets.some((w) => w.id === item.walletId) ? item.walletId : null) ||
         userWallets.find((w) => w.isMain)?.id ||
         userWallets[0]?.id ||
         null;
@@ -1228,7 +1262,10 @@ export class CoreAuditService {
         undefined,
         txDb
       );
-      const madAmt = Number((nativeAmt * rate).toFixed(2));
+      const madAmt =
+        (item.parsedCurrency || 'MAD').toUpperCase() === 'MAD'
+          ? nativeAmt
+          : mulMoney(nativeAmt, rate, 2);
 
       const existingTxRows = await txDb
         .select()

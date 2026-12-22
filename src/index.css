@@ -783,6 +783,92 @@ html[data-surface="elevated"] .ts-card {
   display: none;
 }
 
+/* ============================================================================
+   PHASE 3: SEMANTIC DESIGN & CHART TOKENS (All 12 Light & Dark Themes)
+   Maps dynamically onto each theme's palette without overriding theme identity.
+   ============================================================================ */
+:root,
+html.light {
+  --ts-surface-canvas: var(--color-gray-50, #f8fafc);
+  --ts-surface-card: var(--color-white, #ffffff);
+  --ts-surface-subtle: var(--color-gray-100, #f1f5f9);
+  --ts-border-subtle: var(--color-gray-200, #e2e8f0);
+  --ts-border-strong: var(--color-gray-300, #cbd5e1);
+  --ts-text-primary: var(--color-gray-900, #0f172a);
+  --ts-text-secondary: var(--color-gray-600, #475569);
+  --ts-text-muted: var(--color-gray-500, #64748b);
+  --ts-accent: var(--color-indigo-600, #4f46e5);
+  --ts-accent-hover: var(--color-indigo-700, #4338ca);
+  --ts-focus-ring: var(--color-indigo-500, #6366f1);
+
+  /* Semantic Statuses */
+  --ts-status-positive: var(--color-emerald-600, #059669);
+  --ts-status-negative: #dc2626;
+  --ts-status-warning: #d97706;
+  --ts-status-info: var(--color-blue-600, #2563eb);
+
+  /* Semantic Chart Palette */
+  --ts-chart-income: var(--color-emerald-600, #059669);
+  --ts-chart-expense: #e11d48;
+  --ts-chart-savings: var(--color-indigo-600, #4f46e5);
+  --ts-chart-investment: var(--color-violet-600, #7c3aed);
+  --ts-chart-debt: #d97706;
+  --ts-chart-forecast: #0284c7;
+  --ts-chart-grid: rgba(100, 116, 139, 0.16);
+  --ts-chart-axis: var(--color-gray-500, #64748b);
+}
+
+html.dark {
+  --ts-surface-canvas: var(--color-gray-950, #030712);
+  --ts-surface-card: var(--color-gray-900, #111827);
+  --ts-surface-subtle: var(--color-gray-800, #1f2937);
+  --ts-border-subtle: var(--color-gray-800, #1f2937);
+  --ts-border-strong: var(--color-gray-700, #374151);
+  --ts-text-primary: var(--color-gray-50, #f9fafb);
+  --ts-text-secondary: var(--color-gray-300, #d1d5db);
+  --ts-text-muted: var(--color-gray-400, #9ca3af);
+  --ts-accent: var(--color-indigo-500, #6366f1);
+  --ts-accent-hover: var(--color-indigo-400, #818cf8);
+  --ts-focus-ring: var(--color-indigo-400, #818cf8);
+
+  /* Semantic Statuses */
+  --ts-status-positive: #34d399;
+  --ts-status-negative: #f87171;
+  --ts-status-warning: #fbbf24;
+  --ts-status-info: #60a5fa;
+
+  /* Semantic Chart Palette */
+  --ts-chart-income: #34d399;
+  --ts-chart-expense: #fb7185;
+  --ts-chart-savings: var(--color-indigo-400, #818cf8);
+  --ts-chart-investment: #a78bfa;
+  --ts-chart-debt: #fbbf24;
+  --ts-chart-forecast: #38bdf8;
+  --ts-chart-grid: rgba(148, 163, 184, 0.14);
+  --ts-chart-axis: var(--color-gray-400, #9ca3af);
+}
+
+/* Keyboard Skip-to-Main-Content Landmark */
+.ts-skip-link {
+  position: fixed;
+  top: -100px;
+  left: 1rem;
+  z-index: 200;
+  padding: 0.5rem 0.875rem;
+  border-radius: 0.5rem;
+  background-color: var(--ts-accent);
+  color: #ffffff;
+  font-size: 0.875rem;
+  font-weight: 600;
+  box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.25);
+  transition: top 140ms ease;
+}
+.ts-skip-link:focus {
+  top: 0.75rem;
+  outline: 2px solid var(--ts-focus-ring);
+  outline-offset: 2px;
+}
+
 /* Reduced-Motion Accessibility Guard */
 @media (prefers-reduced-motion: reduce) {
   *,

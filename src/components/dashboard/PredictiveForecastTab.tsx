@@ -43,11 +43,13 @@ import {
   Payroll,
   Subscription,
   Transaction,
+  Wallet,
 } from '../../types';
 import {
   computeHolisticForecast,
   WhatIfScenarioParams,
 } from '../../lib/predictiveEngine';
+import { WalletForecastPanel } from './WalletForecastPanel';
 
 interface PredictiveForecastTabProps {
   kpis: KPI | null;
@@ -87,8 +89,12 @@ export const PredictiveForecastTab: React.FC<PredictiveForecastTabProps> = ({
   const [whatIf, setWhatIf] = useState<WhatIfScenarioParams>(DEFAULT_WHAT_IF);
   const [horizonMonths, setHorizonMonths] = useState<6 | 12 | 24>(12);
   const [activeSection, setActiveSection] = useState<
-    'all' | 'trajectory' | 'cashflow' | 'categories' | 'goals'
+    'all' | 'wallets' | 'trajectory' | 'cashflow' | 'categories' | 'goals'
   >('all');
+  const forecastWallets: Wallet[] = useMemo(
+    () => (Array.isArray(kpis?.accounts) ? kpis.accounts : []),
+    [kpis]
+  );
 
   const forecast = useMemo(
     () =>
@@ -210,6 +216,7 @@ export const PredictiveForecastTab: React.FC<PredictiveForecastTabProps> = ({
           {(
             [
               { id: 'all', label: 'All Forecasts' },
+              { id: 'wallets', label: 'By Wallet' },
               { id: 'trajectory', label: 'Wealth Trajectory' },
               { id: 'cashflow', label: '30d Cash Runway' },
               { id: 'categories', label: 'Category Burn Radar' },
@@ -231,6 +238,17 @@ export const PredictiveForecastTab: React.FC<PredictiveForecastTabProps> = ({
           ))}
         </div>
       </div>
+
+      {/* ── Phase 7: Wallet-by-Wallet Cash Forecasting ── */}
+      {(activeSection === 'all' || activeSection === 'wallets') && forecastWallets.length > 0 && (
+        <WalletForecastPanel
+          wallets={forecastWallets}
+          payrolls={payrolls}
+          subscriptions={subscriptions}
+          debts={debts}
+          transactions={transactions}
+        />
+      )}
 
       {/* ── Forecast Calibration & Assumption Transparency ── */}
       {forecast.calibrationAndFreshness && (

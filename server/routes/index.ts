@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { ensureDatabaseSchema } from '../../src/db/index.js';
+import { CURRENT_SCHEMA_VERSION, ensureDatabaseSchema } from '../../src/db/index.js';
 import authRoutes from './authRoutes.js';
 import onboardingRoutes from './onboardingRoutes.js';
 import kpiRoutes from './kpiRoutes.js';
@@ -22,6 +22,9 @@ import coreAuditRoutes from './coreAuditRoutes.js';
 import cycleCloseoutRoutes from './cycleCloseoutRoutes.js';
 import wishlistRoutes from './wishlistRoutes.js';
 import assetLogoRoutes from './assetLogoRoutes.js';
+import merchantRoutes from './merchantRoutes.js';
+import walletForecastRoutes from './walletForecastRoutes.js';
+import transactionTemplateRoutes from './transactionTemplateRoutes.js';
 import { NotificationController } from '../controllers/NotificationController.js';
 import { requireAuth } from '../../src/middleware/auth.js';
 
@@ -31,7 +34,7 @@ const notificationController = new NotificationController();
 apiRouter.get('/health', async (_req, res) => {
   try {
     await ensureDatabaseSchema();
-    res.json({ status: 'ok', database: 'ready' });
+    res.json({ status: 'ok', database: 'ready', schemaVersion: CURRENT_SCHEMA_VERSION });
   } catch (err: any) {
     console.error('[Health] Database readiness check failed:', err?.cause?.message || err?.message || err);
     res.status(503).json({
@@ -79,6 +82,9 @@ apiRouter.use('/', userManagementRoutes);
 apiRouter.use('/', coreAuditRoutes);
 apiRouter.use('/', cycleCloseoutRoutes);
 apiRouter.use('/', wishlistRoutes);
+apiRouter.use('/', merchantRoutes);
+apiRouter.use('/', walletForecastRoutes);
+apiRouter.use('/', transactionTemplateRoutes);
 
 // Push Notifications v2
 apiRouter.get('/notifications/vapid-public-key', notificationController.getPublicKey);
