@@ -86,6 +86,12 @@ export function buildExecutiveBriefingText(contextData: unknown): string {
   const fp = ctx.financialPeriod || {};
 
   lines.push(`TODAY: ${dayOfWeek ? `${dayOfWeek}, ` : ''}${asOf} | CURRENCY: ${currency}`);
+  if (ctx.fullLedgerMode === true && ctx.fullLedgerArchive) {
+    const arch = ctx.fullLedgerArchive;
+    lines.push(
+      `FULL LEDGER MODE ACTIVE: All ${arch.includedTransactionsCount}/${arch.totalTransactionsInLedger} transactions (${arch.dateRange?.earliest || 'n/a'} to ${arch.dateRange?.latest || 'n/a'}) and every financial domain are attached in fullLedgerArchive without pruning.`,
+    );
+  }
   if (fp.label) {
     lines.push(
       `ACTIVE FINANCIAL PERIOD: ${fp.label} (${fp.start} to ${fp.end}) | Budget Month: ${fp.currentYear}-${String(fp.currentMonth || '').padStart(2, '0')} (${fp.currentMonthLabel || ''}) | Next Month: ${fp.nextMonthYear}-${String(fp.nextMonth || '').padStart(2, '0')} (${fp.nextMonthLabel || ''})${fp.isProjected ? ' [Projected — next payday not yet scheduled]' : ''}`,
@@ -216,6 +222,11 @@ export function pruneContextForUserIntent(
   focusScopes?: string[],
 ): unknown {
   if (!contextData || typeof contextData !== 'object' || Array.isArray(contextData)) {
+    return contextData;
+  }
+
+  // When the user explicitly clicked "All Data & Transactions", never prune any domain or transaction history.
+  if ((contextData as Record<string, any>).fullLedgerMode === true) {
     return contextData;
   }
 

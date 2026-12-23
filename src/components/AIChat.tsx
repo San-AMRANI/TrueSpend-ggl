@@ -46,6 +46,7 @@ import {
   AlertTriangle,
   AudioLines,
   Landmark,
+  Database,
 } from 'lucide-react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -1106,6 +1107,15 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
     return 'deep_creative';
   });
 
+  // Full Ledger & All Data Mode — gives SPEX every transaction and financial domain without pruning
+  const [includeAllData, setIncludeAllData] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('truespend_ai_include_all_data_v1') === 'true';
+    } catch {
+      return false;
+    }
+  });
+
   // Multi-Conversation State (with automatic migration from legacy truespend_chat_history_v2)
   const [conversations, setConversations] = useState<ChatConversation[]>(() => {
     try {
@@ -1653,6 +1663,37 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
     });
   }, [token, isDashboardLoading, ensureHistoryLoaded, ensureInvestmentsLoaded, ensureRadarLoaded]);
 
+  const handleToggleIncludeAllData = useCallback(
+    (forceState?: boolean) => {
+      const next = typeof forceState === 'boolean' ? forceState : !includeAllData;
+      setIncludeAllData(next);
+      try {
+        localStorage.setItem('truespend_ai_include_all_data_v1', String(next));
+      } catch {}
+      if (next) {
+        setFocusScopes(['all']);
+        try {
+          localStorage.setItem('truespend_ai_focus_scopes', JSON.stringify(['all']));
+        } catch {}
+        setConversations((convs) =>
+          convs.map((c) => (c.id === activeConversationId ? { ...c, focusScopes: ['all'] } : c)),
+        );
+        void Promise.allSettled([
+          ensureHistoryLoaded(),
+          ensureInvestmentsLoaded(),
+          ensureRadarLoaded(),
+        ]);
+      }
+    },
+    [
+      includeAllData,
+      activeConversationId,
+      ensureHistoryLoaded,
+      ensureInvestmentsLoaded,
+      ensureRadarLoaded,
+    ],
+  );
+
   const aiContext = useMemo(
     () =>
       buildAiContextSnapshot({
@@ -1672,6 +1713,7 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
         userProfile: user,
         focusScopes,
         responseDepth,
+        includeAllData,
       }),
     [
       kpis,
@@ -1690,6 +1732,7 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
       user,
       focusScopes,
       responseDepth,
+      includeAllData,
     ],
   );
   const aiContextRef = useRef(aiContext);
@@ -1969,6 +2012,7 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
             allowFallback,
             focusScopes,
             responseDepth,
+            includeAllData,
           }),
         });
 
@@ -2081,6 +2125,7 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
       allowFallback,
       focusScopes,
       responseDepth,
+      includeAllData,
       fetchModelStatuses,
       isVoiceMode,
       handleSpeak,
@@ -2496,6 +2541,26 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
         >
           <button
             type="button"
+            aria-pressed={includeAllData}
+            onClick={() => handleToggleIncludeAllData()}
+            title="Give SPEX access to every single transaction and all financial data without pruning"
+            className={cn(
+              'inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap shrink-0 border transition-colors cursor-pointer',
+              includeAllData
+                ? 'bg-emerald-600 text-white border-emerald-600 shadow-2xs'
+                : 'bg-white dark:bg-gray-800 text-gray-800 dark:text-gray-200 border-gray-200 dark:border-gray-700',
+            )}
+          >
+            <Database className="w-3 h-3 shrink-0" />
+            <span>
+              {includeAllData
+                ? `All Data ON (${transactions.length} tx)`
+                : `All Data & Tx`}
+            </span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => {
               setShowConversationsPanel(false);
               setShowMobileControlsSheet((prev) => !prev);
@@ -2583,6 +2648,48 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
               </div>
 
               <div className="flex-1 overflow-y-auto p-4 space-y-5">
+                {/* 0. Full Ledger & All Data 1-Tap Switch */}
+                <button
+                  type="button"
+                  aria-pressed={includeAllData}
+                  onClick={() => handleToggleIncludeAllData()}
+                  className={cn(
+                    'w-full flex items-center justify-between gap-3 rounded-2xl p-3 text-left border transition-all cursor-pointer',
+                    includeAllData
+                      ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
+                      : 'bg-indigo-50/70 dark:bg-indigo-950/40 text-gray-900 dark:text-white border-indigo-200 dark:border-indigo-800',
+                  )}
+                >
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <Database className="w-4 h-4 shrink-0 mt-0.5" />
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold leading-tight">
+                        Give SPEX All Data &amp; All Transactions
+                      </p>
+                      <p
+                        className={cn(
+                          'text-[10px] mt-0.5 leading-snug',
+                          includeAllData
+                            ? 'text-emerald-100'
+                            : 'text-gray-600 dark:text-gray-300',
+                        )}
+                      >
+                        Unpruned ledger ({transactions.length} tx · {kpis?.accounts?.length || 0} wallets · {budgets.length} budgets · {debts.length} debts)
+                      </p>
+                    </div>
+                  </div>
+                  <span
+                    className={cn(
+                      'text-[10px] font-bold uppercase px-2 py-0.5 rounded-md shrink-0',
+                      includeAllData
+                        ? 'bg-white/20 text-white'
+                        : 'bg-white dark:bg-gray-800 text-indigo-600 dark:text-indigo-300',
+                    )}
+                  >
+                    {includeAllData ? 'ON' : 'OFF'}
+                  </span>
+                </button>
+
                 {/* 1. Data Context Focus Grid */}
                 <div>
                   <div className="flex items-center justify-between mb-2">
@@ -2860,6 +2967,32 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            {/* 1-Click Full Ledger & All Data Toggle Button */}
+            <button
+              type="button"
+              data-testid="spex-all-data-btn"
+              aria-pressed={includeAllData}
+              onClick={() => handleToggleIncludeAllData()}
+              title={
+                includeAllData
+                  ? `Full Ledger Active: SPEX sees all ${transactions.length} transactions and every financial domain without pruning. Click to return to standard focus.`
+                  : `Click to give SPEX ALL ${transactions.length} transactions and every wallet, budget, debt, goal, payroll, subscription, and investment without pruning.`
+              }
+              className={cn(
+                'inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition-all border whitespace-nowrap shrink-0 cursor-pointer',
+                includeAllData
+                  ? 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600 shadow-xs'
+                  : 'bg-indigo-50/80 dark:bg-indigo-950/50 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-200',
+              )}
+            >
+              <Database className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                {includeAllData
+                  ? `All Data ON (${transactions.length} tx)`
+                  : 'All Data & Tx'}
+              </span>
+            </button>
+
             {/* Focus, Depth & Voice Popover */}
             <div className="relative" ref={desktopFocusPopoverRef}>
               <button
@@ -2897,6 +3030,47 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
 
               {showDesktopFocusPopover && (
                 <div className="absolute right-0 top-full mt-2 w-[340px] rounded-xl bg-white dark:bg-gray-900 shadow-2xl border border-gray-200 dark:border-gray-700 p-3.5 z-50 text-gray-900 dark:text-gray-100 animate-fadeIn space-y-3.5">
+                  <button
+                    type="button"
+                    aria-pressed={includeAllData}
+                    onClick={() => handleToggleIncludeAllData()}
+                    className={cn(
+                      'w-full flex items-center justify-between gap-2.5 rounded-xl p-2.5 text-left border transition-colors cursor-pointer',
+                      includeAllData
+                        ? 'bg-emerald-600 text-white border-emerald-600'
+                        : 'bg-indigo-50/70 dark:bg-indigo-950/40 text-gray-900 dark:text-white border-indigo-200 dark:border-indigo-800 hover:bg-indigo-100/70',
+                    )}
+                  >
+                    <div className="flex items-start gap-2 min-w-0">
+                      <Database className="w-4 h-4 shrink-0 mt-0.5" />
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold leading-tight">
+                          Give SPEX All Data &amp; All Transactions
+                        </p>
+                        <p
+                          className={cn(
+                            'text-[10px] mt-0.5 leading-snug',
+                            includeAllData
+                              ? 'text-emerald-100'
+                              : 'text-gray-600 dark:text-gray-300',
+                          )}
+                        >
+                          Sends all {transactions.length} transactions &amp; every domain unpruned
+                        </p>
+                      </div>
+                    </div>
+                    <span
+                      className={cn(
+                        'text-[10px] font-bold uppercase px-2 py-0.5 rounded-md shrink-0',
+                        includeAllData
+                          ? 'bg-white/20 text-white'
+                          : 'bg-white dark:bg-gray-800 text-indigo-600 dark:text-indigo-300',
+                      )}
+                    >
+                      {includeAllData ? 'ON' : 'OFF'}
+                    </span>
+                  </button>
+
                   <div>
                     <div className="flex items-center justify-between mb-2">
                       <span className="text-[11px] font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400">

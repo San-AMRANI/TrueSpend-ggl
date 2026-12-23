@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Clock,
   EyeOff,
+  GripVertical,
   RotateCcw,
   ShieldAlert,
   Sparkles,
@@ -26,6 +27,10 @@ import {
   type FinancialActionItem,
 } from '../../features/intelligence/domain/actionCenterEngine';
 import type { TransactionTemplateRecord } from '../../features/templates/domain/transactionTemplates';
+import {
+  DEFAULT_COMMAND_CENTER_CARD_ORDER,
+  type CommandCenterCardId,
+} from '../../features/dashboard/domain/overviewLayout';
 import type {
   CategoryBudget,
   DashboardTab,
@@ -52,6 +57,9 @@ interface OverviewCommandCenterBandProps {
   openAccountsSection: (section: 'wallets' | 'review_inbox' | 'external_wealth_fx') => void;
   onUseTemplate?: (template: TransactionTemplateRecord) => void;
   onOpenTemplatesManager?: () => void;
+  isCustomizingLayout?: boolean;
+  spotlightCardOrder?: CommandCenterCardId[];
+  onReorderSpotlightCards?: (fromId: CommandCenterCardId, toId: CommandCenterCardId) => void;
 }
 
 const SNOOZE_STORAGE_PREFIX = 'truespend_action_center_snooze_v1_';
@@ -90,6 +98,9 @@ export const OverviewCommandCenterBand: React.FC<OverviewCommandCenterBandProps>
   openAccountsSection,
   onUseTemplate,
   onOpenTemplatesManager,
+  isCustomizingLayout = false,
+  spotlightCardOrder = [...DEFAULT_COMMAND_CENTER_CARD_ORDER],
+  onReorderSpotlightCards,
 }) => {
   const { user, token } = useAuth();
   const userScope = user?.id || 'default';
@@ -97,6 +108,8 @@ export const OverviewCommandCenterBand: React.FC<OverviewCommandCenterBandProps>
   const [snoozeMap, setSnoozeMap] = useState<ActionSnoozeMap>(() => readSnoozeMap(userScope));
   const [templates, setTemplates] = useState<TransactionTemplateRecord[]>([]);
   const [showAllActions, setShowAllActions] = useState(false);
+  const [draggingCardId, setDraggingCardId] = useState<CommandCenterCardId | null>(null);
+  const [dragOverCardId, setDragOverCardId] = useState<CommandCenterCardId | null>(null);
 
   useEffect(() => {
     setSnoozeMap(readSnoozeMap(userScope));
@@ -503,197 +516,261 @@ export const OverviewCommandCenterBand: React.FC<OverviewCommandCenterBandProps>
 
       {/* Row 2: 3-Column Command Center Spotlights (Wallet Runway + Top Merchants + Quick Templates) */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-        {/* Wallet Runway Snapshot */}
-        <Card className="min-w-0">
-          <CardContent className="p-4 flex flex-col justify-between h-full">
-            <div>
-              <div className="flex items-center justify-between gap-2 mb-3">
-                <span className="text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400 flex items-center gap-1.5">
-                  <WalletCards className="h-3.5 w-3.5 text-indigo-500" />
-                  Wallet Runway (30d)
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('forecast')}
-                  className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
-                >
-                  Full Forecast →
-                </button>
-              </div>
+        {spotlightCardOrder.map((cardId) => {
+          const isCardDragging = draggingCardId === cardId;
+          const isCardDragOver = dragOverCardId === cardId && draggingCardId !== cardId;
 
-              {topWallets.length === 0 ? (
-                <p className="text-xs text-gray-500 dark:text-gray-400 py-3">
-                  Add a wallet to track per-account 30-day projected balances and shortfall alerts.
-                </p>
-              ) : (
-                <div className="space-y-2">
-                  {topWallets.map((w) => (
-                    <div
-                      key={w.walletId}
-                      className="flex items-center justify-between gap-2 rounded-lg border border-gray-100 dark:border-gray-800 bg-gray-50/70 dark:bg-gray-950/40 px-2.5 py-2"
-                    >
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-xs font-semibold text-gray-900 dark:text-white truncate">
-                            {w.walletName}
-                          </span>
-                          {w.shortfallWarning && (
-                            <ShieldAlert
-                              className="h-3.5 w-3.5 text-rose-500 shrink-0"
-                              aria-label="Shortfall risk"
-                            />
-                          )}
-                        </div>
-                        <p className="text-[10px] text-gray-500 dark:text-gray-400">
-                          {w.shortfallWarning
-                            ? `Lowest ${isPrivacyMode ? '••••' : `${w.lowestBalanceMad.toFixed(0)} MAD`} on ${w.lowestBalanceDate}`
-                            : `30d end ${isPrivacyMode ? '••••' : `${w.projectedEndBalanceMad.toFixed(0)} MAD`}`}
-                        </p>
-                      </div>
-                      <span
-                        className={`text-xs font-mono tabular-nums font-bold shrink-0 ${
-                          w.shortfallWarning
-                            ? 'text-rose-600 dark:text-rose-400'
-                            : 'text-gray-900 dark:text-gray-100'
-                        }`}
+          const wrapCard = (content: React.ReactNode) => (
+            <div
+              key={cardId}
+              data-spotlight-card={cardId}
+              draggable={isCustomizingLayout}
+              onDragStart={(e) => {
+                if (!isCustomizingLayout) return;
+                e.stopPropagation();
+                e.dataTransfer.effectAllowed = 'move';
+                e.dataTransfer.setData('text/plain', `cc:${cardId}`);
+                setDraggingCardId(cardId);
+              }}
+              onDragOver={(e) => {
+                if (!isCustomizingLayout || !draggingCardId) return;
+                e.preventDefault();
+                e.stopPropagation();
+                if (dragOverCardId !== cardId) setDragOverCardId(cardId);
+              }}
+              onDrop={(e) => {
+                if (!isCustomizingLayout || !draggingCardId) return;
+                e.preventDefault();
+                e.stopPropagation();
+                if (draggingCardId !== cardId) {
+                  onReorderSpotlightCards?.(draggingCardId, cardId);
+                }
+                setDraggingCardId(null);
+                setDragOverCardId(null);
+              }}
+              onDragEnd={(e) => {
+                e.stopPropagation();
+                setDraggingCardId(null);
+                setDragOverCardId(null);
+              }}
+              className={`min-w-0 h-full rounded-xl transition-all ${
+                isCustomizingLayout ? 'cursor-grab active:cursor-grabbing' : ''
+              } ${isCardDragOver ? 'ring-2 ring-indigo-500 scale-[1.01]' : ''} ${
+                isCardDragging ? 'opacity-45' : ''
+              }`}
+            >
+              {content}
+            </div>
+          );
+
+          if (cardId === 'wallet_runway') {
+            return wrapCard(
+              <Card className="min-w-0 h-full">
+                <CardContent className="p-4 flex flex-col justify-between h-full">
+                  <div>
+                    <div className="flex items-center justify-between gap-2 mb-3">
+                      <span className="text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400 flex items-center gap-1.5">
+                        {isCustomizingLayout && (
+                          <GripVertical className="h-3.5 w-3.5 text-indigo-500 shrink-0" />
+                        )}
+                        <WalletCards className="h-3.5 w-3.5 text-indigo-500" />
+                        Wallet Runway (30d)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('forecast')}
+                        className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
                       >
-                        {isPrivacyMode ? '••••' : `${w.openingBalanceMad.toFixed(0)} MAD`}
-                      </span>
+                        Full Forecast →
+                      </button>
                     </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </CardContent>
-        </Card>
 
-        {/* Top Merchants Spotlight */}
-        <Card className="min-w-0">
-          <CardContent className="p-4 flex flex-col justify-between h-full">
-            <div>
-              <div className="flex items-center justify-between gap-2 mb-3">
-                <span className="text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400 flex items-center gap-1.5">
-                  <Store className="h-3.5 w-3.5 text-emerald-500" />
-                  Top Merchants (30d)
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('analytics')}
-                  className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
-                >
-                  Merchant Intel →
-                </button>
-              </div>
-
-              {topMerchants.length === 0 ? (
-                <p className="text-xs text-gray-500 dark:text-gray-400 py-3">
-                  Log expenses with merchant notes to unlock normalized merchant spend rankings.
-                </p>
-              ) : (
-                <div className="space-y-2">
-                  {topMerchants.map((m) => (
-                    <div
-                      key={m.merchantKey}
-                      className="flex items-center justify-between gap-2 rounded-lg border border-gray-100 dark:border-gray-800 bg-gray-50/70 dark:bg-gray-950/40 px-2.5 py-2"
-                    >
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-xs font-semibold text-gray-900 dark:text-white truncate">
-                            {m.canonicalName}
-                          </span>
-                          {m.recurring.isLikelyRecurring && (
-                            <span className="text-[9px] font-semibold uppercase px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300">
-                              Recurring
+                    {topWallets.length === 0 ? (
+                      <p className="text-xs text-gray-500 dark:text-gray-400 py-3">
+                        Add a wallet to track per-account 30-day projected balances and shortfall alerts.
+                      </p>
+                    ) : (
+                      <div className="space-y-2">
+                        {topWallets.map((w) => (
+                          <div
+                            key={w.walletId}
+                            className="flex items-center justify-between gap-2 rounded-lg border border-gray-100 dark:border-gray-800 bg-gray-50/70 dark:bg-gray-950/40 px-2.5 py-2"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-xs font-semibold text-gray-900 dark:text-white truncate">
+                                  {w.walletName}
+                                </span>
+                                {w.shortfallWarning && (
+                                  <ShieldAlert
+                                    className="h-3.5 w-3.5 text-rose-500 shrink-0"
+                                    aria-label="Shortfall risk"
+                                  />
+                                )}
+                              </div>
+                              <p className="text-[10px] text-gray-500 dark:text-gray-400">
+                                {w.shortfallWarning
+                                  ? `Lowest ${isPrivacyMode ? '••••' : `${w.lowestBalanceMad.toFixed(0)} MAD`} on ${w.lowestBalanceDate}`
+                                  : `30d end ${isPrivacyMode ? '••••' : `${w.projectedEndBalanceMad.toFixed(0)} MAD`}`}
+                              </p>
+                            </div>
+                            <span
+                              className={`text-xs font-mono tabular-nums font-bold shrink-0 ${
+                                w.shortfallWarning
+                                  ? 'text-rose-600 dark:text-rose-400'
+                                  : 'text-gray-900 dark:text-gray-100'
+                              }`}
+                            >
+                              {isPrivacyMode ? '••••' : `${w.openingBalanceMad.toFixed(0)} MAD`}
                             </span>
-                          )}
-                        </div>
-                        <p className="text-[10px] text-gray-500 dark:text-gray-400 truncate">
-                          {m.txCount} tx · {m.primaryCategory}
-                        </p>
+                          </div>
+                        ))}
                       </div>
-                      <span className="text-xs font-mono tabular-nums font-bold text-gray-900 dark:text-gray-100 shrink-0">
-                        {isPrivacyMode
-                          ? '••••'
-                          : `${(m.current30dNetMad > 0 ? m.current30dNetMad : m.netSpendMad).toFixed(0)} MAD`}
+                    )}
+                  </div>
+                </CardContent>
+              </Card>,
+            );
+          }
+
+          if (cardId === 'top_merchants') {
+            return wrapCard(
+              <Card className="min-w-0 h-full">
+                <CardContent className="p-4 flex flex-col justify-between h-full">
+                  <div>
+                    <div className="flex items-center justify-between gap-2 mb-3">
+                      <span className="text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400 flex items-center gap-1.5">
+                        {isCustomizingLayout && (
+                          <GripVertical className="h-3.5 w-3.5 text-indigo-500 shrink-0" />
+                        )}
+                        <Store className="h-3.5 w-3.5 text-emerald-500" />
+                        Top Merchants (30d)
                       </span>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('analytics')}
+                        className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                      >
+                        Merchant Intel →
+                      </button>
                     </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </CardContent>
-        </Card>
 
-        {/* Smart Quick Templates Strip */}
-        <Card className="min-w-0">
-          <CardContent className="p-4 flex flex-col justify-between h-full">
-            <div>
-              <div className="flex items-center justify-between gap-2 mb-3">
-                <span className="text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400 flex items-center gap-1.5">
-                  <Zap className="h-3.5 w-3.5 text-amber-500" />
-                  Quick Templates
-                </span>
-                <button
-                  type="button"
-                  onClick={() => onOpenTemplatesManager?.()}
-                  className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
-                >
-                  Manage Templates →
-                </button>
-              </div>
-
-              {quickTemplates.length === 0 ? (
-                <div className="py-2 space-y-2.5">
-                  <p className="text-xs text-gray-500 dark:text-gray-400">
-                    Save frequent expenses like coffee, transit, or rent as 1-click prefill templates.
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => onOpenTemplatesManager?.()}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 text-xs font-semibold hover:bg-indigo-100 dark:hover:bg-indigo-900/50 transition-colors cursor-pointer"
-                  >
-                    <Bookmark className="h-3.5 w-3.5" />
-                    Create Your First Template
-                  </button>
-                </div>
-              ) : (
-                <div className="space-y-1.5">
-                  {quickTemplates.map((tpl) => (
-                    <button
-                      key={tpl.id}
-                      type="button"
-                      onClick={() => onUseTemplate?.(tpl)}
-                      className="w-full flex items-center justify-between gap-2 rounded-lg border border-gray-100 dark:border-gray-800 bg-gray-50/70 dark:bg-gray-950/40 hover:border-indigo-300 dark:hover:border-indigo-700 hover:bg-indigo-50/40 dark:hover:bg-indigo-950/30 px-2.5 py-2 text-left transition-colors cursor-pointer"
-                    >
-                      <div className="min-w-0">
-                        <span className="text-xs font-semibold text-gray-900 dark:text-white block truncate">
-                          {tpl.name}
-                        </span>
-                        <span className="text-[10px] text-gray-500 dark:text-gray-400 block truncate">
-                          {tpl.transactionType} · {tpl.category || tpl.notesTemplate || 'Quick prefill'}
-                        </span>
+                    {topMerchants.length === 0 ? (
+                      <p className="text-xs text-gray-500 dark:text-gray-400 py-3">
+                        Log expenses with merchant notes to unlock normalized merchant spend rankings.
+                      </p>
+                    ) : (
+                      <div className="space-y-2">
+                        {topMerchants.map((m) => (
+                          <div
+                            key={m.merchantKey}
+                            className="flex items-center justify-between gap-2 rounded-lg border border-gray-100 dark:border-gray-800 bg-gray-50/70 dark:bg-gray-950/40 px-2.5 py-2"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-xs font-semibold text-gray-900 dark:text-white truncate">
+                                  {m.canonicalName}
+                                </span>
+                                {m.recurring.isLikelyRecurring && (
+                                  <span className="text-[9px] font-semibold uppercase px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300">
+                                    Recurring
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-[10px] text-gray-500 dark:text-gray-400 truncate">
+                                {m.txCount} tx · {m.primaryCategory}
+                              </p>
+                            </div>
+                            <span className="text-xs font-mono tabular-nums font-bold text-gray-900 dark:text-gray-100 shrink-0">
+                              {isPrivacyMode
+                                ? '••••'
+                                : `${(m.current30dNetMad > 0 ? m.current30dNetMad : m.netSpendMad).toFixed(0)} MAD`}
+                            </span>
+                          </div>
+                        ))}
                       </div>
-                      <span className="text-xs font-mono tabular-nums font-bold text-indigo-600 dark:text-indigo-400 shrink-0">
-                        {tpl.defaultAmount && Number(tpl.defaultAmount) > 0
-                          ? isPrivacyMode
-                            ? '••••'
-                            : `${Number(tpl.defaultAmount).toFixed(0)} MAD`
-                          : 'Use →'}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
+                    )}
+                  </div>
+                </CardContent>
+              </Card>,
+            );
+          }
 
-            <div className="mt-3 pt-2 border-t border-gray-100 dark:border-gray-800 flex items-center justify-between text-[11px] text-gray-500 dark:text-gray-400">
-              <span className="flex items-center gap-1">
-                <AlertTriangle className="h-3 w-3 text-gray-400" />
-                Prefills form — always confirms before posting
-              </span>
-            </div>
-          </CardContent>
-        </Card>
+          return wrapCard(
+            <Card className="min-w-0 h-full">
+              <CardContent className="p-4 flex flex-col justify-between h-full">
+                <div>
+                  <div className="flex items-center justify-between gap-2 mb-3">
+                    <span className="text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400 flex items-center gap-1.5">
+                      {isCustomizingLayout && (
+                        <GripVertical className="h-3.5 w-3.5 text-indigo-500 shrink-0" />
+                      )}
+                      <Zap className="h-3.5 w-3.5 text-amber-500" />
+                      Quick Templates
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onOpenTemplatesManager?.()}
+                      className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                    >
+                      Manage Templates →
+                    </button>
+                  </div>
+
+                  {quickTemplates.length === 0 ? (
+                    <div className="py-2 space-y-2.5">
+                      <p className="text-xs text-gray-500 dark:text-gray-400">
+                        Save frequent expenses like coffee, transit, or rent as 1-click prefill templates.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => onOpenTemplatesManager?.()}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 text-xs font-semibold hover:bg-indigo-100 dark:hover:bg-indigo-900/50 transition-colors cursor-pointer"
+                      >
+                        <Bookmark className="h-3.5 w-3.5" />
+                        Create Your First Template
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {quickTemplates.map((tpl) => (
+                        <button
+                          key={tpl.id}
+                          type="button"
+                          onClick={() => onUseTemplate?.(tpl)}
+                          className="w-full flex items-center justify-between gap-2 rounded-lg border border-gray-100 dark:border-gray-800 bg-gray-50/70 dark:bg-gray-950/40 hover:border-indigo-300 dark:hover:border-indigo-700 hover:bg-indigo-50/40 dark:hover:bg-indigo-950/30 px-2.5 py-2 text-left transition-colors cursor-pointer"
+                        >
+                          <div className="min-w-0">
+                            <span className="text-xs font-semibold text-gray-900 dark:text-white block truncate">
+                              {tpl.name}
+                            </span>
+                            <span className="text-[10px] text-gray-500 dark:text-gray-400 block truncate">
+                              {tpl.transactionType} · {tpl.category || tpl.notesTemplate || 'Quick prefill'}
+                            </span>
+                          </div>
+                          <span className="text-xs font-mono tabular-nums font-bold text-indigo-600 dark:text-indigo-400 shrink-0">
+                            {tpl.defaultAmount && Number(tpl.defaultAmount) > 0
+                              ? isPrivacyMode
+                                ? '••••'
+                                : `${Number(tpl.defaultAmount).toFixed(0)} MAD`
+                              : 'Use →'}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="mt-3 pt-2 border-t border-gray-100 dark:border-gray-800 flex items-center justify-between text-[11px] text-gray-500 dark:text-gray-400">
+                  <span className="flex items-center gap-1">
+                    <AlertTriangle className="h-3 w-3 text-gray-400" />
+                    Prefills form — always confirms before posting
+                  </span>
+                </div>
+              </CardContent>
+            </Card>,
+          );
+        })}
       </div>
     </section>
   );

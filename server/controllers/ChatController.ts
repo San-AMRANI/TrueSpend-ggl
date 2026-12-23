@@ -31,6 +31,7 @@ export const chatWithAi = async (req: Request, res: Response) => {
       allowFallback = true,
       focusScopes,
       responseDepth = 'deep_creative',
+      includeAllData = false,
     } = req.body;
 
     if (!messages || !Array.isArray(messages)) {
@@ -46,6 +47,7 @@ export const chatWithAi = async (req: Request, res: Response) => {
       allowFallback !== false,
       Array.isArray(focusScopes) ? focusScopes : undefined,
       responseDepth,
+      Boolean(includeAllData),
     );
     const content = completion.choices?.[0]?.message?.content || '';
     const parsed = parseStructuredAiResponse(content);

@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import {
   CategoryBudget,
   CommitmentOccurrence,
@@ -43,6 +43,21 @@ import {
 import { ProgressiveSection } from '../ui/ProgressiveSection';
 import { AnimatePresence, motion } from 'motion/react';
 import { computeDailyDisciplineStreak } from './overview/overviewHelpers';
+import {
+  createDefaultOverviewLayout,
+  moveOverviewSectionByStep,
+  normalizeOverviewLayout,
+  reorderCommandCenterCards,
+  reorderOverviewSections,
+  toggleOverviewSectionVisibility,
+  type CommandCenterCardId,
+  type OverviewLayoutConfig,
+  type OverviewSectionId,
+} from '../../features/dashboard/domain/overviewLayout';
+import {
+  DraggableOverviewSection,
+  OverviewLayoutToolbar,
+} from './OverviewLayoutCustomizer';
 
 // Deferred chart & modal modules — never needed for Frame-1 Safe-to-Spend KPIs
 const CycleDailyBurnChart = lazy(() =>
@@ -183,6 +198,64 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
   const [showWaterfall, setShowWaterfall] = useState(false);
   const [insightModalType, setInsightModalType] = useState<'forecast' | 'health' | null>(null);
 
+  // Per-user customizable Overview dashboard layout (drag-and-drop + step reorder + hide/show)
+  const layoutStorageKey = `truespend_overview_layout_v1_${user?.id || 'default'}`;
+  const [layout, setLayout] = useState<OverviewLayoutConfig>(() => {
+    try {
+      const raw = localStorage.getItem(layoutStorageKey);
+      return raw ? normalizeOverviewLayout(JSON.parse(raw)) : createDefaultOverviewLayout();
+    } catch {
+      return createDefaultOverviewLayout();
+    }
+  });
+  const [isCustomizingLayout, setIsCustomizingLayout] = useState(false);
+  const [isCompactDragView, setIsCompactDragView] = useState(false);
+  const [draggingSectionId, setDraggingSectionId] = useState<OverviewSectionId | null>(null);
+  const [dragOverSectionId, setDragOverSectionId] = useState<OverviewSectionId | null>(null);
+
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(layoutStorageKey);
+      setLayout(raw ? normalizeOverviewLayout(JSON.parse(raw)) : createDefaultOverviewLayout());
+    } catch {
+      setLayout(createDefaultOverviewLayout());
+    }
+  }, [layoutStorageKey]);
+
+  const updateLayout = (updater: (prev: OverviewLayoutConfig) => OverviewLayoutConfig) => {
+    setLayout((prev) => {
+      const next = normalizeOverviewLayout(updater(prev));
+      try {
+        localStorage.setItem(layoutStorageKey, JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+  };
+
+  const handleReorderSection = (fromId: OverviewSectionId, toId: OverviewSectionId) => {
+    updateLayout((prev) => reorderOverviewSections(prev, fromId, toId));
+  };
+
+  const handleMoveSectionUp = (id: OverviewSectionId) => {
+    updateLayout((prev) => moveOverviewSectionByStep(prev, id, -1));
+  };
+
+  const handleMoveSectionDown = (id: OverviewSectionId) => {
+    updateLayout((prev) => moveOverviewSectionByStep(prev, id, 1));
+  };
+
+  const handleToggleSectionHidden = (id: OverviewSectionId) => {
+    updateLayout((prev) => toggleOverviewSectionVisibility(prev, id));
+  };
+
+  const handleReorderSpotlightCards = (fromId: CommandCenterCardId, toId: CommandCenterCardId) => {
+    updateLayout((prev) => reorderCommandCenterCards(prev, fromId, toId));
+  };
+
+  const handleResetLayout = () => {
+    updateLayout(() => createDefaultOverviewLayout());
+  };
+
   const externalWealthSummary = initialOperationalRadar?.externalWealthSummary ?? null;
 
   const openAccountsSection = (section: WalletsWorkbenchSection) => {
@@ -282,37 +355,7 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
     }, 0);
   }, [activeSubs]);
 
-  return (
-    <div className="min-w-0 overflow-x-hidden space-y-4 sm:space-y-5">
-      <GettingStartedChecklist
-        onNavigateTab={setActiveTab}
-        onRelaunchWizard={() => window.dispatchEvent(new CustomEvent('truespend:openOnboarding'))}
-      />
-
-      {!currentFm && (
-        <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
-          <span>
-            Your financial period is not set yet. Configure your current cycle and next payday so Safe-to-Spend, budgets, and forecasts align with your payday.
-          </span>
-          <div className="flex items-center gap-2 shrink-0">
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={() => window.dispatchEvent(new CustomEvent('truespend:openOnboarding'))}
-            >
-              Guided Period Setup
-            </Button>
-            <Button type="button" size="sm" variant="outline" onClick={() => setActiveTab('calendar')}>
-              Open Calendar
-            </Button>
-          </div>
-        </div>
-      )}
-
-      {/* ═════════════════════════════════════════════════════════════════════
-          BAND 1 — ASYMMETRIC HERO COCKPIT (Frame-1 Immediate Render)
-          ═════════════════════════════════════════════════════════════════════ */}
+  const renderHeroCockpitBand = () => (
       <div className="grid min-w-0 grid-cols-1 gap-4 xl:grid-cols-12 items-stretch">
         {/* LEFT: Safe to Spend Hero Card */}
         <div className="xl:col-span-5 flex flex-col">
@@ -722,181 +765,270 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
           </div>
         </div>
       </div>
+  );
 
-      {/* ═════════════════════════════════════════════════════════════════════
-          BAND 1A — 2.0 COMMAND CENTER (Action Center, Wallet Runway, Merchants, Templates)
-          ═════════════════════════════════════════════════════════════════════ */}
-      <Suspense fallback={<BandSuspenseSkeleton heightClass="h-56" />}>
-        <OverviewCommandCenterBand
-          kpis={kpis}
-          transactions={transactions}
-          debts={debts}
-          budgets={budgets}
-          subscriptions={subscriptions}
-          payrolls={payrolls}
-          currentFm={currentFm}
-          pendingReviewCount={initialOperationalRadar?.pendingReviews?.length ?? 0}
-          isPrivacyMode={isPrivacyMode}
-          setActiveTab={setActiveTab}
-          openTransaction={openTransaction}
-          openAccountsSection={openAccountsSection}
-          onUseTemplate={onUseTemplate}
-          onOpenTemplatesManager={onOpenTemplatesManager}
-        />
-      </Suspense>
-
-      {/* ═════════════════════════════════════════════════════════════════════
-          BAND 1B — EXECUTIVE KPI MATRIX, FINANCIAL DATA GAME & CREATIVE CHARTS
-          ═════════════════════════════════════════════════════════════════════ */}
-      <ProgressiveSection
-        minHeight={420}
-        label="Executive KPI Matrix, Financial Data Game & Behavioral Charts"
-        render={() => (
-          <Suspense fallback={<BandSuspenseSkeleton heightClass="h-[420px]" />}>
-            <OverviewBandDataGameAndKpis
+  const renderOverviewSection = (sectionId: OverviewSectionId): React.ReactNode => {
+    switch (sectionId) {
+      case 'hero_cockpit':
+        return renderHeroCockpitBand();
+      case 'command_center':
+        return (
+          <Suspense fallback={<BandSuspenseSkeleton heightClass="h-56" />}>
+            <OverviewCommandCenterBand
               kpis={kpis}
               transactions={transactions}
-              budgets={budgets}
-              payrolls={payrolls}
               debts={debts}
-              goals={goals}
-              subscriptions={subscriptions}
-              investmentsData={investmentsData}
-              isPrivacyMode={isPrivacyMode}
-              setActiveTab={setActiveTab}
-            />
-          </Suspense>
-        )}
-      />
-
-      {/* ═════════════════════════════════════════════════════════════════════
-          BAND 2 — CATEGORY PRESSURE, FORECAST SCENARIOS & FINANCIAL HEALTH
-          ═════════════════════════════════════════════════════════════════════ */}
-      <ProgressiveSection
-        minHeight={310}
-        label="Category Burn & Financial Health"
-        render={() => (
-          <Suspense fallback={<BandSuspenseSkeleton heightClass="h-[310px]" />}>
-            <OverviewBand2HealthAndCategories
-              kpis={kpis}
-              transactions={transactions}
               budgets={budgets}
-              payrolls={payrolls}
-              currentFm={currentFm}
-              isPrivacyMode={isPrivacyMode}
-              setActiveTab={setActiveTab}
-              onOpenInsightModal={setInsightModalType}
-            />
-          </Suspense>
-        )}
-      />
-
-      {/* ═════════════════════════════════════════════════════════════════════
-          BAND 3 — WEALTH ALLOCATION / 4 PILLARS + MULTI-CYCLE CASHFLOW & FORECAST
-          ═════════════════════════════════════════════════════════════════════ */}
-      <ProgressiveSection
-        minHeight={320}
-        label="Wealth Architecture & Multi-Cycle Cashflow"
-        render={() => (
-          <Suspense fallback={<BandSuspenseSkeleton heightClass="h-[320px]" />}>
-            <OverviewBand3WealthAndTrajectory
-              kpis={kpis}
-              transactions={transactions}
-              budgets={budgets}
-              payrolls={payrolls}
               subscriptions={subscriptions}
-              debts={debts}
-              goals={goals}
-              investmentsData={investmentsData}
-              stockPortfolioMad={stockPortfolioMad}
-              activeReceivables={activeReceivables}
-              externalAssetsMad={externalWealthSummary?.totalExternalAssetsMad ?? 0}
-              currentFm={currentFm}
-              isPrivacyMode={isPrivacyMode}
-              setActiveTab={setActiveTab}
-            />
-          </Suspense>
-        )}
-      />
-
-      {/* ═════════════════════════════════════════════════════════════════════
-          BAND 4 — OPERATIONAL RADAR (On-Demand Radar Slice Fetch on Viewport Entry)
-          ═════════════════════════════════════════════════════════════════════ */}
-      <ProgressiveSection
-        minHeight={220}
-        label="Commitments, Review Inbox & Anomaly Radar"
-        onHydrate={() => onEnsureRadarLoaded?.()}
-        render={() => (
-          <Suspense fallback={<BandSuspenseSkeleton heightClass="h-[220px]" />}>
-            <OverviewBand4OperationalRadar
-              kpis={kpis}
-              transactions={transactions}
               payrolls={payrolls}
               currentFm={currentFm}
-              operationalRadar={initialOperationalRadar}
-              isHydratingRadar={isHydratingRadar}
-              onEnsureRadarLoaded={onEnsureRadarLoaded}
-              onDataChange={onDataChange}
+              pendingReviewCount={initialOperationalRadar?.pendingReviews?.length ?? 0}
               isPrivacyMode={isPrivacyMode}
               setActiveTab={setActiveTab}
               openTransaction={openTransaction}
               openAccountsSection={openAccountsSection}
+              onUseTemplate={onUseTemplate}
+              onOpenTemplatesManager={onOpenTemplatesManager}
+              isCustomizingLayout={isCustomizingLayout}
+              spotlightCardOrder={layout.commandCenterCards}
+              onReorderSpotlightCards={handleReorderSpotlightCards}
             />
           </Suspense>
-        )}
+        );
+      case 'kpi_and_game':
+        return (
+          <ProgressiveSection
+            minHeight={420}
+            label="Executive KPI Matrix, Financial Data Game & Behavioral Charts"
+            render={() => (
+              <Suspense fallback={<BandSuspenseSkeleton heightClass="h-[420px]" />}>
+                <OverviewBandDataGameAndKpis
+                  kpis={kpis}
+                  transactions={transactions}
+                  budgets={budgets}
+                  payrolls={payrolls}
+                  debts={debts}
+                  goals={goals}
+                  subscriptions={subscriptions}
+                  investmentsData={investmentsData}
+                  isPrivacyMode={isPrivacyMode}
+                  setActiveTab={setActiveTab}
+                />
+              </Suspense>
+            )}
+          />
+        );
+      case 'health_and_categories':
+        return (
+          <ProgressiveSection
+            minHeight={310}
+            label="Category Burn & Financial Health"
+            render={() => (
+              <Suspense fallback={<BandSuspenseSkeleton heightClass="h-[310px]" />}>
+                <OverviewBand2HealthAndCategories
+                  kpis={kpis}
+                  transactions={transactions}
+                  budgets={budgets}
+                  payrolls={payrolls}
+                  currentFm={currentFm}
+                  isPrivacyMode={isPrivacyMode}
+                  setActiveTab={setActiveTab}
+                  onOpenInsightModal={setInsightModalType}
+                />
+              </Suspense>
+            )}
+          />
+        );
+      case 'wealth_and_trajectory':
+        return (
+          <ProgressiveSection
+            minHeight={320}
+            label="Wealth Architecture & Multi-Cycle Cashflow"
+            render={() => (
+              <Suspense fallback={<BandSuspenseSkeleton heightClass="h-[320px]" />}>
+                <OverviewBand3WealthAndTrajectory
+                  kpis={kpis}
+                  transactions={transactions}
+                  budgets={budgets}
+                  payrolls={payrolls}
+                  subscriptions={subscriptions}
+                  debts={debts}
+                  goals={goals}
+                  investmentsData={investmentsData}
+                  stockPortfolioMad={stockPortfolioMad}
+                  activeReceivables={activeReceivables}
+                  externalAssetsMad={externalWealthSummary?.totalExternalAssetsMad ?? 0}
+                  currentFm={currentFm}
+                  isPrivacyMode={isPrivacyMode}
+                  setActiveTab={setActiveTab}
+                />
+              </Suspense>
+            )}
+          />
+        );
+      case 'operational_radar':
+        return (
+          <ProgressiveSection
+            minHeight={220}
+            label="Commitments, Review Inbox & Anomaly Radar"
+            onHydrate={() => onEnsureRadarLoaded?.()}
+            render={() => (
+              <Suspense fallback={<BandSuspenseSkeleton heightClass="h-[220px]" />}>
+                <OverviewBand4OperationalRadar
+                  kpis={kpis}
+                  transactions={transactions}
+                  payrolls={payrolls}
+                  currentFm={currentFm}
+                  operationalRadar={initialOperationalRadar}
+                  isHydratingRadar={isHydratingRadar}
+                  onEnsureRadarLoaded={onEnsureRadarLoaded}
+                  onDataChange={onDataChange}
+                  isPrivacyMode={isPrivacyMode}
+                  setActiveTab={setActiveTab}
+                  openTransaction={openTransaction}
+                  openAccountsSection={openAccountsSection}
+                />
+              </Suspense>
+            )}
+          />
+        );
+      case 'activity_and_wealth':
+        return (
+          <ProgressiveSection
+            minHeight={320}
+            label="Recent Activity, Receivables & Investments"
+            render={() => (
+              <Suspense fallback={<BandSuspenseSkeleton heightClass="h-[320px]" />}>
+                <OverviewBand5ActivityAndWealth
+                  kpis={kpis}
+                  transactions={transactions}
+                  debts={debts}
+                  activeReceivables={activeReceivables}
+                  activeSubs={activeSubs}
+                  monthlySubBurn={monthlySubBurn}
+                  investmentsData={investmentsData}
+                  stockPortfolioMad={stockPortfolioMad}
+                  isHydratingInvestments={isHydratingInvestments}
+                  isPrivacyMode={isPrivacyMode}
+                  setActiveTab={setActiveTab}
+                  openTransaction={openTransaction}
+                  handleSettle={handleSettle}
+                />
+              </Suspense>
+            )}
+          />
+        );
+      case 'goals_and_signals':
+        return (
+          <ProgressiveSection
+            minHeight={220}
+            label="Savings Goals & Financial Signals"
+            render={() => (
+              <Suspense fallback={<BandSuspenseSkeleton heightClass="h-[220px]" />}>
+                <OverviewBand6GoalsAndSignals
+                  kpis={kpis}
+                  transactions={transactions}
+                  debts={debts}
+                  budgets={budgets}
+                  payrolls={payrolls}
+                  goals={goals}
+                  subscriptions={subscriptions}
+                  contexts={contexts}
+                  investmentsData={investmentsData}
+                  isPrivacyMode={isPrivacyMode}
+                  setActiveTab={setActiveTab}
+                />
+              </Suspense>
+            )}
+          />
+        );
+      default:
+        return null;
+    }
+  };
+
+  return (
+    <div className="min-w-0 overflow-x-hidden space-y-4 sm:space-y-5">
+      <GettingStartedChecklist
+        onNavigateTab={setActiveTab}
+        onRelaunchWizard={() => window.dispatchEvent(new CustomEvent('truespend:openOnboarding'))}
       />
 
-      {/* ═════════════════════════════════════════════════════════════════════
-          BAND 5 — RECENT TRANSACTIONS, DEBTS/RECEIVABLES & RECURRING / INVESTMENTS
-          ═════════════════════════════════════════════════════════════════════ */}
-      <ProgressiveSection
-        minHeight={320}
-        label="Recent Activity, Receivables & Investments"
-        render={() => (
-          <Suspense fallback={<BandSuspenseSkeleton heightClass="h-[320px]" />}>
-            <OverviewBand5ActivityAndWealth
-              kpis={kpis}
-              transactions={transactions}
-              debts={debts}
-              activeReceivables={activeReceivables}
-              activeSubs={activeSubs}
-              monthlySubBurn={monthlySubBurn}
-              investmentsData={investmentsData}
-              stockPortfolioMad={stockPortfolioMad}
-              isHydratingInvestments={isHydratingInvestments}
-              isPrivacyMode={isPrivacyMode}
-              setActiveTab={setActiveTab}
-              openTransaction={openTransaction}
-              handleSettle={handleSettle}
-            />
-          </Suspense>
-        )}
+      {!currentFm && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
+          <span>
+            Your financial period is not set yet. Configure your current cycle and next payday so Safe-to-Spend, budgets, and forecasts align with your payday.
+          </span>
+          <div className="flex items-center gap-2 shrink-0">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => window.dispatchEvent(new CustomEvent('truespend:openOnboarding'))}
+            >
+              Guided Period Setup
+            </Button>
+            <Button type="button" size="sm" variant="outline" onClick={() => setActiveTab('calendar')}>
+              Open Calendar
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {/* Drag-and-Drop Dashboard Layout Customizer Toolbar */}
+      <OverviewLayoutToolbar
+        layout={layout}
+        isCustomizing={isCustomizingLayout}
+        isCompactDragView={isCompactDragView}
+        onToggleCustomizing={() => {
+          setIsCustomizingLayout((prev) => {
+            if (prev) setIsCompactDragView(false);
+            return !prev;
+          });
+        }}
+        onToggleCompactDragView={() => setIsCompactDragView((prev) => !prev)}
+        onResetLayout={handleResetLayout}
       />
 
-      {/* ═════════════════════════════════════════════════════════════════════
-          BAND 6 — SAVINGS GOALS & FINANCIAL SIGNALS CAROUSEL
-          ═════════════════════════════════════════════════════════════════════ */}
-      <ProgressiveSection
-        minHeight={220}
-        label="Savings Goals & Financial Signals"
-        render={() => (
-          <Suspense fallback={<BandSuspenseSkeleton heightClass="h-[220px]" />}>
-            <OverviewBand6GoalsAndSignals
-              kpis={kpis}
-              transactions={transactions}
-              debts={debts}
-              budgets={budgets}
-              payrolls={payrolls}
-              goals={goals}
-              subscriptions={subscriptions}
-              contexts={contexts}
-              investmentsData={investmentsData}
-              isPrivacyMode={isPrivacyMode}
-              setActiveTab={setActiveTab}
-            />
-          </Suspense>
-        )}
-      />
+      {/* Customizable Overview Dashboard Sections */}
+      <div className="space-y-4 sm:space-y-5">
+        {layout.order.map((sectionId, idx) => (
+          <DraggableOverviewSection
+            key={sectionId}
+            sectionId={sectionId}
+            index={idx}
+            total={layout.order.length}
+            isHidden={layout.hidden.includes(sectionId)}
+            isCustomizing={isCustomizingLayout}
+            isCompactDragView={isCompactDragView}
+            isDragging={draggingSectionId === sectionId}
+            isDragOver={dragOverSectionId === sectionId && draggingSectionId !== sectionId}
+            onDragStart={(id) => setDraggingSectionId(id)}
+            onDragOver={(e, id) => {
+              e.preventDefault();
+              if (draggingSectionId && dragOverSectionId !== id) {
+                setDragOverSectionId(id);
+              }
+            }}
+            onDrop={(targetId) => {
+              if (draggingSectionId && draggingSectionId !== targetId) {
+                handleReorderSection(draggingSectionId, targetId);
+              }
+              setDraggingSectionId(null);
+              setDragOverSectionId(null);
+            }}
+            onDragEnd={() => {
+              setDraggingSectionId(null);
+              setDragOverSectionId(null);
+            }}
+            onMoveUp={handleMoveSectionUp}
+            onMoveDown={handleMoveSectionDown}
+            onToggleHidden={handleToggleSectionHidden}
+          >
+            {renderOverviewSection(sectionId)}
+          </DraggableOverviewSection>
+        ))}
+      </div>
 
       {insightModalType && (
         <Suspense fallback={null}>

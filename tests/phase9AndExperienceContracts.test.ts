@@ -20,6 +20,19 @@ import {
   computeForecastAccuracyHistory,
 } from '../src/features/intelligence/domain/adaptiveBudgetAndCalibration.js';
 import { computeWalletForecast } from '../src/features/forecasting/domain/walletForecastEngine.js';
+import { buildFullLedgerArchiveForSpex } from '../src/features/intelligence/domain/fullLedgerContextBuilder.js';
+import {
+  DEFAULT_COMMAND_CENTER_CARD_ORDER,
+  DEFAULT_OVERVIEW_SECTION_ORDER,
+  createDefaultOverviewLayout,
+  isOverviewLayoutCustomized,
+  moveOverviewSectionByStep,
+  normalizeOverviewLayout,
+  reorderCommandCenterCards,
+  reorderOverviewSections,
+  toggleOverviewSectionVisibility,
+} from '../src/features/dashboard/domain/overviewLayout.js';
+import { pruneContextForUserIntent } from '../src/lib/aiIntentAndActions.js';
 
 test('Phase 9.4 Action Center: prioritizes wallet shortfalls above low-priority items and respects snooze/dismiss', () => {
   const nowMs = Date.UTC(2026, 4, 15, 12, 0, 0);
@@ -270,23 +283,148 @@ test('Phase 9.7 Adaptive Budgeting: damps single one-off outlier spikes and neve
   assert.equal(groceryRec.direction, 'lower');
 });
 
-test('Pure domain hygiene: intelligence domain modules never import React, Express, or DOM globals and use explicit .js ESM imports', () => {
-  const domainDir = path.resolve(process.cwd(), 'src/features/intelligence/domain');
-  const files = fs.readdirSync(domainDir).filter((f) => f.endsWith('.ts'));
-  assert.equal(files.length, 4);
+test('SPEX Full Ledger Archive: packages 100% of transactions beyond old 160 cap with exact net math and bypasses intent pruning', () => {
+  const wallets = [
+    { id: 'w-main', name: 'CIH Checking', type: 'Bank', balance: 5000, isMain: true },
+    { id: 'w-cash', name: 'Cash Wallet', type: 'Cash', balance: 400, isMain: false },
+  ] as any[];
+  // Build 220 transactions (well above the legacy 60/160 cap) including a reimbursable expense
+  const txs = Array.from({ length: 220 }, (_, i) => {
+    const day = String((i % 28) + 1).padStart(2, '0');
+    const month = String((i % 12) + 1).padStart(2, '0');
+    const isReimb = i === 0;
+    return {
+      id: `tx-${i + 1}`,
+      amount: isReimb ? '1000' : String(50 + (i % 40)),
+      type: isReimb ? 'Expense' : i % 15 === 0 ? 'Income' : 'Expense',
+      category: isReimb ? 'Travel' : 'Groceries',
+      walletId: i % 2 === 0 ? 'w-main' : 'w-cash',
+      notes: isReimb ? 'Client flight | reimbursable' : `Merchant #${i + 1}`,
+      createdAt: `2025-${month}-${day}T10:00:00Z`,
+      reimbursableAmount: isReimb ? '600' : '0',
+    };
+  }) as any[];
 
-  for (const file of files) {
-    const content = fs.readFileSync(path.join(domainDir, file), 'utf8');
-    assert.ok(!/from ['"]react['"]/.test(content), `${file} must not import React`);
-    assert.ok(!/from ['"]express['"]/.test(content), `${file} must not import Express`);
-    assert.ok(!/\b(window|document)\b/.test(content), `${file} must not reference DOM globals`);
+  const archive = buildFullLedgerArchiveForSpex({
+    kpis: { accounts: wallets } as any,
+    transactions: txs,
+    subscriptions: Array.from({ length: 4 }, (_, i) => ({ id: `s-${i}` })) as any[],
+    debts: Array.from({ length: 2 }, (_, i) => ({ id: `d-${i}` })) as any[],
+    goals: Array.from({ length: 3 }, (_, i) => ({ id: `g-${i}` })) as any[],
+    budgets: Array.from({ length: 6 }, (_, i) => ({ id: `b-${i}` })) as any[],
+    payrolls: Array.from({ length: 12 }, (_, i) => ({ id: `p-${i}` })) as any[],
+    investmentsData: { positions: Array.from({ length: 5 }, (_, i) => ({ id: `inv-${i}` })) } as any,
+  });
 
-    const relImports = [...content.matchAll(/from\s+['"](\.[^'"]+)['"]/g)].map((m) => m[1]);
-    for (const spec of relImports) {
-      assert.ok(
-        spec.endsWith('.js'),
-        `${file} relative import "${spec}" must end with .js for Vercel Node.js ESM`
-      );
+  assert.equal(archive.mode, 'full_ledger');
+  assert.equal(archive.totalTransactionsInLedger, 220);
+  assert.equal(archive.includedTransactionsCount, 220, 'Must include all 220 transactions without truncation');
+  assert.equal(archive.truncatedTransactionsCount, 0);
+  assert.equal(archive.domainCounts.wallets, 2);
+  assert.equal(archive.domainCounts.payrolls, 12);
+  assert.equal(archive.domainCounts.investmentPositions, 5);
+  assert.equal(archive.transactionsRows.length, 220);
+
+  // Verify exact reimbursable gross (1000), net (400), reimbursed (600), and pipe sanitization in notes
+  const reimbRow = archive.transactionsRows.find((r) => r.endsWith('|tx-1'));
+  assert.ok(reimbRow, 'Expected reimbursable transaction row');
+  assert.ok(reimbRow.includes('|1000|400|600|Travel|CIH Checking|'), `Unexpected row encoding: ${reimbRow}`);
+  assert.ok(!reimbRow.includes('flight | reimbursable'), 'Pipe character inside note must be sanitized');
+
+  // Verify tight char ceiling reports truncation honestly
+  const tightlyCapped = buildFullLedgerArchiveForSpex({
+    kpis: { accounts: wallets } as any,
+    transactions: txs,
+    maxRowsChars: 600,
+  });
+  assert.ok(tightlyCapped.truncatedTransactionsCount > 0, 'Expected truncatedTransactionsCount > 0');
+  assert.ok(tightlyCapped.includedTransactionsCount < 220 && tightlyCapped.includedTransactionsCount > 0);
+
+  // Verify pruneContextForUserIntent NEVER prunes when fullLedgerMode === true
+  const rawContext = {
+    fullLedgerMode: true,
+    fullLedgerArchive: archive,
+    allRecentTransactions: txs.slice(0, 220),
+    investments: { positions: [{ symbol: 'AAPL' }] },
+    subscriptions: [{ name: 'Netflix' }],
+    debts: [{ name: 'Loan' }],
+  };
+  const pruned = pruneContextForUserIntent(rawContext, 'hi') as Record<string, any>;
+  assert.equal(pruned.fullLedgerMode, true);
+  assert.equal(pruned.fullLedgerArchive.includedTransactionsCount, 220);
+  assert.equal(pruned.allRecentTransactions.length, 220);
+  assert.ok(pruned.investments && pruned.subscriptions && pruned.debts);
+});
+
+test('Overview Drag-and-Drop Layout: normalizes malformed state, reorders sections & spotlight cards, and protects non-hideable hero', () => {
+  const def = createDefaultOverviewLayout();
+  assert.deepEqual(def.order, [...DEFAULT_OVERVIEW_SECTION_ORDER]);
+  assert.deepEqual(def.commandCenterCards, [...DEFAULT_COMMAND_CENTER_CARD_ORDER]);
+  assert.equal(isOverviewLayoutCustomized(def), false);
+
+  // Normalization strips invalid IDs, deduplicates, restores missing sections, and never hides hero_cockpit
+  const normalized = normalizeOverviewLayout({
+    order: ['command_center', 'command_center', 'invalid_widget', 'hero_cockpit'],
+    hidden: ['hero_cockpit', 'operational_radar', 'not_real'],
+    commandCenterCards: ['quick_templates', 'bogus_card'],
+  });
+  assert.equal(normalized.order[0], 'command_center');
+  assert.equal(normalized.order[1], 'hero_cockpit');
+  assert.equal(normalized.order.length, DEFAULT_OVERVIEW_SECTION_ORDER.length);
+  assert.ok(!normalized.hidden.includes('hero_cockpit'), 'hero_cockpit must never be hidden');
+  assert.deepEqual(normalized.hidden, ['operational_radar']);
+  assert.equal(normalized.commandCenterCards[0], 'quick_templates');
+  assert.equal(normalized.commandCenterCards.length, DEFAULT_COMMAND_CENTER_CARD_ORDER.length);
+
+  // Reordering sections via drag-and-drop and step buttons
+  const dragged = reorderOverviewSections(def, 'health_and_categories', 'hero_cockpit');
+  assert.equal(dragged.order[0], 'health_and_categories');
+  assert.equal(dragged.order[1], 'hero_cockpit');
+  assert.equal(isOverviewLayoutCustomized(dragged), true);
+
+  const movedDown = moveOverviewSectionByStep(dragged, 'health_and_categories', 1);
+  assert.equal(movedDown.order[0], 'hero_cockpit');
+  assert.equal(movedDown.order[1], 'health_and_categories');
+
+  // Toggle visibility respects non-hideable hero_cockpit
+  const tryHideHero = toggleOverviewSectionVisibility(def, 'hero_cockpit');
+  assert.deepEqual(tryHideHero.hidden, []);
+  const hideRadar = toggleOverviewSectionVisibility(def, 'operational_radar');
+  assert.deepEqual(hideRadar.hidden, ['operational_radar']);
+  assert.equal(isOverviewLayoutCustomized(hideRadar), true);
+  const unhideRadar = toggleOverviewSectionVisibility(hideRadar, 'operational_radar');
+  assert.deepEqual(unhideRadar.hidden, []);
+
+  // Reordering Command Center 3 spotlight cards
+  const reorderedCards = reorderCommandCenterCards(def, 'quick_templates', 'wallet_runway');
+  assert.deepEqual(reorderedCards.commandCenterCards, ['quick_templates', 'wallet_runway', 'top_merchants']);
+  assert.equal(isOverviewLayoutCustomized(reorderedCards), true);
+});
+
+test('Pure domain hygiene: intelligence & dashboard domain modules never import React, Express, or DOM globals and use explicit .js ESM imports', () => {
+  const dirsToCheck = [
+    { rel: 'src/features/intelligence/domain', minCount: 5 },
+    { rel: 'src/features/dashboard/domain', minCount: 1 },
+  ];
+
+  for (const { rel, minCount } of dirsToCheck) {
+    const domainDir = path.resolve(process.cwd(), rel);
+    const files = fs.readdirSync(domainDir).filter((f) => f.endsWith('.ts'));
+    assert.ok(files.length >= minCount, `Expected at least ${minCount} files in ${rel}, got ${files.length}`);
+
+    for (const file of files) {
+      const content = fs.readFileSync(path.join(domainDir, file), 'utf8');
+      assert.ok(!/from ['"]react['"]/.test(content), `${file} must not import React`);
+      assert.ok(!/from ['"]express['"]/.test(content), `${file} must not import Express`);
+      assert.ok(!/\b(window|document)\b/.test(content), `${file} must not reference DOM globals`);
+
+      const relImports = [...content.matchAll(/from\s+['"](\.[^'"]+)['"]/g)].map((m) => m[1]);
+      for (const spec of relImports) {
+        assert.ok(
+          spec.endsWith('.js'),
+          `${file} relative import "${spec}" must end with .js for Vercel Node.js ESM`
+        );
+      }
     }
   }
 });
