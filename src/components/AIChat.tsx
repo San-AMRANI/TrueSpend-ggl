@@ -2915,9 +2915,12 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
           </div>
         )}
 
-        {/* Desktop single-row header */}
-        <div className="hidden sm:flex items-center justify-between gap-3 px-4 lg:px-5 h-[52px] bg-white dark:bg-gray-900 border-b border-gray-200 dark:border-gray-800 flex-shrink-0 text-gray-900 dark:text-gray-100">
-          <div className="flex items-center gap-2.5 min-w-0">
+        {/* Desktop responsive header (wraps cleanly on narrower widths, never overlaps) */}
+        <div
+          data-testid="spex-desktop-header"
+          className="hidden sm:flex flex-wrap items-center justify-between gap-x-2.5 gap-y-2 px-3.5 lg:px-5 py-2 min-h-[52px] bg-white dark:bg-gray-900 border-b border-gray-200 dark:border-gray-800 flex-shrink-0 text-gray-900 dark:text-gray-100"
+        >
+          <div className="flex items-center gap-2 min-w-0 flex-wrap sm:flex-nowrap">
             <SpexAvatar
               className="h-8 w-8 shrink-0"
               animated
@@ -2925,7 +2928,7 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
               lookAtCursor
               state={liveSpexState}
             />
-            <h2 className="text-sm font-semibold text-gray-900 dark:text-white truncate max-w-[180px] lg:max-w-[260px]">
+            <h2 className="text-sm font-semibold text-gray-900 dark:text-white truncate max-w-[120px] xl:max-w-[190px]">
               {activeConversation?.title || 'Spex Copilot'}
             </h2>
 
@@ -2934,39 +2937,39 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
               onClick={() => setShowConversationsPanel((prev) => !prev)}
               title="Toggle conversation threads"
               className={cn(
-                'inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors border whitespace-nowrap shrink-0',
+                'inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium transition-colors border whitespace-nowrap shrink-0 cursor-pointer',
                 showConversationsPanel
                   ? 'bg-indigo-600 text-white border-indigo-600'
                   : 'bg-gray-50 dark:bg-gray-800 hover:bg-gray-100 dark:hover:bg-gray-700 border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200',
               )}
             >
               <FolderOpen className="w-3.5 h-3.5 shrink-0" />
-              <span>Threads</span>
-              <span className="tabular-nums opacity-75">({conversations.length})</span>
+              <span className="hidden xl:inline">Threads</span>
+              <span className="tabular-nums opacity-80">({conversations.length})</span>
             </button>
 
             <button
               type="button"
               onClick={() => handleCreateNewConversation()}
               title="Start a new conversation thread"
-              className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5 shrink-0" />
-              <span>New Chat</span>
+              <span>New</span>
             </button>
 
             <button
               type="button"
               onClick={() => setShowLiveVoiceModal(true)}
               title="Start real-time Gemini Live voice conversation with Spex"
-              className="inline-flex items-center gap-1.5 rounded-lg bg-gray-900 dark:bg-white hover:opacity-90 text-white dark:text-gray-900 px-2.5 py-1 text-xs font-semibold transition-opacity whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1 rounded-lg bg-gray-900 dark:bg-white hover:opacity-90 text-white dark:text-gray-900 px-2.5 py-1 text-xs font-semibold transition-opacity whitespace-nowrap shrink-0 cursor-pointer"
             >
               <AudioLines className="w-3.5 h-3.5 shrink-0 text-indigo-400 dark:text-indigo-600" />
-              <span>Live Voice</span>
+              <span>Live</span>
             </button>
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center flex-wrap justify-end gap-1.5 min-w-0 max-w-full">
             {/* 1-Click Full Ledger & All Data Toggle Button */}
             <button
               type="button"
@@ -2988,7 +2991,7 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
               <Database className="w-3.5 h-3.5 shrink-0" />
               <span>
                 {includeAllData
-                  ? `All Data ON (${transactions.length} tx)`
+                  ? `All Data ON (${transactions.length})`
                   : 'All Data & Tx'}
               </span>
             </button>
@@ -3003,7 +3006,7 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
                 }}
                 title="Adjust data focus, response depth & voice readback"
                 className={cn(
-                  'inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors border whitespace-nowrap shrink-0',
+                  'inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium transition-colors border whitespace-nowrap shrink-0 cursor-pointer',
                   !focusScopes.includes('all') || showDesktopFocusPopover
                     ? 'bg-indigo-50 dark:bg-indigo-950/60 border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-200'
                     : 'bg-gray-50 dark:bg-gray-800 hover:bg-gray-100 dark:hover:bg-gray-700 border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200',
@@ -3011,14 +3014,20 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
               >
                 <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
                 <span>
-                  {focusScopes.includes('all')
-                    ? 'All Data'
-                    : focusScopes.length === 1
-                      ? DATA_FOCUS_SCOPES.find((d) => d.id === focusScopes[0])?.shortLabel ||
-                        'Focused'
-                      : `${focusScopes.length} Scopes`}
-                  {' · '}
-                  {RESPONSE_DEPTH_OPTIONS.find((r) => r.id === responseDepth)?.shortLabel || 'Deep'}
+                  {includeAllData
+                    ? RESPONSE_DEPTH_OPTIONS.find((r) => r.id === responseDepth)?.shortLabel || 'Deep'
+                    : (
+                      <>
+                        {focusScopes.includes('all')
+                          ? 'Focus'
+                          : focusScopes.length === 1
+                            ? DATA_FOCUS_SCOPES.find((d) => d.id === focusScopes[0])?.shortLabel ||
+                              'Focused'
+                            : `${focusScopes.length} Scopes`}
+                        {' · '}
+                        {RESPONSE_DEPTH_OPTIONS.find((r) => r.id === responseDepth)?.shortLabel || 'Deep'}
+                      </>
+                    )}
                 </span>
                 <ChevronDown
                   className={cn(
@@ -3246,17 +3255,17 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
               type="button"
               onClick={handleExportChat}
               title="Export conversation report (Markdown)"
-              className="inline-flex items-center gap-1.5 rounded-lg bg-gray-50 dark:bg-gray-800 hover:bg-gray-100 dark:hover:bg-gray-700 border border-gray-200 dark:border-gray-700 px-2.5 py-1 text-xs font-medium text-gray-700 dark:text-gray-200 transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1 rounded-lg bg-gray-50 dark:bg-gray-800 hover:bg-gray-100 dark:hover:bg-gray-700 border border-gray-200 dark:border-gray-700 px-2 py-1 text-xs font-medium text-gray-700 dark:text-gray-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>Export</span>
+              <span className="hidden 2xl:inline">Export</span>
             </button>
 
             <button
               type="button"
               onClick={handleReset}
               title="Clear thread"
-              className="p-1.5 rounded-lg text-gray-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors shrink-0"
+              className="p-1.5 rounded-lg text-gray-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors shrink-0 cursor-pointer"
             >
               <Trash2 className="w-4 h-4" />
             </button>

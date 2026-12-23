@@ -6,7 +6,6 @@ import {
   Eye,
   EyeOff,
   GripVertical,
-  LayoutGrid,
   Minimize2,
   Maximize2,
   RotateCcw,
@@ -15,10 +14,7 @@ import type {
   OverviewLayoutConfig,
   OverviewSectionId,
 } from '../../features/dashboard/domain/overviewLayout';
-import {
-  getOverviewSectionMeta,
-  isOverviewLayoutCustomized,
-} from '../../features/dashboard/domain/overviewLayout';
+import { getOverviewSectionMeta } from '../../features/dashboard/domain/overviewLayout';
 
 interface OverviewLayoutToolbarProps {
   layout: OverviewLayoutConfig;
@@ -30,52 +26,14 @@ interface OverviewLayoutToolbarProps {
 }
 
 export const OverviewLayoutToolbar: React.FC<OverviewLayoutToolbarProps> = ({
-  layout,
   isCustomizing,
   isCompactDragView,
   onToggleCustomizing,
   onToggleCompactDragView,
   onResetLayout,
 }) => {
-  const isCustomized = isOverviewLayoutCustomized(layout);
-  const hiddenCount = layout.hidden.length;
-
   if (!isCustomizing) {
-    return (
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-xs text-gray-500 dark:text-gray-400">
-          {isCustomized && (
-            <span className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200/80 dark:border-indigo-800/70 px-2 py-0.5 text-[11px] font-medium text-indigo-700 dark:text-indigo-300">
-              <LayoutGrid className="h-3 w-3" />
-              Custom layout active{hiddenCount > 0 ? ` · ${hiddenCount} hidden` : ''}
-            </span>
-          )}
-        </div>
-
-        <div className="flex items-center gap-1.5 ml-auto">
-          {isCustomized && (
-            <button
-              type="button"
-              onClick={onResetLayout}
-              className="inline-flex items-center gap-1 rounded-lg border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 hover:bg-gray-50 dark:hover:bg-gray-800 px-2.5 py-1.5 text-xs font-medium text-gray-600 dark:text-gray-300 transition-colors cursor-pointer"
-              title="Restore default dashboard section order"
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-              <span>Reset Layout</span>
-            </button>
-          )}
-          <button
-            type="button"
-            data-testid="customize-overview-layout-btn"
-            onClick={onToggleCustomizing}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 hover:border-indigo-300 dark:hover:border-indigo-700 hover:bg-indigo-50/50 dark:hover:bg-indigo-950/40 px-3 py-1.5 text-xs font-semibold text-gray-700 dark:text-gray-200 transition-colors cursor-pointer shadow-2xs"
-          >
-            <LayoutGrid className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
-            <span>Customize Layout</span>
-          </button>
-        </div>
-      </div>
-    );
+    return null;
   }
 
   return (

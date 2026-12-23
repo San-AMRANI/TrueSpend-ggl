@@ -208,7 +208,15 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
       return createDefaultOverviewLayout();
     }
   });
-  const [isCustomizingLayout, setIsCustomizingLayout] = useState(false);
+  const [isCustomizingLayout, setIsCustomizingLayout] = useState<boolean>(() => {
+    try {
+      if (sessionStorage.getItem('truespend_pending_customize_layout') === '1') {
+        sessionStorage.removeItem('truespend_pending_customize_layout');
+        return true;
+      }
+    } catch {}
+    return false;
+  });
   const [isCompactDragView, setIsCompactDragView] = useState(false);
   const [draggingSectionId, setDraggingSectionId] = useState<OverviewSectionId | null>(null);
   const [dragOverSectionId, setDragOverSectionId] = useState<OverviewSectionId | null>(null);
@@ -231,6 +239,43 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
       return next;
     });
   };
+
+  useEffect(() => {
+    window.dispatchEvent(
+      new CustomEvent('truespend:overviewLayoutChanged', {
+        detail: { layout, isCustomizing: isCustomizingLayout },
+      }),
+    );
+  }, [layout, isCustomizingLayout]);
+
+  useEffect(() => {
+    const handleCustomizeEvent = (e: Event) => {
+      const action = (e as CustomEvent)?.detail?.action as 'start' | 'stop' | 'toggle' | undefined;
+      try {
+        sessionStorage.removeItem('truespend_pending_customize_layout');
+      } catch {}
+      setIsCustomizingLayout((prev) => {
+        const next = action === 'start' ? true : action === 'stop' ? false : !prev;
+        if (!next) setIsCompactDragView(false);
+        return next;
+      });
+    };
+    const handleResetEvent = () => {
+      setLayout(() => {
+        const def = createDefaultOverviewLayout();
+        try {
+          localStorage.setItem(layoutStorageKey, JSON.stringify(def));
+        } catch {}
+        return def;
+      });
+    };
+    window.addEventListener('truespend:customizeOverviewLayout', handleCustomizeEvent);
+    window.addEventListener('truespend:resetOverviewLayout', handleResetEvent);
+    return () => {
+      window.removeEventListener('truespend:customizeOverviewLayout', handleCustomizeEvent);
+      window.removeEventListener('truespend:resetOverviewLayout', handleResetEvent);
+    };
+  }, [layoutStorageKey]);
 
   const handleReorderSection = (fromId: OverviewSectionId, toId: OverviewSectionId) => {
     updateLayout((prev) => reorderOverviewSections(prev, fromId, toId));
