@@ -51,6 +51,10 @@ const CycleDailyBurnChart = lazy(() =>
 const FinancialInsightModal = lazy(() =>
   import('./FinancialInsightModal').then((m) => ({ default: m.FinancialInsightModal })),
 );
+const OverviewCommandCenterBand = lazy(() =>
+  import('./OverviewCommandCenterBand').then((m) => ({ default: m.OverviewCommandCenterBand })),
+);
+import type { TransactionTemplateRecord } from '../../features/templates/domain/transactionTemplates';
 
 // Viewport-lazy lower overview bands (each chunks independently + avoids computing/rendering offscreen)
 const OverviewBandDataGameAndKpis = lazy(() =>
@@ -139,6 +143,8 @@ interface OverviewTabProps {
   onOpenQuickTransaction?: (type: 'Expense' | 'Income' | 'Transfer') => void;
   onOpenSmartCalculator?: () => void;
   onOpenCommandPalette?: () => void;
+  onUseTemplate?: (template: TransactionTemplateRecord) => void;
+  onOpenTemplatesManager?: () => void;
 }
 
 function BandSuspenseSkeleton({ heightClass = 'h-64' }: { heightClass?: string }) {
@@ -168,6 +174,8 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
   openTransaction,
   handleSettle,
   onDataChange,
+  onUseTemplate,
+  onOpenTemplatesManager,
 }) => {
   const { isPrivacyMode, togglePrivacyMode } = usePrivacy();
   const { user } = useAuth();
@@ -714,6 +722,28 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
           </div>
         </div>
       </div>
+
+      {/* ═════════════════════════════════════════════════════════════════════
+          BAND 1A — 2.0 COMMAND CENTER (Action Center, Wallet Runway, Merchants, Templates)
+          ═════════════════════════════════════════════════════════════════════ */}
+      <Suspense fallback={<BandSuspenseSkeleton heightClass="h-56" />}>
+        <OverviewCommandCenterBand
+          kpis={kpis}
+          transactions={transactions}
+          debts={debts}
+          budgets={budgets}
+          subscriptions={subscriptions}
+          payrolls={payrolls}
+          currentFm={currentFm}
+          pendingReviewCount={initialOperationalRadar?.pendingReviews?.length ?? 0}
+          isPrivacyMode={isPrivacyMode}
+          setActiveTab={setActiveTab}
+          openTransaction={openTransaction}
+          openAccountsSection={openAccountsSection}
+          onUseTemplate={onUseTemplate}
+          onOpenTemplatesManager={onOpenTemplatesManager}
+        />
+      </Suspense>
 
       {/* ═════════════════════════════════════════════════════════════════════
           BAND 1B — EXECUTIVE KPI MATRIX, FINANCIAL DATA GAME & CREATIVE CHARTS

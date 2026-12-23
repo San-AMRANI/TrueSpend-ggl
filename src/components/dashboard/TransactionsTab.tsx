@@ -100,7 +100,8 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
   selectedTransactionId,
   onSelectionHandled,
 }) => {
-  const { token } = useAuth();
+  const { token, user } = useAuth();
+  const userScope = user?.id || 'default';
   const [filters, setFilters] = useState<TransactionFilters>(initialFilters);
   const [showFilters, setShowFilters] = useState(false);
   const [viewMode, setViewMode] = useState<ViewMode>('grouped');
@@ -109,6 +110,58 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
   const [visibleCount, setVisibleCount] = useState<number>(50);
   const deferredFilters = useDeferredValue(filters);
   const deferredQuickPreset = useDeferredValue(quickPreset);
+
+  // Phase 3.6: User-scoped Saved Ledger Filters
+  type SavedLedgerFilter = {
+    id: string;
+    name: string;
+    filters: TransactionFilters;
+    quickPreset: QuickPreset;
+  };
+  const savedFiltersKey = `truespend_saved_ledger_filters_v1_${userScope}`;
+  const [savedFilters, setSavedFilters] = useState<SavedLedgerFilter[]>(() => {
+    if (typeof window === 'undefined') return [];
+    try {
+      const raw = localStorage.getItem(savedFiltersKey);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
+  const [isSavingFilter, setIsSavingFilter] = useState(false);
+  const [newFilterName, setNewFilterName] = useState('');
+
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(savedFiltersKey);
+      const parsed = raw ? JSON.parse(raw) : [];
+      setSavedFilters(Array.isArray(parsed) ? parsed : []);
+    } catch {
+      setSavedFilters([]);
+    }
+  }, [savedFiltersKey]);
+
+  const persistSavedFilters = (next: SavedLedgerFilter[]) => {
+    setSavedFilters(next);
+    try {
+      localStorage.setItem(savedFiltersKey, JSON.stringify(next));
+    } catch {}
+  };
+
+  const handleSaveCurrentFilter = () => {
+    const trimmed = newFilterName.trim();
+    if (!trimmed) return;
+    const entry: SavedLedgerFilter = {
+      id: `sf-${Date.now()}`,
+      name: trimmed,
+      filters: { ...filters },
+      quickPreset,
+    };
+    persistSavedFilters([entry, ...savedFilters].slice(0, 12));
+    setNewFilterName('');
+    setIsSavingFilter(false);
+  };
 
   // Form states
   const [showForm, setShowForm] = useState(false);
@@ -1647,6 +1700,19 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
                 <Filter className="h-4 w-4" />
                 Filter{activeFilterCount ? ` (${activeFilterCount})` : ''}
               </Button>
+
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() =>
+                  window.dispatchEvent(new CustomEvent('truespend:openTemplatesManager'))
+                }
+                className="shrink-0 gap-1.5 hidden sm:inline-flex"
+                title="Manage reusable Smart Transaction Templates"
+              >
+                <Sparkles className="h-3.5 w-3.5 text-amber-500" />
+                Templates
+              </Button>
             </div>
 
             {/* View Mode Switcher */}
@@ -1776,6 +1842,137 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
               ⚡ High Value (&gt;500 MAD)
             </button>
           </div>
+
+          {/* Phase 3.6: User-Scoped Saved Filters + Gross vs Net Totals Clarity Strip */}
+          {(() => {
+            const isFilteredView =
+              activeFilterCount > 0 || quickPreset !== 'all' || Boolean(filters.query?.trim());
+            let grossExpense = 0;
+            let netExpenseTotal = 0;
+            let grossIncome = 0;
+            for (const tx of visibleTransactions) {
+              const amt = Number.parseFloat(String(tx.amount ?? '0')) || 0;
+              if (tx.type === 'Expense') {
+                grossExpense += amt;
+                netExpenseTotal += netExpenseOf(tx);
+              } else if (tx.type === 'Income') {
+                grossIncome += amt;
+              }
+            }
+            const reimbursedOffset = Math.max(0, grossExpense - netExpenseTotal);
+
+            return (
+              <div className="space-y-2 pt-1">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-gray-200/80 dark:border-gray-800 bg-gray-50/70 dark:bg-gray-950/40 px-3 py-2 text-[11px]">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                    <span className="font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400">
+                      {isFilteredView ? 'Filtered Subset Totals' : 'All Loaded Ledger Totals'}
+                    </span>
+                    <span className="font-mono tabular-nums text-gray-700 dark:text-gray-200">
+                      Gross Outflow: <strong>{grossExpense.toFixed(0)} MAD</strong>
+                    </span>
+                    <span className="font-mono tabular-nums text-indigo-700 dark:text-indigo-300">
+                      Net True Spend: <strong>{netExpenseTotal.toFixed(0)} MAD</strong>
+                      {reimbursedOffset > 0 && (
+                        <span className="text-gray-500 dark:text-gray-400">
+                          {' '}
+                          (−{reimbursedOffset.toFixed(0)} reimbursable)
+                        </span>
+                      )}
+                    </span>
+                    <span className="font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+                      Inflows: <strong>+{grossIncome.toFixed(0)} MAD</strong>
+                    </span>
+                  </div>
+                  <span className="text-[10px] font-mono tabular-nums text-gray-500 dark:text-gray-400">
+                    {visibleTransactions.length} / {transactions.length} rows ·{' '}
+                    {viewMode === 'compact'
+                      ? 'Compact'
+                      : viewMode === 'table'
+                      ? 'Table'
+                      : 'Comfortable'}
+                  </span>
+                </div>
+
+                {/* Saved Filters Bar */}
+                <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                  <span className="text-[11px] font-semibold text-gray-500 dark:text-gray-400 mr-1">
+                    Saved Filters:
+                  </span>
+                  {savedFilters.map((sf) => (
+                    <span
+                      key={sf.id}
+                      className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50/60 dark:bg-indigo-950/30 text-indigo-700 dark:text-indigo-300 px-2 py-0.5 text-[11px] font-medium"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFilters(sf.filters);
+                          setQuickPreset(sf.quickPreset);
+                        }}
+                        className="hover:underline cursor-pointer"
+                      >
+                        {sf.name}
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Delete saved filter ${sf.name}`}
+                        onClick={() =>
+                          persistSavedFilters(savedFilters.filter((item) => item.id !== sf.id))
+                        }
+                        className="text-indigo-400 hover:text-rose-500 cursor-pointer"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </span>
+                  ))}
+
+                  {isSavingFilter ? (
+                    <span className="inline-flex items-center gap-1">
+                      <input
+                        type="text"
+                        value={newFilterName}
+                        onChange={(e) => setNewFilterName(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleSaveCurrentFilter();
+                          } else if (e.key === 'Escape') {
+                            setIsSavingFilter(false);
+                          }
+                        }}
+                        placeholder="Filter preset name..."
+                        className="h-6 px-2 text-[11px] rounded-md border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-900 text-gray-900 dark:text-white focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleSaveCurrentFilter}
+                        className="px-2 py-0.5 rounded-md bg-indigo-600 text-white text-[11px] font-semibold hover:bg-indigo-700 cursor-pointer"
+                      >
+                        Save
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setIsSavingFilter(false)}
+                        className="text-[11px] text-gray-500 hover:text-gray-700 cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setIsSavingFilter(true)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-dashed border-gray-300 dark:border-gray-700 px-2 py-0.5 text-[11px] font-medium text-gray-600 dark:text-gray-300 hover:border-indigo-400 hover:text-indigo-600 dark:hover:text-indigo-300 transition-colors cursor-pointer"
+                    >
+                      <Plus className="h-3 w-3" />
+                      Save Current Filter
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Advanced Filters Expandable Drawer */}
           <AnimatePresence initial={false}>

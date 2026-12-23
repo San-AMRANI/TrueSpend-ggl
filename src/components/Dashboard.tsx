@@ -14,10 +14,16 @@ import {
 } from '../lib/entitlements';
 import { getApiUrl } from '../lib/capacitorBridge';
 import type { ParsedQuickLog } from '../lib/quickLogParser';
+import type { TransactionTemplateRecord } from '../features/templates/domain/transactionTemplates';
 import type { DashboardTab, WalletsWorkbenchSection } from '../types';
 
 const TactileSmartCalculator = lazy(() =>
   import('./dashboard/TactileSmartCalculator').then((m) => ({ default: m.TactileSmartCalculator }))
+);
+const TransactionTemplatesManagerModal = lazy(() =>
+  import('./dashboard/TransactionTemplatesManagerModal').then((m) => ({
+    default: m.TransactionTemplatesManagerModal,
+  }))
 );
 const TransactionForm = lazy(() => import('./TransactionForm'));
 const CommandPalette = lazy(() =>
@@ -206,6 +212,8 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
   const [isNotificationCenterOpen, setIsNotificationCenterOpen] = useState(false);
   const [quickTxModalType, setQuickTxModalType] = useState<'Expense' | 'Income' | 'Transfer' | null>(null);
+  const [quickTxTemplate, setQuickTxTemplate] = useState<TransactionTemplateRecord | null>(null);
+  const [isTemplatesManagerOpen, setIsTemplatesManagerOpen] = useState(false);
   const [isSmartCalcModalOpen, setIsSmartCalcModalOpen] = useState(false);
   const [isWalletsModalOpen, setIsWalletsModalOpen] = useState(false);
   const [isOnboardingOpen, setIsOnboardingOpen] = useState(false);
@@ -293,7 +301,11 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
     const handleOpenQuickTransaction = (e: any) => {
       delete (window as any).__truespendPendingWidgetAction;
       const txType = e?.detail === 'Income' || e?.detail === 'Transfer' ? e.detail : 'Expense';
+      setQuickTxTemplate(null);
       setQuickTxModalType(txType);
+    };
+    const handleOpenTemplatesManager = () => {
+      setIsTemplatesManagerOpen(true);
     };
     const handleOpenSmartCalculator = () => {
       setIsSmartCalcModalOpen(true);
@@ -315,6 +327,8 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
 
       if (e.key === 'Escape') {
         setQuickTxModalType(null);
+        setQuickTxTemplate(null);
+        setIsTemplatesManagerOpen(false);
         setIsSmartCalcModalOpen(false);
         setIsNotificationCenterOpen(false);
         setIsWalletsModalOpen(false);
@@ -347,6 +361,7 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
     window.addEventListener('truespend:openCommandPalette', handleOpenCommandPalette);
     window.addEventListener('truespend:openNotifications', handleOpenNotifications);
     window.addEventListener('truespend:openQuickTransaction', handleOpenQuickTransaction);
+    window.addEventListener('truespend:openTemplatesManager', handleOpenTemplatesManager);
     window.addEventListener('truespend:openSmartCalculator', handleOpenSmartCalculator);
     window.addEventListener('truespend:openOnboarding', handleOpenOnboarding);
     window.addEventListener('truespend:tier-changed', handleTierChanged);
@@ -365,6 +380,7 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
       window.removeEventListener('truespend:openCommandPalette', handleOpenCommandPalette);
       window.removeEventListener('truespend:openNotifications', handleOpenNotifications);
       window.removeEventListener('truespend:openQuickTransaction', handleOpenQuickTransaction);
+      window.removeEventListener('truespend:openTemplatesManager', handleOpenTemplatesManager);
       window.removeEventListener('truespend:openSmartCalculator', handleOpenSmartCalculator);
       window.removeEventListener('truespend:openOnboarding', handleOpenOnboarding);
       window.removeEventListener('truespend:tier-changed', handleTierChanged);
@@ -482,7 +498,15 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
               handleUpdateWallet={handleUpdateWallet}
               handleDeleteWallet={handleDeleteWallet}
               onDataChange={fetchData}
-              onOpenQuickTransaction={(type) => setQuickTxModalType(type)}
+              onOpenQuickTransaction={(type) => {
+                setQuickTxTemplate(null);
+                setQuickTxModalType(type);
+              }}
+              onUseTemplate={(template) => {
+                setQuickTxTemplate(template);
+                setQuickTxModalType(template.transactionType);
+              }}
+              onOpenTemplatesManager={() => setIsTemplatesManagerOpen(true)}
               onOpenSmartCalculator={() => setIsSmartCalcModalOpen(true)}
               onOpenCommandPalette={() => setIsCommandPaletteOpen(true)}
             />
@@ -721,6 +745,8 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
               goals={goals}
               subscriptions={subscriptions}
               debts={debts}
+              transactions={transactions}
+              payrolls={payrolls}
               investmentsData={investmentsData}
               setActiveTab={setActiveTab}
               handleCreateWallet={handleCreateWallet}
@@ -772,7 +798,22 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
             />
           )}
 
-            {activeTab === 'chat' && <AIChat onDataChange={fetchData} />}
+            {activeTab === 'chat' && (
+              <AIChat
+                onDataChange={fetchData}
+                setActiveTab={setActiveTab}
+                evidenceContext={{
+                  transactionCount: transactions.length,
+                  walletCount: kpis?.accounts?.length ?? 0,
+                  budgetCount: budgets.length,
+                  subscriptionCount: subscriptions.length,
+                  goalCount: goals.length,
+                  debtCount: debts.length,
+                  payrollCount: payrolls.length,
+                  safeToSpendMad: kpis?.safeToSpend ?? null,
+                }}
+              />
+            )}
               </>
             )}
           </PageTransition>
@@ -853,24 +894,48 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
         </Suspense>
       )}
 
+      {/* Smart Transaction Templates Manager Modal */}
+      {isTemplatesManagerOpen && (
+        <Suspense fallback={null}>
+          <TransactionTemplatesManagerModal
+            isOpen={isTemplatesManagerOpen}
+            onClose={() => setIsTemplatesManagerOpen(false)}
+            wallets={kpis?.accounts || []}
+            transactions={transactions}
+            onUseTemplate={(template) => {
+              setQuickTxTemplate(template);
+              setQuickTxModalType(template.transactionType);
+            }}
+          />
+        </Suspense>
+      )}
+
       {/* Quick Transaction Entry Modal */}
       {quickTxModalType && (
         <MotionModal
           isOpen={true}
-          onClose={() => setQuickTxModalType(null)}
+          onClose={() => {
+            setQuickTxModalType(null);
+            setQuickTxTemplate(null);
+          }}
           containerClassName="w-full max-w-lg max-h-[90vh] overflow-y-auto ts-scrollbar rounded-2xl shadow-2xl"
         >
           <Suspense fallback={<div className="p-8 h-64 rounded-2xl bg-white dark:bg-gray-900 animate-pulse" />}>
             <TransactionForm
               initialType={quickTxModalType}
+              initialTemplate={quickTxTemplate}
               wallets={kpis?.accounts || []}
               contexts={contexts}
               payrolls={payrolls}
               transactions={transactions}
-              onCancel={() => setQuickTxModalType(null)}
+              onCancel={() => {
+                setQuickTxModalType(null);
+                setQuickTxTemplate(null);
+              }}
               onSuccess={() => {
                 const label = quickTxModalType;
                 setQuickTxModalType(null);
+                setQuickTxTemplate(null);
                 fetchData();
                 setToast({ message: `${label} recorded and balances updated.`, type: 'success' });
               }}

@@ -1,5 +1,11 @@
 import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import {
+  buildSpexMessageEvidence,
+  type SpexEvidenceContext,
+  type SpexFeedbackRating,
+} from '../features/intelligence/domain/spexEvidence';
+import type { DashboardTab } from '../types';
+import {
   Send,
   Loader2,
   Trash2,
@@ -521,6 +527,8 @@ function deriveConversationTitle(messages: Message[], fallback = 'New Financial 
 
 interface AIChatProps {
   onDataChange?: () => void;
+  setActiveTab?: (tab: DashboardTab) => void;
+  evidenceContext?: SpexEvidenceContext;
 }
 
 // Animated typing dots
@@ -585,6 +593,8 @@ function MessageBubble({
   onSpeak,
   isPlayingAudio,
   isAudioLoading,
+  evidenceContext,
+  onNavigateTab,
 }: {
   msg: Message;
   idx: number;
@@ -592,12 +602,41 @@ function MessageBubble({
   onSpeak?: (text: string, index: number) => void;
   isPlayingAudio?: boolean;
   isAudioLoading?: boolean;
+  evidenceContext?: SpexEvidenceContext;
+  onNavigateTab?: (tab: DashboardTab) => void;
 }) {
   const { user } = useAuth();
   const msg = useMemo(() => sanitizeStoredMessage(rawMsg), [rawMsg]);
   const [copied, setCopied] = useState(false);
+  const [showEvidence, setShowEvidence] = useState(false);
+  const feedbackKey = `truespend_spex_feedback_v1_${user?.id || 'default'}_${msg.timestamp}`;
+  const [feedbackRating, setFeedbackRating] = useState<SpexFeedbackRating | null>(() => {
+    if (typeof window === 'undefined') return null;
+    try {
+      const saved = localStorage.getItem(feedbackKey);
+      if (saved === 'useful' || saved === 'not_relevant' || saved === 'incorrect') return saved;
+    } catch {}
+    return null;
+  });
   const [relTime, setRelTime] = useState(() => formatRelativeTime(msg.timestamp));
   const isUser = msg.role === 'user';
+
+  const evidence = useMemo(() => {
+    if (isUser) return null;
+    return buildSpexMessageEvidence(msg.content, {
+      ...evidenceContext,
+      asOfIso: new Date(msg.timestamp || Date.now()).toISOString(),
+    });
+  }, [isUser, msg.content, msg.timestamp, evidenceContext]);
+
+  const handleFeedback = (rating: SpexFeedbackRating) => {
+    const next = feedbackRating === rating ? null : rating;
+    setFeedbackRating(next);
+    try {
+      if (next) localStorage.setItem(feedbackKey, next);
+      else localStorage.removeItem(feedbackKey);
+    } catch {}
+  };
 
   useEffect(() => {
     const id = setInterval(() => setRelTime(formatRelativeTime(msg.timestamp)), 30_000);
@@ -930,6 +969,112 @@ function MessageBubble({
         </div>
       )}
 
+      {/* Phase 9.1 — "Why did SPEX say this?" Evidence Drawer + Feedback Controls */}
+      {!isUser && evidence && (
+        <div className="w-full max-w-full space-y-1.5 pl-0.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <button
+              type="button"
+              aria-expanded={showEvidence}
+              onClick={() => setShowEvidence((v) => !v)}
+              className="inline-flex items-center gap-1.5 text-[11px] font-medium text-gray-500 dark:text-gray-400 hover:text-indigo-600 dark:hover:text-indigo-300 transition-colors cursor-pointer"
+            >
+              <Info className="w-3.5 h-3.5 text-indigo-500" />
+              <span>Why did SPEX say this?</span>
+              <ChevronDown
+                className={cn(
+                  'w-3 h-3 transition-transform',
+                  showEvidence && 'rotate-180'
+                )}
+              />
+            </button>
+
+            <div className="flex items-center gap-1" role="group" aria-label="Rate SPEX answer">
+              {(
+                [
+                  { id: 'useful', label: 'Useful' },
+                  { id: 'not_relevant', label: 'Not relevant' },
+                  { id: 'incorrect', label: 'Incorrect' },
+                ] as const
+              ).map((opt) => {
+                const selected = feedbackRating === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => handleFeedback(opt.id)}
+                    className={cn(
+                      'px-2 py-0.5 rounded-md border text-[10px] font-medium transition-colors cursor-pointer',
+                      selected
+                        ? opt.id === 'useful'
+                          ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300'
+                          : opt.id === 'incorrect'
+                          ? 'bg-rose-50 dark:bg-rose-950/50 border-rose-300 dark:border-rose-700 text-rose-700 dark:text-rose-300'
+                          : 'bg-amber-50 dark:bg-amber-950/50 border-amber-300 dark:border-amber-700 text-amber-700 dark:text-amber-300'
+                        : 'bg-white/70 dark:bg-gray-900/60 border-gray-200 dark:border-gray-800 text-gray-500 dark:text-gray-400 hover:text-gray-800 dark:hover:text-gray-200'
+                    )}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {showEvidence && (
+            <div className="rounded-xl border border-indigo-100 dark:border-indigo-900/60 bg-indigo-50/40 dark:bg-indigo-950/20 p-3 text-[11px] space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-gray-600 dark:text-gray-300 font-medium">
+                  {evidence.freshnessLabel}
+                </span>
+                <div className="flex flex-wrap items-center gap-1">
+                  {evidence.statementKinds.map((kind) => (
+                    <span
+                      key={kind}
+                      className={cn(
+                        'px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wide',
+                        kind === 'factual'
+                          ? 'bg-emerald-100/80 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300'
+                          : kind === 'calculation'
+                          ? 'bg-indigo-100/80 dark:bg-indigo-950/70 text-indigo-800 dark:text-indigo-300'
+                          : 'bg-amber-100/80 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300'
+                      )}
+                    >
+                      {kind === 'factual'
+                        ? 'Factual Data'
+                        : kind === 'calculation'
+                        ? 'Calculated Insight'
+                        : 'Suggestion'}
+                    </span>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                {evidence.sourceLinks.map((src) => (
+                  <button
+                    key={src.id}
+                    type="button"
+                    onClick={() => {
+                      if (onNavigateTab) onNavigateTab(src.targetTab);
+                      else
+                        window.dispatchEvent(
+                          new CustomEvent('truespend:setTab', { detail: src.targetTab })
+                        );
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 hover:border-indigo-400 text-gray-700 dark:text-gray-200 hover:text-indigo-600 dark:hover:text-indigo-300 transition-colors cursor-pointer"
+                    title={src.detail}
+                  >
+                    <ExternalLink className="w-3 h-3 text-indigo-500" />
+                    <span className="font-medium">{src.label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       {isUser && (
         <span className="text-[11px] text-gray-400 dark:text-gray-500 mr-1 tabular-nums select-none">
           {relTime}
@@ -939,7 +1084,7 @@ function MessageBubble({
   );
 }
 
-export function AIChat({ onDataChange }: AIChatProps = {}) {
+export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatProps = {}) {
   // Data Context Focus Selection (supports 'all' or multi-selecting specific scopes)
   const [focusScopes, setFocusScopes] = useState<AiDataFocusScope[]>(() => {
     try {
@@ -3147,6 +3292,8 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
                       onSpeak={handleSpeak}
                       isPlayingAudio={playingAudioIndex === idx}
                       isAudioLoading={audioLoadingIndex === idx}
+                      evidenceContext={evidenceContext}
+                      onNavigateTab={setActiveTab}
                     />
                   ))}
 

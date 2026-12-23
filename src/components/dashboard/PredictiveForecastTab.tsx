@@ -50,6 +50,8 @@ import {
   WhatIfScenarioParams,
 } from '../../lib/predictiveEngine';
 import { WalletForecastPanel } from './WalletForecastPanel';
+import { ForecastAccuracyCard } from './ForecastAccuracyCard';
+import { usePrivacy } from '../../context/PrivacyContext';
 
 interface PredictiveForecastTabProps {
   kpis: KPI | null;
@@ -86,6 +88,7 @@ export const PredictiveForecastTab: React.FC<PredictiveForecastTabProps> = ({
   userSettings = null,
   setActiveTab,
 }) => {
+  const { isPrivacyMode } = usePrivacy();
   const [whatIf, setWhatIf] = useState<WhatIfScenarioParams>(DEFAULT_WHAT_IF);
   const [horizonMonths, setHorizonMonths] = useState<6 | 12 | 24>(12);
   const [activeSection, setActiveSection] = useState<
@@ -247,6 +250,16 @@ export const PredictiveForecastTab: React.FC<PredictiveForecastTabProps> = ({
           subscriptions={subscriptions}
           debts={debts}
           transactions={transactions}
+        />
+      )}
+
+      {/* ── Phase 9.6: Forecast Accuracy & Calibration History ── */}
+      {(activeSection === 'all' || activeSection === 'trajectory') && (
+        <ForecastAccuracyCard
+          transactions={transactions}
+          payrolls={payrolls}
+          subscriptions={subscriptions}
+          isPrivacyMode={isPrivacyMode}
         />
       )}
 
