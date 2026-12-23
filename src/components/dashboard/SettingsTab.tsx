@@ -35,12 +35,15 @@ import {
 } from './settings/SettingsNotificationsSection';
 import { SettingsSecuritySection } from './settings/SettingsSecuritySection';
 import { SettingsDataMobileSection } from './settings/SettingsDataMobileSection';
+import { FinancialMemoryAndRulesPanel } from './FinancialMemoryAndRulesPanel';
 import type { NotificationCategory } from '../../hooks/useNotifications';
 import type {
   Wallet,
   Subscription,
   Debt,
   Goal,
+  Transaction,
+  Payroll,
   InvestmentsData,
   DashboardTab,
   BackupValidationPreview,
@@ -63,6 +66,8 @@ interface SettingsTabProps {
   goals?: Goal[];
   subscriptions?: Subscription[];
   debts?: Debt[];
+  transactions?: Transaction[];
+  payrolls?: Payroll[];
   investmentsData?: InvestmentsData | null;
   setActiveTab?: (tab: DashboardTab) => void;
   handleCreateWallet?: (payload: {
@@ -104,6 +109,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   handleImportSql,
   wallets = [],
   goals = [],
+  subscriptions = [],
+  transactions = [],
+  payrolls = [],
   setActiveTab,
   notifications,
   onDataChange,
@@ -885,25 +893,39 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               {activeSection === 'appearance' && <ThemeStudioCard />}
 
               {activeSection === 'automation' && (
-                <SettingsAutomationSection
-                  user={user}
-                  latestAndroidRelease={latestAndroidRelease}
-                  onDataChange={onDataChange}
-                  isAdvanced={isAdvanced}
-                  switchingTier={switchingTier}
-                  onSwitchTier={handleSwitchTier}
-                  token={token}
-                  wallets={wallets}
-                  goals={goals}
-                  setActiveTab={setActiveTab}
-                  rules={rules}
-                  setRules={setRules}
-                  ruleLogs={ruleLogs}
-                  rulesLoading={rulesLoading}
-                  rulesError={rulesError}
-                  onRetryLoadRules={loadFinancialRules}
-                  showToast={showToast}
-                />
+                <>
+                  <SettingsAutomationSection
+                    user={user}
+                    latestAndroidRelease={latestAndroidRelease}
+                    onDataChange={onDataChange}
+                    isAdvanced={isAdvanced}
+                    switchingTier={switchingTier}
+                    onSwitchTier={handleSwitchTier}
+                    token={token}
+                    wallets={wallets}
+                    goals={goals}
+                    setActiveTab={setActiveTab}
+                    rules={rules}
+                    setRules={setRules}
+                    ruleLogs={ruleLogs}
+                    rulesLoading={rulesLoading}
+                    rulesError={rulesError}
+                    onRetryLoadRules={loadFinancialRules}
+                    showToast={showToast}
+                  />
+                  <FinancialMemoryAndRulesPanel
+                    transactions={transactions}
+                    payrolls={payrolls}
+                    subscriptions={subscriptions}
+                    wallets={wallets}
+                    ruleLogs={ruleLogs}
+                    onReplayRuleLog={(log, replayKey) => {
+                      showToast(
+                        `Prepared safe idempotent replay (${replayKey.slice(0, 18)}…) for "${log.proposedResultSummary || log.triggerEventSummary || log.ruleId}"`
+                      );
+                    }}
+                  />
+                </>
               )}
 
               {activeSection === 'notifications' && (

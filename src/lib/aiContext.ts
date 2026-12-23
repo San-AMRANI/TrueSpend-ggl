@@ -48,6 +48,7 @@ import {
   sanitizeMedicalInsuranceProfile,
   summarizeMedicalPeriod,
 } from './medicalInsurance.js';
+import { buildFullLedgerArchiveForSpex } from '../features/intelligence/domain/fullLedgerContextBuilder.js';
 
 export type AiDataFocusScope =
   | 'all'
@@ -126,6 +127,7 @@ export function buildAiContextSnapshot({
   userProfile = null,
   focusScopes = ['all'],
   responseDepth = 'deep_creative',
+  includeAllData = false,
 }: {
   kpis: KPI | null;
   transactions: Transaction[];
@@ -143,10 +145,11 @@ export function buildAiContextSnapshot({
   userProfile?: Partial<User> | null;
   focusScopes?: AiDataFocusScope[];
   responseDepth?: AiResponseDepth;
+  includeAllData?: boolean;
 }) {
   const activeScopes: AiDataFocusScope[] =
-    !focusScopes || focusScopes.length === 0 ? ['all'] : focusScopes;
-  const isAll = activeScopes.includes('all');
+    includeAllData || !focusScopes || focusScopes.length === 0 ? ['all'] : focusScopes;
+  const isAll = includeAllData || activeScopes.includes('all');
   const hasScope = (s: AiDataFocusScope) => isAll || activeScopes.includes(s);
 
   const nowDate = new Date();
@@ -251,8 +254,12 @@ export function buildAiContextSnapshot({
     (left, right) => new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime()
   );
 
-  // Determine how many transactions to include based on focus
-  const txLimit = hasScope('transactions') ? 160 : 60;
+  // Determine how many transactions to include based on focus (uncapped for current period when includeAllData is ON)
+  const txLimit = includeAllData
+    ? Math.max(sortedTransactions.length, 250)
+    : hasScope('transactions')
+      ? 160
+      : 60;
 
   const binance = investmentsData?.binance;
   const reconciliation = investmentsData?.capitalReconciliation;
@@ -1335,7 +1342,7 @@ export function buildAiContextSnapshot({
       };
     })(),
 
-    allRecentTransactions: sortedTransactions.slice(0, txLimit).map((transaction) => ({
+    allRecentTransactions: sortedTransactions.slice(0, includeAllData ? 200 : txLimit).map((transaction) => ({
       id: transaction.id,
       date: dateKey(transaction.createdAt),
       amount: amountOf(transaction.amount),
@@ -1349,6 +1356,25 @@ export function buildAiContextSnapshot({
       note: transaction.notes,
       reimbursableAmount: amountOf(transaction.reimbursableAmount),
     })),
+
+    ...(includeAllData
+      ? {
+          fullLedgerMode: true,
+          fullLedgerArchive: buildFullLedgerArchiveForSpex({
+            kpis,
+            transactions,
+            debts,
+            budgets,
+            payrolls,
+            goals,
+            subscriptions,
+            contexts,
+            investmentsData,
+            wishlistItems,
+            wishlistBundles,
+          }),
+        }
+      : { fullLedgerMode: false }),
   };
 }
 

@@ -1,5 +1,11 @@
 import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import {
+  buildSpexMessageEvidence,
+  type SpexEvidenceContext,
+  type SpexFeedbackRating,
+} from '../features/intelligence/domain/spexEvidence';
+import type { DashboardTab } from '../types';
+import {
   Send,
   Loader2,
   Trash2,
@@ -40,6 +46,7 @@ import {
   AlertTriangle,
   AudioLines,
   Landmark,
+  Database,
 } from 'lucide-react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -521,6 +528,8 @@ function deriveConversationTitle(messages: Message[], fallback = 'New Financial 
 
 interface AIChatProps {
   onDataChange?: () => void;
+  setActiveTab?: (tab: DashboardTab) => void;
+  evidenceContext?: SpexEvidenceContext;
 }
 
 // Animated typing dots
@@ -585,6 +594,8 @@ function MessageBubble({
   onSpeak,
   isPlayingAudio,
   isAudioLoading,
+  evidenceContext,
+  onNavigateTab,
 }: {
   msg: Message;
   idx: number;
@@ -592,12 +603,41 @@ function MessageBubble({
   onSpeak?: (text: string, index: number) => void;
   isPlayingAudio?: boolean;
   isAudioLoading?: boolean;
+  evidenceContext?: SpexEvidenceContext;
+  onNavigateTab?: (tab: DashboardTab) => void;
 }) {
   const { user } = useAuth();
   const msg = useMemo(() => sanitizeStoredMessage(rawMsg), [rawMsg]);
   const [copied, setCopied] = useState(false);
+  const [showEvidence, setShowEvidence] = useState(false);
+  const feedbackKey = `truespend_spex_feedback_v1_${user?.id || 'default'}_${msg.timestamp}`;
+  const [feedbackRating, setFeedbackRating] = useState<SpexFeedbackRating | null>(() => {
+    if (typeof window === 'undefined') return null;
+    try {
+      const saved = localStorage.getItem(feedbackKey);
+      if (saved === 'useful' || saved === 'not_relevant' || saved === 'incorrect') return saved;
+    } catch {}
+    return null;
+  });
   const [relTime, setRelTime] = useState(() => formatRelativeTime(msg.timestamp));
   const isUser = msg.role === 'user';
+
+  const evidence = useMemo(() => {
+    if (isUser) return null;
+    return buildSpexMessageEvidence(msg.content, {
+      ...evidenceContext,
+      asOfIso: new Date(msg.timestamp || Date.now()).toISOString(),
+    });
+  }, [isUser, msg.content, msg.timestamp, evidenceContext]);
+
+  const handleFeedback = (rating: SpexFeedbackRating) => {
+    const next = feedbackRating === rating ? null : rating;
+    setFeedbackRating(next);
+    try {
+      if (next) localStorage.setItem(feedbackKey, next);
+      else localStorage.removeItem(feedbackKey);
+    } catch {}
+  };
 
   useEffect(() => {
     const id = setInterval(() => setRelTime(formatRelativeTime(msg.timestamp)), 30_000);
@@ -930,6 +970,112 @@ function MessageBubble({
         </div>
       )}
 
+      {/* Phase 9.1 — "Why did SPEX say this?" Evidence Drawer + Feedback Controls */}
+      {!isUser && evidence && (
+        <div className="w-full max-w-full space-y-1.5 pl-0.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <button
+              type="button"
+              aria-expanded={showEvidence}
+              onClick={() => setShowEvidence((v) => !v)}
+              className="inline-flex items-center gap-1.5 text-[11px] font-medium text-gray-500 dark:text-gray-400 hover:text-indigo-600 dark:hover:text-indigo-300 transition-colors cursor-pointer"
+            >
+              <Info className="w-3.5 h-3.5 text-indigo-500" />
+              <span>Why did SPEX say this?</span>
+              <ChevronDown
+                className={cn(
+                  'w-3 h-3 transition-transform',
+                  showEvidence && 'rotate-180'
+                )}
+              />
+            </button>
+
+            <div className="flex items-center gap-1" role="group" aria-label="Rate SPEX answer">
+              {(
+                [
+                  { id: 'useful', label: 'Useful' },
+                  { id: 'not_relevant', label: 'Not relevant' },
+                  { id: 'incorrect', label: 'Incorrect' },
+                ] as const
+              ).map((opt) => {
+                const selected = feedbackRating === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => handleFeedback(opt.id)}
+                    className={cn(
+                      'px-2 py-0.5 rounded-md border text-[10px] font-medium transition-colors cursor-pointer',
+                      selected
+                        ? opt.id === 'useful'
+                          ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300'
+                          : opt.id === 'incorrect'
+                          ? 'bg-rose-50 dark:bg-rose-950/50 border-rose-300 dark:border-rose-700 text-rose-700 dark:text-rose-300'
+                          : 'bg-amber-50 dark:bg-amber-950/50 border-amber-300 dark:border-amber-700 text-amber-700 dark:text-amber-300'
+                        : 'bg-white/70 dark:bg-gray-900/60 border-gray-200 dark:border-gray-800 text-gray-500 dark:text-gray-400 hover:text-gray-800 dark:hover:text-gray-200'
+                    )}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {showEvidence && (
+            <div className="rounded-xl border border-indigo-100 dark:border-indigo-900/60 bg-indigo-50/40 dark:bg-indigo-950/20 p-3 text-[11px] space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-gray-600 dark:text-gray-300 font-medium">
+                  {evidence.freshnessLabel}
+                </span>
+                <div className="flex flex-wrap items-center gap-1">
+                  {evidence.statementKinds.map((kind) => (
+                    <span
+                      key={kind}
+                      className={cn(
+                        'px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wide',
+                        kind === 'factual'
+                          ? 'bg-emerald-100/80 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300'
+                          : kind === 'calculation'
+                          ? 'bg-indigo-100/80 dark:bg-indigo-950/70 text-indigo-800 dark:text-indigo-300'
+                          : 'bg-amber-100/80 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300'
+                      )}
+                    >
+                      {kind === 'factual'
+                        ? 'Factual Data'
+                        : kind === 'calculation'
+                        ? 'Calculated Insight'
+                        : 'Suggestion'}
+                    </span>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                {evidence.sourceLinks.map((src) => (
+                  <button
+                    key={src.id}
+                    type="button"
+                    onClick={() => {
+                      if (onNavigateTab) onNavigateTab(src.targetTab);
+                      else
+                        window.dispatchEvent(
+                          new CustomEvent('truespend:setTab', { detail: src.targetTab })
+                        );
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 hover:border-indigo-400 text-gray-700 dark:text-gray-200 hover:text-indigo-600 dark:hover:text-indigo-300 transition-colors cursor-pointer"
+                    title={src.detail}
+                  >
+                    <ExternalLink className="w-3 h-3 text-indigo-500" />
+                    <span className="font-medium">{src.label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       {isUser && (
         <span className="text-[11px] text-gray-400 dark:text-gray-500 mr-1 tabular-nums select-none">
           {relTime}
@@ -939,7 +1085,7 @@ function MessageBubble({
   );
 }
 
-export function AIChat({ onDataChange }: AIChatProps = {}) {
+export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatProps = {}) {
   // Data Context Focus Selection (supports 'all' or multi-selecting specific scopes)
   const [focusScopes, setFocusScopes] = useState<AiDataFocusScope[]>(() => {
     try {
@@ -959,6 +1105,15 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
       return saved;
     }
     return 'deep_creative';
+  });
+
+  // Full Ledger & All Data Mode — gives SPEX every transaction and financial domain without pruning
+  const [includeAllData, setIncludeAllData] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('truespend_ai_include_all_data_v1') === 'true';
+    } catch {
+      return false;
+    }
   });
 
   // Multi-Conversation State (with automatic migration from legacy truespend_chat_history_v2)
@@ -1508,6 +1663,37 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
     });
   }, [token, isDashboardLoading, ensureHistoryLoaded, ensureInvestmentsLoaded, ensureRadarLoaded]);
 
+  const handleToggleIncludeAllData = useCallback(
+    (forceState?: boolean) => {
+      const next = typeof forceState === 'boolean' ? forceState : !includeAllData;
+      setIncludeAllData(next);
+      try {
+        localStorage.setItem('truespend_ai_include_all_data_v1', String(next));
+      } catch {}
+      if (next) {
+        setFocusScopes(['all']);
+        try {
+          localStorage.setItem('truespend_ai_focus_scopes', JSON.stringify(['all']));
+        } catch {}
+        setConversations((convs) =>
+          convs.map((c) => (c.id === activeConversationId ? { ...c, focusScopes: ['all'] } : c)),
+        );
+        void Promise.allSettled([
+          ensureHistoryLoaded(),
+          ensureInvestmentsLoaded(),
+          ensureRadarLoaded(),
+        ]);
+      }
+    },
+    [
+      includeAllData,
+      activeConversationId,
+      ensureHistoryLoaded,
+      ensureInvestmentsLoaded,
+      ensureRadarLoaded,
+    ],
+  );
+
   const aiContext = useMemo(
     () =>
       buildAiContextSnapshot({
@@ -1527,6 +1713,7 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
         userProfile: user,
         focusScopes,
         responseDepth,
+        includeAllData,
       }),
     [
       kpis,
@@ -1545,6 +1732,7 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
       user,
       focusScopes,
       responseDepth,
+      includeAllData,
     ],
   );
   const aiContextRef = useRef(aiContext);
@@ -1824,6 +2012,7 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
             allowFallback,
             focusScopes,
             responseDepth,
+            includeAllData,
           }),
         });
 
@@ -1936,6 +2125,7 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
       allowFallback,
       focusScopes,
       responseDepth,
+      includeAllData,
       fetchModelStatuses,
       isVoiceMode,
       handleSpeak,
@@ -2351,6 +2541,26 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
         >
           <button
             type="button"
+            aria-pressed={includeAllData}
+            onClick={() => handleToggleIncludeAllData()}
+            title="Give SPEX access to every single transaction and all financial data without pruning"
+            className={cn(
+              'inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap shrink-0 border transition-colors cursor-pointer',
+              includeAllData
+                ? 'bg-emerald-600 text-white border-emerald-600 shadow-2xs'
+                : 'bg-white dark:bg-gray-800 text-gray-800 dark:text-gray-200 border-gray-200 dark:border-gray-700',
+            )}
+          >
+            <Database className="w-3 h-3 shrink-0" />
+            <span>
+              {includeAllData
+                ? `All Data ON (${transactions.length} tx)`
+                : `All Data & Tx`}
+            </span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => {
               setShowConversationsPanel(false);
               setShowMobileControlsSheet((prev) => !prev);
@@ -2438,6 +2648,48 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
               </div>
 
               <div className="flex-1 overflow-y-auto p-4 space-y-5">
+                {/* 0. Full Ledger & All Data 1-Tap Switch */}
+                <button
+                  type="button"
+                  aria-pressed={includeAllData}
+                  onClick={() => handleToggleIncludeAllData()}
+                  className={cn(
+                    'w-full flex items-center justify-between gap-3 rounded-2xl p-3 text-left border transition-all cursor-pointer',
+                    includeAllData
+                      ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
+                      : 'bg-indigo-50/70 dark:bg-indigo-950/40 text-gray-900 dark:text-white border-indigo-200 dark:border-indigo-800',
+                  )}
+                >
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <Database className="w-4 h-4 shrink-0 mt-0.5" />
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold leading-tight">
+                        Give SPEX All Data &amp; All Transactions
+                      </p>
+                      <p
+                        className={cn(
+                          'text-[10px] mt-0.5 leading-snug',
+                          includeAllData
+                            ? 'text-emerald-100'
+                            : 'text-gray-600 dark:text-gray-300',
+                        )}
+                      >
+                        Unpruned ledger ({transactions.length} tx · {kpis?.accounts?.length || 0} wallets · {budgets.length} budgets · {debts.length} debts)
+                      </p>
+                    </div>
+                  </div>
+                  <span
+                    className={cn(
+                      'text-[10px] font-bold uppercase px-2 py-0.5 rounded-md shrink-0',
+                      includeAllData
+                        ? 'bg-white/20 text-white'
+                        : 'bg-white dark:bg-gray-800 text-indigo-600 dark:text-indigo-300',
+                    )}
+                  >
+                    {includeAllData ? 'ON' : 'OFF'}
+                  </span>
+                </button>
+
                 {/* 1. Data Context Focus Grid */}
                 <div>
                   <div className="flex items-center justify-between mb-2">
@@ -2663,9 +2915,12 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
           </div>
         )}
 
-        {/* Desktop single-row header */}
-        <div className="hidden sm:flex items-center justify-between gap-3 px-4 lg:px-5 h-[52px] bg-white dark:bg-gray-900 border-b border-gray-200 dark:border-gray-800 flex-shrink-0 text-gray-900 dark:text-gray-100">
-          <div className="flex items-center gap-2.5 min-w-0">
+        {/* Desktop responsive header (wraps cleanly on narrower widths, never overlaps) */}
+        <div
+          data-testid="spex-desktop-header"
+          className="hidden sm:flex flex-wrap items-center justify-between gap-x-2.5 gap-y-2 px-3.5 lg:px-5 py-2 min-h-[52px] bg-white dark:bg-gray-900 border-b border-gray-200 dark:border-gray-800 flex-shrink-0 text-gray-900 dark:text-gray-100"
+        >
+          <div className="flex items-center gap-2 min-w-0 flex-wrap sm:flex-nowrap">
             <SpexAvatar
               className="h-8 w-8 shrink-0"
               animated
@@ -2673,7 +2928,7 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
               lookAtCursor
               state={liveSpexState}
             />
-            <h2 className="text-sm font-semibold text-gray-900 dark:text-white truncate max-w-[180px] lg:max-w-[260px]">
+            <h2 className="text-sm font-semibold text-gray-900 dark:text-white truncate max-w-[120px] xl:max-w-[190px]">
               {activeConversation?.title || 'Spex Copilot'}
             </h2>
 
@@ -2682,39 +2937,65 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
               onClick={() => setShowConversationsPanel((prev) => !prev)}
               title="Toggle conversation threads"
               className={cn(
-                'inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors border whitespace-nowrap shrink-0',
+                'inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium transition-colors border whitespace-nowrap shrink-0 cursor-pointer',
                 showConversationsPanel
                   ? 'bg-indigo-600 text-white border-indigo-600'
                   : 'bg-gray-50 dark:bg-gray-800 hover:bg-gray-100 dark:hover:bg-gray-700 border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200',
               )}
             >
               <FolderOpen className="w-3.5 h-3.5 shrink-0" />
-              <span>Threads</span>
-              <span className="tabular-nums opacity-75">({conversations.length})</span>
+              <span className="hidden xl:inline">Threads</span>
+              <span className="tabular-nums opacity-80">({conversations.length})</span>
             </button>
 
             <button
               type="button"
               onClick={() => handleCreateNewConversation()}
               title="Start a new conversation thread"
-              className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5 shrink-0" />
-              <span>New Chat</span>
+              <span>New</span>
             </button>
 
             <button
               type="button"
               onClick={() => setShowLiveVoiceModal(true)}
               title="Start real-time Gemini Live voice conversation with Spex"
-              className="inline-flex items-center gap-1.5 rounded-lg bg-gray-900 dark:bg-white hover:opacity-90 text-white dark:text-gray-900 px-2.5 py-1 text-xs font-semibold transition-opacity whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1 rounded-lg bg-gray-900 dark:bg-white hover:opacity-90 text-white dark:text-gray-900 px-2.5 py-1 text-xs font-semibold transition-opacity whitespace-nowrap shrink-0 cursor-pointer"
             >
               <AudioLines className="w-3.5 h-3.5 shrink-0 text-indigo-400 dark:text-indigo-600" />
-              <span>Live Voice</span>
+              <span>Live</span>
             </button>
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center flex-wrap justify-end gap-1.5 min-w-0 max-w-full">
+            {/* 1-Click Full Ledger & All Data Toggle Button */}
+            <button
+              type="button"
+              data-testid="spex-all-data-btn"
+              aria-pressed={includeAllData}
+              onClick={() => handleToggleIncludeAllData()}
+              title={
+                includeAllData
+                  ? `Full Ledger Active: SPEX sees all ${transactions.length} transactions and every financial domain without pruning. Click to return to standard focus.`
+                  : `Click to give SPEX ALL ${transactions.length} transactions and every wallet, budget, debt, goal, payroll, subscription, and investment without pruning.`
+              }
+              className={cn(
+                'inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition-all border whitespace-nowrap shrink-0 cursor-pointer',
+                includeAllData
+                  ? 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600 shadow-xs'
+                  : 'bg-indigo-50/80 dark:bg-indigo-950/50 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-200',
+              )}
+            >
+              <Database className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                {includeAllData
+                  ? `All Data ON (${transactions.length})`
+                  : 'All Data & Tx'}
+              </span>
+            </button>
+
             {/* Focus, Depth & Voice Popover */}
             <div className="relative" ref={desktopFocusPopoverRef}>
               <button
@@ -2725,7 +3006,7 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
                 }}
                 title="Adjust data focus, response depth & voice readback"
                 className={cn(
-                  'inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors border whitespace-nowrap shrink-0',
+                  'inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium transition-colors border whitespace-nowrap shrink-0 cursor-pointer',
                   !focusScopes.includes('all') || showDesktopFocusPopover
                     ? 'bg-indigo-50 dark:bg-indigo-950/60 border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-200'
                     : 'bg-gray-50 dark:bg-gray-800 hover:bg-gray-100 dark:hover:bg-gray-700 border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200',
@@ -2733,14 +3014,20 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
               >
                 <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
                 <span>
-                  {focusScopes.includes('all')
-                    ? 'All Data'
-                    : focusScopes.length === 1
-                      ? DATA_FOCUS_SCOPES.find((d) => d.id === focusScopes[0])?.shortLabel ||
-                        'Focused'
-                      : `${focusScopes.length} Scopes`}
-                  {' · '}
-                  {RESPONSE_DEPTH_OPTIONS.find((r) => r.id === responseDepth)?.shortLabel || 'Deep'}
+                  {includeAllData
+                    ? RESPONSE_DEPTH_OPTIONS.find((r) => r.id === responseDepth)?.shortLabel || 'Deep'
+                    : (
+                      <>
+                        {focusScopes.includes('all')
+                          ? 'Focus'
+                          : focusScopes.length === 1
+                            ? DATA_FOCUS_SCOPES.find((d) => d.id === focusScopes[0])?.shortLabel ||
+                              'Focused'
+                            : `${focusScopes.length} Scopes`}
+                        {' · '}
+                        {RESPONSE_DEPTH_OPTIONS.find((r) => r.id === responseDepth)?.shortLabel || 'Deep'}
+                      </>
+                    )}
                 </span>
                 <ChevronDown
                   className={cn(
@@ -2752,6 +3039,47 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
 
               {showDesktopFocusPopover && (
                 <div className="absolute right-0 top-full mt-2 w-[340px] rounded-xl bg-white dark:bg-gray-900 shadow-2xl border border-gray-200 dark:border-gray-700 p-3.5 z-50 text-gray-900 dark:text-gray-100 animate-fadeIn space-y-3.5">
+                  <button
+                    type="button"
+                    aria-pressed={includeAllData}
+                    onClick={() => handleToggleIncludeAllData()}
+                    className={cn(
+                      'w-full flex items-center justify-between gap-2.5 rounded-xl p-2.5 text-left border transition-colors cursor-pointer',
+                      includeAllData
+                        ? 'bg-emerald-600 text-white border-emerald-600'
+                        : 'bg-indigo-50/70 dark:bg-indigo-950/40 text-gray-900 dark:text-white border-indigo-200 dark:border-indigo-800 hover:bg-indigo-100/70',
+                    )}
+                  >
+                    <div className="flex items-start gap-2 min-w-0">
+                      <Database className="w-4 h-4 shrink-0 mt-0.5" />
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold leading-tight">
+                          Give SPEX All Data &amp; All Transactions
+                        </p>
+                        <p
+                          className={cn(
+                            'text-[10px] mt-0.5 leading-snug',
+                            includeAllData
+                              ? 'text-emerald-100'
+                              : 'text-gray-600 dark:text-gray-300',
+                          )}
+                        >
+                          Sends all {transactions.length} transactions &amp; every domain unpruned
+                        </p>
+                      </div>
+                    </div>
+                    <span
+                      className={cn(
+                        'text-[10px] font-bold uppercase px-2 py-0.5 rounded-md shrink-0',
+                        includeAllData
+                          ? 'bg-white/20 text-white'
+                          : 'bg-white dark:bg-gray-800 text-indigo-600 dark:text-indigo-300',
+                      )}
+                    >
+                      {includeAllData ? 'ON' : 'OFF'}
+                    </span>
+                  </button>
+
                   <div>
                     <div className="flex items-center justify-between mb-2">
                       <span className="text-[11px] font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400">
@@ -2927,17 +3255,17 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
               type="button"
               onClick={handleExportChat}
               title="Export conversation report (Markdown)"
-              className="inline-flex items-center gap-1.5 rounded-lg bg-gray-50 dark:bg-gray-800 hover:bg-gray-100 dark:hover:bg-gray-700 border border-gray-200 dark:border-gray-700 px-2.5 py-1 text-xs font-medium text-gray-700 dark:text-gray-200 transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1 rounded-lg bg-gray-50 dark:bg-gray-800 hover:bg-gray-100 dark:hover:bg-gray-700 border border-gray-200 dark:border-gray-700 px-2 py-1 text-xs font-medium text-gray-700 dark:text-gray-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>Export</span>
+              <span className="hidden 2xl:inline">Export</span>
             </button>
 
             <button
               type="button"
               onClick={handleReset}
               title="Clear thread"
-              className="p-1.5 rounded-lg text-gray-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors shrink-0"
+              className="p-1.5 rounded-lg text-gray-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors shrink-0 cursor-pointer"
             >
               <Trash2 className="w-4 h-4" />
             </button>
@@ -3147,6 +3475,8 @@ export function AIChat({ onDataChange }: AIChatProps = {}) {
                       onSpeak={handleSpeak}
                       isPlayingAudio={playingAudioIndex === idx}
                       isAudioLoading={audioLoadingIndex === idx}
+                      evidenceContext={evidenceContext}
+                      onNavigateTab={setActiveTab}
                     />
                   ))}
 

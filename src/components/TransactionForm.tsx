@@ -89,6 +89,7 @@ interface TransactionFormProps {
   transaction?: Transaction | null;
   duplicateFrom?: Transaction | null;
   initialType?: 'Income' | 'Expense' | 'Transfer' | 'Loan Given' | 'Loan Received';
+  initialTemplate?: TransactionTemplateRecord | null;
   onCancel?: () => void;
   wallets?: { id: string; name: string; type?: string; isMain?: boolean }[];
   contexts?: any[];
@@ -102,6 +103,7 @@ export default function TransactionForm({
   transaction,
   duplicateFrom,
   initialType,
+  initialTemplate = null,
   onCancel,
   wallets,
   contexts = [],
@@ -272,6 +274,15 @@ export default function TransactionForm({
     setTemplateWarnings(resolved.warnings);
     setTemplateNotice(`Prefilled from "${tpl.name}". Review details and click Save Transaction.`);
   };
+
+  // Auto-apply initialTemplate if launched from Overview Quick Templates or Templates Manager
+  const appliedInitialTemplateRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!initialTemplate || isEditing) return;
+    if (appliedInitialTemplateRef.current === initialTemplate.id) return;
+    appliedInitialTemplateRef.current = initialTemplate.id;
+    handleApplyTemplate(initialTemplate);
+  }, [initialTemplate, isEditing]);
 
   const handleSaveCurrentAsTemplate = async (override?: {
     name: string;

@@ -129,6 +129,17 @@ export const QuickActionsMenu: React.FC<QuickActionsMenuProps> = ({
               type="button"
               onClick={() => {
                 onClose();
+                window.dispatchEvent(new CustomEvent('truespend:openTemplatesManager'));
+              }}
+              className="w-full flex items-center gap-2 px-3 py-2 text-xs font-medium text-gray-800 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-800 cursor-pointer"
+            >
+              <RefreshCw className="h-3.5 w-3.5 text-amber-500" />
+              <span>Smart Templates</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
                 window.dispatchEvent(new CustomEvent('truespend:openSmartCalculator'));
               }}
               className="w-full flex items-center gap-2 px-3 py-2 text-xs font-medium text-gray-800 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-800 cursor-pointer"

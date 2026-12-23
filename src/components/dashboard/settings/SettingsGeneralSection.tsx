@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ArrowRight,
   AudioLines,
@@ -8,11 +8,19 @@ import {
   Cpu,
   Landmark,
   Layers,
+  LayoutGrid,
   LogOut,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
+import {
+  createDefaultOverviewLayout,
+  isOverviewLayoutCustomized,
+  normalizeOverviewLayout,
+  type OverviewLayoutConfig,
+} from '../../../features/dashboard/domain/overviewLayout';
 import { Button } from '../../ui/Button';
 import { TemplatesGallery } from '../../onboarding/TemplatesGallery';
 import { useVoiceSettings } from '../../../hooks/useVoiceSettings';
@@ -401,6 +409,8 @@ export const SettingsGeneralSection: React.FC<SettingsGeneralSectionProps> = ({
 
       {/* 3. Workspace Shortcuts & Guided Setup */}
       <section className="rounded-xl border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 divide-y divide-gray-100 dark:divide-gray-800">
+        <OverviewLayoutSettingsRow userId={user?.id} setActiveTab={setActiveTab} />
+
         <div className="p-4 sm:px-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-start gap-3">
             <Landmark className="h-4 w-4 text-indigo-600 dark:text-indigo-400 mt-0.5 shrink-0" />
@@ -606,6 +616,112 @@ export const SettingsGeneralSection: React.FC<SettingsGeneralSectionProps> = ({
           )}
         </div>
       </section>
+    </div>
+  );
+};
+
+const OverviewLayoutSettingsRow: React.FC<{
+  userId?: string;
+  setActiveTab?: (tab: DashboardTab) => void;
+}> = ({ userId, setActiveTab }) => {
+  const storageKey = `truespend_overview_layout_v1_${userId || 'default'}`;
+
+  const readLayout = (): OverviewLayoutConfig => {
+    try {
+      const raw = localStorage.getItem(storageKey);
+      return raw ? normalizeOverviewLayout(JSON.parse(raw)) : createDefaultOverviewLayout();
+    } catch {
+      return createDefaultOverviewLayout();
+    }
+  };
+
+  const [layout, setLayout] = useState<OverviewLayoutConfig>(() => readLayout());
+
+  useEffect(() => {
+    setLayout(readLayout());
+  }, [storageKey]);
+
+  useEffect(() => {
+    const onChanged = (e: Event) => {
+      const detail = (e as CustomEvent)?.detail;
+      setLayout(detail?.layout ? normalizeOverviewLayout(detail.layout) : readLayout());
+    };
+    window.addEventListener('truespend:overviewLayoutChanged', onChanged);
+    return () => window.removeEventListener('truespend:overviewLayoutChanged', onChanged);
+  }, [storageKey]);
+
+  const isCustomized = isOverviewLayoutCustomized(layout);
+  const hiddenCount = layout.hidden.length;
+
+  const handleCustomize = () => {
+    try {
+      sessionStorage.setItem('truespend_pending_customize_layout', '1');
+    } catch {}
+    setActiveTab?.('overview');
+    window.dispatchEvent(
+      new CustomEvent('truespend:customizeOverviewLayout', { detail: { action: 'start' } }),
+    );
+  };
+
+  const handleReset = () => {
+    const def = createDefaultOverviewLayout();
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(def));
+    } catch {}
+    setLayout(def);
+    window.dispatchEvent(new CustomEvent('truespend:resetOverviewLayout'));
+    window.dispatchEvent(
+      new CustomEvent('truespend:overviewLayoutChanged', {
+        detail: { layout: def, isCustomizing: false },
+      }),
+    );
+    window.dispatchEvent(
+      new CustomEvent('truespend:toast', {
+        detail: { message: 'Overview dashboard layout reset to default.', type: 'info' },
+      }),
+    );
+  };
+
+  return (
+    <div className="p-4 sm:px-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      <div className="flex items-start gap-3">
+        <LayoutGrid className="h-4 w-4 text-indigo-600 dark:text-indigo-400 mt-0.5 shrink-0" />
+        <div>
+          <h4 className="text-sm font-medium text-gray-900 dark:text-white">
+            Overview Dashboard Layout
+          </h4>
+          <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+            {isCustomized
+              ? `Custom section order active${hiddenCount > 0 ? ` · ${hiddenCount} section${hiddenCount === 1 ? '' : 's'} hidden` : ''}`
+              : 'Default section order · drag & drop cards or hide widgets'}
+          </p>
+        </div>
+      </div>
+      <div className="flex items-center gap-2 shrink-0 self-start sm:self-auto">
+        {isCustomized && (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={handleReset}
+            className="text-xs whitespace-nowrap gap-1"
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            Reset Layout
+          </Button>
+        )}
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={handleCustomize}
+          data-testid="settings-customize-overview-layout-btn"
+          className="text-xs whitespace-nowrap gap-1"
+        >
+          <LayoutGrid className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+          Customize Layout
+        </Button>
+      </div>
     </div>
   );
 };

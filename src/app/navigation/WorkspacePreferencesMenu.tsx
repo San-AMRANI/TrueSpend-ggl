@@ -1,14 +1,23 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   Eye,
   EyeOff,
   Check,
+  LayoutGrid,
   PanelLeft,
   PanelTop,
+  RotateCcw,
   SlidersHorizontal,
 } from 'lucide-react';
 import { THEME_PRESETS, type ThemeId, type ThemePresetMeta } from '../../context/ThemeContext';
+import { useAuth } from '../../context/AuthContext';
+import {
+  createDefaultOverviewLayout,
+  isOverviewLayoutCustomized,
+  normalizeOverviewLayout,
+  type OverviewLayoutConfig,
+} from '../../features/dashboard/domain/overviewLayout';
 import type { DashboardTab } from '../../types';
 
 interface WorkspacePreferencesMenuProps {
@@ -46,10 +55,86 @@ export const WorkspacePreferencesMenu: React.FC<WorkspacePreferencesMenuProps> =
   onSetDesktopNavLayout,
   onSelectTab,
 }) => {
+  const { user } = useAuth();
+  const layoutStorageKey = `truespend_overview_layout_v1_${user?.id || 'default'}`;
+
+  const readStoredLayout = (): OverviewLayoutConfig => {
+    try {
+      const raw = localStorage.getItem(layoutStorageKey);
+      return raw ? normalizeOverviewLayout(JSON.parse(raw)) : createDefaultOverviewLayout();
+    } catch {
+      return createDefaultOverviewLayout();
+    }
+  };
+
+  const [overviewLayout, setOverviewLayout] = useState<OverviewLayoutConfig>(() => readStoredLayout());
+  const [isCustomizingOverview, setIsCustomizingOverview] = useState(false);
+
+  useEffect(() => {
+    setOverviewLayout(readStoredLayout());
+  }, [layoutStorageKey]);
+
+  useEffect(() => {
+    const handleLayoutChanged = (e: Event) => {
+      const detail = (e as CustomEvent)?.detail;
+      if (detail?.layout) {
+        setOverviewLayout(normalizeOverviewLayout(detail.layout));
+      } else {
+        setOverviewLayout(readStoredLayout());
+      }
+      if (typeof detail?.isCustomizing === 'boolean') {
+        setIsCustomizingOverview(detail.isCustomizing);
+      }
+    };
+    window.addEventListener('truespend:overviewLayoutChanged', handleLayoutChanged);
+    return () => window.removeEventListener('truespend:overviewLayoutChanged', handleLayoutChanged);
+  }, [layoutStorageKey]);
+
+  const isLayoutCustomized = isOverviewLayoutCustomized(overviewLayout);
+  const hiddenSectionsCount = overviewLayout.hidden.length;
+
+  const handleCustomizeOverviewLayout = () => {
+    onClose();
+    if (isCustomizingOverview) {
+      window.dispatchEvent(
+        new CustomEvent('truespend:customizeOverviewLayout', { detail: { action: 'stop' } }),
+      );
+      return;
+    }
+    try {
+      sessionStorage.setItem('truespend_pending_customize_layout', '1');
+    } catch {}
+    onSelectTab('overview');
+    window.dispatchEvent(
+      new CustomEvent('truespend:customizeOverviewLayout', { detail: { action: 'start' } }),
+    );
+  };
+
+  const handleResetOverviewLayout = () => {
+    const def = createDefaultOverviewLayout();
+    try {
+      localStorage.setItem(layoutStorageKey, JSON.stringify(def));
+    } catch {}
+    setOverviewLayout(def);
+    window.dispatchEvent(new CustomEvent('truespend:resetOverviewLayout'));
+    window.dispatchEvent(
+      new CustomEvent('truespend:overviewLayoutChanged', {
+        detail: { layout: def, isCustomizing: isCustomizingOverview },
+      }),
+    );
+    window.dispatchEvent(
+      new CustomEvent('truespend:toast', {
+        detail: { message: 'Overview dashboard layout reset to default.', type: 'info' },
+      }),
+    );
+    onClose();
+  };
+
   return (
     <div className="relative" ref={menuRef}>
       <button
         type="button"
+        data-testid="workspace-menu-btn"
         aria-label="Open workspace preferences"
         aria-expanded={isOpen}
         onClick={onToggle}
@@ -168,6 +253,48 @@ export const WorkspacePreferencesMenu: React.FC<WorkspacePreferencesMenuProps> =
                   <PanelTop className="h-3.5 w-3.5" />
                   Top Bar
                 </button>
+              </div>
+
+              {/* Overview Dashboard Layout Controls */}
+              <div className="pt-1.5 border-t border-gray-100 dark:border-gray-800 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-gray-600 dark:text-gray-300 flex items-center gap-1.5">
+                    <LayoutGrid className="h-3.5 w-3.5 text-indigo-500 shrink-0" />
+                    Overview Layout
+                  </span>
+                  {isLayoutCustomized && (
+                    <span className="text-[10px] font-semibold text-indigo-600 dark:text-indigo-400">
+                      Custom{hiddenSectionsCount > 0 ? ` · ${hiddenSectionsCount} hidden` : ''}
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="customize-overview-layout-btn"
+                    onClick={handleCustomizeOverviewLayout}
+                    className={`flex-1 flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-colors cursor-pointer ${
+                      isCustomizingOverview
+                        ? 'border-indigo-600 bg-indigo-600 text-white hover:bg-indigo-700'
+                        : 'border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-200 hover:bg-indigo-100/80 dark:hover:bg-indigo-900/50'
+                    }`}
+                  >
+                    <LayoutGrid className="h-3.5 w-3.5 shrink-0" />
+                    <span>{isCustomizingOverview ? 'Done Customizing' : 'Customize Layout'}</span>
+                  </button>
+                  {isLayoutCustomized && (
+                    <button
+                      type="button"
+                      data-testid="reset-overview-layout-btn"
+                      onClick={handleResetOverviewLayout}
+                      title="Restore default Overview dashboard order"
+                      className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800/70 hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-600 dark:text-gray-300 text-xs font-medium transition-colors cursor-pointer shrink-0"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5 shrink-0" />
+                      <span>Reset</span>
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
 

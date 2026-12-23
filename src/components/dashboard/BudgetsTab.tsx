@@ -30,6 +30,7 @@ import {
   type MedicalInsuranceProfile,
 } from '../../lib/medicalInsurance';
 import { MedicalBudgetHubCard } from './MedicalBudgetHubCard';
+import { AdaptiveBudgetCard } from './AdaptiveBudgetCard';
 import {
   budgetFor,
   getBudgetStatus,
@@ -2513,6 +2514,28 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
               onMarkClaimRejected={handleMarkMedicalClaimRejected}
               onReceiveReimbursement={handleReceiveMedicalReimbursement}
               onViewDebts={setActiveTab ? () => setActiveTab('debts') : undefined}
+            />
+
+            {/* Phase 9.7: Adaptive Budgeting Recommendations (cycle-aware, explicit approval) */}
+            <AdaptiveBudgetCard
+              transactions={transactions}
+              payrolls={payrolls}
+              budgets={budgets}
+              targetYear={monthRef.year}
+              targetMonth={monthRef.month}
+              onApplyRecommendation={(category, recommendedAmount) =>
+                onSaveBudget(category, monthRef.year, monthRef.month, recommendedAmount)
+              }
+              onApplyBatch={(items) =>
+                onSaveBudgetsBatch(
+                  items.map((item) => ({
+                    category: item.category,
+                    year: monthRef.year,
+                    month: monthRef.month,
+                    amount: item.amount,
+                  }))
+                )
+              }
             />
 
             {/* Active Projects & Setup Budgets */}

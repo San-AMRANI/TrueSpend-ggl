@@ -269,6 +269,20 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     items.push(
       // 1. Quick Actions
       {
+        id: 'act-manage-templates',
+        group: 'Quick Actions',
+        title: 'Smart Transaction Templates',
+        subtitle: 'Create, edit, or 1-click prefill frequent transactions',
+        badge: 'Templates',
+        badgeColor: 'text-amber-600 dark:text-amber-400',
+        icon: Zap,
+        keywords: 'template smart quick prefill recurring shortcut',
+        onSelect: () => {
+          window.dispatchEvent(new CustomEvent('truespend:openTemplatesManager'));
+          onClose();
+        },
+      },
+      {
         id: 'act-log-expense',
         group: 'Quick Actions',
         title: 'Log New Expense',

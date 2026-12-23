@@ -93,6 +93,8 @@ function normalizeMessages(messages: unknown): ChatMessage[] {
     }));
 }
 
+const MAX_FULL_LEDGER_CONTEXT_CHARS = 460_000;
+
 export function serializeContextForPrompt(
   contextData: unknown,
   maxChars: number = MAX_CONTEXT_CHARS,
@@ -100,13 +102,24 @@ export function serializeContextForPrompt(
   if (!contextData) return 'No financial data is available yet.';
 
   try {
+    const isFullLedger =
+      Boolean(
+        contextData &&
+          typeof contextData === 'object' &&
+          !Array.isArray(contextData) &&
+          (contextData as Record<string, unknown>).fullLedgerMode === true,
+      );
+    const effectiveMaxChars = isFullLedger
+      ? Math.max(maxChars, MAX_FULL_LEDGER_CONTEXT_CHARS)
+      : maxChars;
+
     const compact = JSON.stringify(contextData);
-    if (compact.length <= maxChars) {
+    if (compact.length <= effectiveMaxChars) {
       return compact;
     }
 
     if (typeof contextData !== 'object' || Array.isArray(contextData)) {
-      return compact.slice(0, maxChars);
+      return compact.slice(0, effectiveMaxChars);
     }
 
     // Progressive non-destructive compaction: keep all core 360° telemetry, KPIs, wallets,
@@ -136,7 +149,7 @@ export function serializeContextForPrompt(
     }
 
     let candidate = JSON.stringify(working);
-    if (candidate.length <= maxChars) return candidate;
+    if (candidate.length <= effectiveMaxChars) return candidate;
 
     if (working.stockPortfolio && typeof working.stockPortfolio === 'object') {
       const sp = { ...(working.stockPortfolio as Record<string, unknown>) };
@@ -160,14 +173,35 @@ export function serializeContextForPrompt(
       });
 
     if (Array.isArray(working.allRecentTransactions)) {
-      working.allRecentTransactions = trimNotes(working.allRecentTransactions, 40);
+      working.allRecentTransactions = trimNotes(working.allRecentTransactions, isFullLedger ? 60 : 40);
     }
     if (Array.isArray(working.currentPeriodTransactions)) {
-      working.currentPeriodTransactions = trimNotes(working.currentPeriodTransactions, 60);
+      working.currentPeriodTransactions = trimNotes(working.currentPeriodTransactions, isFullLedger ? 80 : 60);
     }
 
     candidate = JSON.stringify(working);
-    if (candidate.length <= maxChars) return candidate;
+    if (candidate.length <= effectiveMaxChars) return candidate;
+
+    // If fullLedgerArchive rows still push over ceiling, proportionally cap tail rows while preserving archive metadata
+    if (
+      isFullLedger &&
+      working.fullLedgerArchive &&
+      typeof working.fullLedgerArchive === 'object' &&
+      Array.isArray((working.fullLedgerArchive as Record<string, unknown>).transactionsRows)
+    ) {
+      const arch = { ...(working.fullLedgerArchive as Record<string, unknown>) };
+      const rows = arch.transactionsRows as string[];
+      const trimmedCount = Math.max(100, Math.floor(rows.length * 0.65));
+      arch.transactionsRows = rows.slice(0, trimmedCount);
+      arch.includedTransactionsCount = trimmedCount;
+      arch.truncatedTransactionsCount = Math.max(
+        0,
+        Number(arch.totalTransactionsInLedger || rows.length) - trimmedCount,
+      );
+      working.fullLedgerArchive = arch;
+      candidate = JSON.stringify(working);
+      if (candidate.length <= effectiveMaxChars) return candidate;
+    }
 
     working.allRecentTransactions = [];
     if (Array.isArray(working.currentPeriodTransactions)) {
@@ -175,9 +209,9 @@ export function serializeContextForPrompt(
     }
 
     candidate = JSON.stringify(working);
-    return candidate.length <= maxChars
+    return candidate.length <= effectiveMaxChars
       ? candidate
-      : `${candidate.slice(0, Math.max(0, maxChars - 16))}…[truncated]`;
+      : `${candidate.slice(0, Math.max(0, effectiveMaxChars - 16))}…[truncated]`;
   } catch {
     return 'No financial data is available yet.';
   }
@@ -188,12 +222,36 @@ export function createSystemInstruction(
   focusScopes?: string[],
   responseDepth: 'deep_creative' | 'balanced' | 'concise' = 'deep_creative',
   latestUserMessage: string = '',
+  includeAllData: boolean = false,
 ): string {
-  const executiveBriefing = buildExecutiveBriefingText(contextData);
-  const prunedContext = pruneContextForUserIntent(contextData, latestUserMessage, focusScopes);
+  const isFullLedgerMode =
+    includeAllData ||
+    Boolean(
+      contextData &&
+        typeof contextData === 'object' &&
+        !Array.isArray(contextData) &&
+        (contextData as Record<string, unknown>).fullLedgerMode === true,
+    );
+  const effectiveContextData =
+    isFullLedgerMode && contextData && typeof contextData === 'object' && !Array.isArray(contextData)
+      ? { ...(contextData as Record<string, unknown>), fullLedgerMode: true }
+      : contextData;
+  const executiveBriefing = buildExecutiveBriefingText(effectiveContextData);
+  const prunedContext = pruneContextForUserIntent(effectiveContextData, latestUserMessage, focusScopes);
   const context = serializeContextForPrompt(prunedContext);
   const scopesList =
-    Array.isArray(focusScopes) && focusScopes.length > 0 ? focusScopes.join(', ') : 'all';
+    isFullLedgerMode
+      ? 'ALL DATA + COMPLETE TRANSACTION LEDGER'
+      : Array.isArray(focusScopes) && focusScopes.length > 0
+        ? focusScopes.join(', ')
+        : 'all';
+
+  const fullLedgerDirective = isFullLedgerMode
+    ? `\n## FULL LEDGER & ALL-DATA MODE ACTIVE (UNPRUNED)
+- The user explicitly activated **All Data & All Transactions** mode.
+- Every financial domain AND the complete historical transaction ledger are provided in \`fullLedgerArchive.transactionsRows\` (pipe-delimited format: \`date|type|grossMad|netMad|reimbMad|category|wallet|note|id\`).
+- Use \`fullLedgerArchive.transactionsRows\` directly whenever the user asks about older months, all-time merchant totals, exact transaction counts, specific dates, or multi-cycle comparisons — NEVER claim you only see recent transactions when \`fullLedgerArchive\` is present.`
+    : '';
 
   const depthGuidance =
     responseDepth === 'deep_creative'
@@ -229,7 +287,7 @@ You MUST return ONLY a valid JSON object matching this exact schema (use exact p
 ## ACTIVE USER DATA FOCUS SELECTION
 The user has currently selected the following data context focus scope(s): **[${scopesList.toUpperCase()}]**
 - If \`all\` is active: Synthesize insights across ALL user data simultaneously (User Profile & Cycle Config, 13-Subtype Wallets & Balance Sheet Taxonomy, Financial Data Game & 12-KPI Matrix, Investments & Live Binance, All Transactions & Top Merchants, External Physical Assets & Liabilities, Operational Radar Commitments/Reviews/Integrity, Category Budgets, Debts, Goals, Fixed & Variable Subscriptions, Spending Contexts, and Predictive Forecast).
-- If specific scopes are selected (e.g., \`investments\`, \`transactions\`, \`wallets\`, \`budgets\`, \`debts_goals\`, \`assets_radar\`, \`forecast\`): Prioritize deep, granular analysis of those selected domains while keeping the broader TrueSpend safety rules in mind.
+- If specific scopes are selected (e.g., \`investments\`, \`transactions\`, \`wallets\`, \`budgets\`, \`debts_goals\`, \`assets_radar\`, \`forecast\`): Prioritize deep, granular analysis of those selected domains while keeping the broader TrueSpend safety rules in mind.${fullLedgerDirective}
 
 ${depthGuidance}
 
@@ -600,6 +658,7 @@ export async function getChatCompletion(
   allowFallback: boolean = true,
   focusScopes?: string[],
   responseDepth: 'deep_creative' | 'balanced' | 'concise' = 'deep_creative',
+  includeAllData: boolean = false,
 ): Promise<{
   choices: Array<{ message: { content: string } }>;
   modelUsed: string;
@@ -621,6 +680,7 @@ export async function getChatCompletion(
     focusScopes,
     responseDepth,
     latestUserMessage,
+    includeAllData,
   );
 
   // Build the conversation contents for Gemini
