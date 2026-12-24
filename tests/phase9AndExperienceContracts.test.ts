@@ -33,6 +33,13 @@ import {
   toggleOverviewSectionVisibility,
 } from '../src/features/dashboard/domain/overviewLayout.js';
 import { pruneContextForUserIntent } from '../src/lib/aiIntentAndActions.js';
+import {
+  isValidSpexConversationId,
+  mergeSyncedMessages,
+  reconcileSelectiveCloudSync,
+  sanitizeConversationForCloudUpload,
+  type SpexSyncConversation,
+} from '../src/features/intelligence/domain/spexSyncEngine.js';
 
 test('Phase 9.4 Action Center: prioritizes wallet shortfalls above low-priority items and respects snooze/dismiss', () => {
   const nowMs = Date.UTC(2026, 4, 15, 12, 0, 0);
@@ -401,9 +408,158 @@ test('Overview Drag-and-Drop Layout: normalizes malformed state, reorders sectio
   assert.equal(isOverviewLayoutCustomized(reorderedCards), true);
 });
 
+test('Selective SPEX Cloud Sync Engine: never auto-uploads local-only threads, merges offline edits deterministically, and honors cloud tombstones', () => {
+  assert.equal(isValidSpexConversationId('conv_1735000000_ab12'), true);
+  assert.equal(isValidSpexConversationId('../escape'), false);
+  assert.equal(isValidSpexConversationId('x'), false);
+
+  // Sanitization strips oversized base64 data URLs while preserving normal metadata
+  const hugeDataUrl = `data:image/png;base64,${'A'.repeat(40_000)}`;
+  const sanitized = sanitizeConversationForCloudUpload({
+    id: 'conv_sync_1',
+    title: '  Portfolio Tax Plan  ',
+    createdAt: 1000,
+    updatedAt: 2000,
+    focusScopes: ['investments', 'invalid_scope' as any],
+    responseDepth: 'balanced',
+    pinned: true,
+    messages: [
+      { role: 'user', content: 'Analyze receipt', imageUrl: hugeDataUrl, timestamp: 1500 },
+      { role: 'assistant', content: 'Done', modelUsed: 'gemini-3-flash', timestamp: 2000 },
+    ],
+  });
+  assert.equal(sanitized.title, 'Portfolio Tax Plan');
+  assert.deepEqual(sanitized.focusScopes, ['investments']);
+  assert.equal(sanitized.messages[0].imageUrl, undefined);
+  assert.equal(sanitized.messages[1].modelUsed, 'gemini-3-flash');
+
+  // Local-only thread stays untouched and is NEVER queued for upload even if modified recently
+  const localPrivate: SpexSyncConversation = {
+    id: 'conv_local_private',
+    title: 'Private Draft',
+    createdAt: 1000,
+    updatedAt: 9000,
+    focusScopes: ['all'],
+    responseDepth: 'deep_creative',
+    cloudSync: false,
+    messages: [{ role: 'user', content: 'Keep on laptop only', timestamp: 9000 }],
+  };
+
+  // Cloud-synced thread with concurrent offline edit on both devices
+  const localSynced: SpexSyncConversation = {
+    id: 'conv_shared_1',
+    title: 'Shared Budget Review',
+    createdAt: 1000,
+    updatedAt: 5000,
+    focusScopes: ['budgets'],
+    responseDepth: 'balanced',
+    cloudSync: true,
+    pendingCloudSync: true,
+    cloudOwnerId: 'user-1',
+    messages: [
+      { role: 'user', content: 'Base question', timestamp: 1000 },
+      { role: 'user', content: 'Offline note from Android', timestamp: 4500 },
+    ],
+  };
+
+  // Previously synced thread that another device removed from cloud
+  const localRemovedRemotely: SpexSyncConversation = {
+    id: 'conv_unsynced_other_device',
+    title: 'Old Shared Chat',
+    createdAt: 1000,
+    updatedAt: 2000,
+    focusScopes: ['all'],
+    responseDepth: 'concise',
+    cloudSync: true,
+    cloudSyncedAt: 2100,
+    cloudOwnerId: 'user-1',
+    messages: [{ role: 'user', content: 'Old message', timestamp: 2000 }],
+  };
+
+  const reconciled = reconcileSelectiveCloudSync({
+    localConversations: [localPrivate, localSynced, localRemovedRemotely],
+    cloudConversations: [
+      {
+        id: 'conv_shared_1',
+        title: 'Shared Budget Review (Renamed)',
+        createdAt: 1000,
+        updatedAt: 6000,
+        focusScopes: ['budgets'],
+        responseDepth: 'balanced',
+        pinned: true,
+        syncedAt: 6100,
+        messages: [
+          { role: 'user', content: 'Base question', timestamp: 1000 },
+          { role: 'assistant', content: 'Web reply', timestamp: 5500 },
+        ],
+      },
+      {
+        id: 'conv_from_web',
+        title: 'Created on Web',
+        createdAt: 7000,
+        updatedAt: 7500,
+        focusScopes: ['investments'],
+        responseDepth: 'deep_creative',
+        pinned: false,
+        syncedAt: 7600,
+        messages: [{ role: 'user', content: 'Sync me to Android', timestamp: 7500 }],
+      },
+    ],
+    cloudTombstones: [
+      { id: 'conv_unsynced_other_device', deletedAt: 6500 },
+      // Even if a tombstone existed for a local-only ID, local-only threads are never deleted
+      { id: 'conv_local_private', deletedAt: 9999 },
+    ],
+    currentUserId: 'user-1',
+  });
+
+  // Local-only thread preserved untouched & NOT queued for upload
+  const privateResult = reconciled.conversations.find((c) => c.id === 'conv_local_private');
+  assert.ok(privateResult, 'Local-only thread must never be deleted by remote tombstones');
+  assert.equal(privateResult?.cloudSync, false);
+  assert.equal(
+    reconciled.conversationsToPush.some((c) => c.id === 'conv_local_private'),
+    false,
+    'Local-only thread must NEVER be auto-pushed to cloud'
+  );
+
+  // Shared thread merged both offline messages deterministically and queued merged push
+  const sharedResult = reconciled.conversations.find((c) => c.id === 'conv_shared_1');
+  assert.ok(sharedResult);
+  assert.equal(sharedResult?.title, 'Shared Budget Review (Renamed)');
+  assert.equal(sharedResult?.messages.length, 3);
+  assert.equal(sharedResult?.messages[1].content, 'Offline note from Android');
+  assert.equal(sharedResult?.messages[2].content, 'Web reply');
+  assert.equal(reconciled.conversationsToPush.some((c) => c.id === 'conv_shared_1'), true);
+
+  // Thread created & synced on Web appeared locally with cloudSync: true
+  const fromWeb = reconciled.conversations.find((c) => c.id === 'conv_from_web');
+  assert.ok(fromWeb);
+  assert.equal(fromWeb?.cloudSync, true);
+  assert.equal(reconciled.addedFromCloudCount, 1);
+
+  // Thread unsynced on another device was removed here via tombstone
+  assert.equal(
+    reconciled.conversations.some((c) => c.id === 'conv_unsynced_other_device'),
+    false
+  );
+  assert.equal(reconciled.removedByTombstoneCount, 1);
+
+  // Prefix merge fast path avoids duplicates
+  const fastMerged = mergeSyncedMessages(
+    [{ role: 'user', content: 'Hello', timestamp: 1000 }],
+    [
+      { role: 'user', content: 'Hello', timestamp: 1000 },
+      { role: 'assistant', content: 'Hi sir', timestamp: 2000 },
+    ],
+    true
+  );
+  assert.equal(fastMerged.length, 2);
+});
+
 test('Pure domain hygiene: intelligence & dashboard domain modules never import React, Express, or DOM globals and use explicit .js ESM imports', () => {
   const dirsToCheck = [
-    { rel: 'src/features/intelligence/domain', minCount: 5 },
+    { rel: 'src/features/intelligence/domain', minCount: 6 },
     { rel: 'src/features/dashboard/domain', minCount: 1 },
   ];
 
