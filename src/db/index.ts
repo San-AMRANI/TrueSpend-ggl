@@ -1515,10 +1515,34 @@ export const CORE_DDL_STATEMENTS: DDLStatement[] = [
     optional: true,
     sql: `CREATE INDEX IF NOT EXISTS "transaction_templates_user_usage_idx" ON "transaction_templates"("user_id", "is_favorite", "usage_count" DESC)`,
   },
+  {
+    label: 'table spex_conversations',
+    sql: `CREATE TABLE IF NOT EXISTS "spex_conversations" (
+      "id" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,
+      "user_id" uuid NOT NULL REFERENCES "users"("id") ON DELETE CASCADE,
+      "conversation_id" text NOT NULL,
+      "payload_encrypted" text NOT NULL,
+      "message_count" integer DEFAULT 0 NOT NULL,
+      "pinned" boolean DEFAULT false NOT NULL,
+      "created_at_ms" text NOT NULL,
+      "updated_at_ms" text NOT NULL,
+      "deleted_at_ms" text,
+      "synced_at" timestamp DEFAULT now() NOT NULL
+    )`,
+  },
+  {
+    label: 'idx spex_conversations_user_conv_unique',
+    sql: `CREATE UNIQUE INDEX IF NOT EXISTS "spex_conversations_user_conv_unique" ON "spex_conversations"("user_id", "conversation_id")`,
+  },
+  {
+    label: 'idx spex_conversations_user_synced_idx',
+    optional: true,
+    sql: `CREATE INDEX IF NOT EXISTS "spex_conversations_user_synced_idx" ON "spex_conversations"("user_id", "synced_at" DESC)`,
+  },
 ];
 
-export const CURRENT_SCHEMA_VERSION = 2026122202;
-export const SCHEMA_MIGRATION_DESCRIPTION = 'TrueSpend 2.0 Flagship schema (Smart Transaction Templates)';
+export const CURRENT_SCHEMA_VERSION = 2026122401;
+export const SCHEMA_MIGRATION_DESCRIPTION = 'TrueSpend 2.0 schema (Selective Encrypted SPEX Cloud Sync)';
 
 export interface MigrationQueryExecutor {
   query: (text: string, params?: any[]) => Promise<{ rows: any[] }>;

@@ -19,6 +19,11 @@ import {
   LIVE_VOICE_OPTIONS,
 } from '../services/LiveVoiceGateway.js';
 import { streamLiveVoiceTurn } from '../services/LiveVoiceHttpService.js';
+import {
+  listCloudSpexConversations,
+  upsertCloudSpexConversation,
+  removeCloudSpexConversation,
+} from '../services/SpexSyncService.js';
 
 export const chatWithAi = async (req: Request, res: Response) => {
   try {
@@ -266,3 +271,75 @@ export const streamLiveVoiceTurnHandler = async (req: Request, res: Response) =>
     }
   }
 };
+
+export const getSyncedSpexConversations = async (req: Request, res: Response) => {
+  try {
+    const userId = (req as any).dbUser?.id || (req as any).userId;
+    if (!userId) {
+      return res.status(401).json({ error: 'Unauthorized: Active authenticated session required.' });
+    }
+
+    const rawSince = req.query?.since;
+    let sinceMs: number | undefined;
+    if (typeof rawSince === 'string' && rawSince.trim() !== '') {
+      const parsed = Number(rawSince);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        return res.status(400).json({ error: 'Invalid since timestamp parameter.' });
+      }
+      sinceMs = Math.floor(parsed);
+    }
+
+    const result = await listCloudSpexConversations(userId, { sinceMs });
+    return res.json(result);
+  } catch (error: any) {
+    console.error('[SpexSync] Failed to list cloud conversations:', error?.message || error);
+    return res.status(500).json({ error: 'Failed to load cloud-synced conversations.' });
+  }
+};
+
+export const upsertSyncedSpexConversation = async (req: Request, res: Response) => {
+  try {
+    const userId = (req as any).dbUser?.id || (req as any).userId;
+    if (!userId) {
+      return res.status(401).json({ error: 'Unauthorized: Active authenticated session required.' });
+    }
+
+    const conversationId = String(req.params?.conversationId || '').trim();
+    const payload = req.body && typeof req.body === 'object' ? req.body : null;
+    if (!payload) {
+      return res.status(400).json({ error: 'Conversation payload is required.' });
+    }
+
+    const result = await upsertCloudSpexConversation(userId, conversationId, payload);
+    return res.json(result);
+  } catch (error: any) {
+    if (error?.message === 'INVALID_CONVERSATION_ID') {
+      return res.status(400).json({ error: 'Invalid conversation ID format.' });
+    }
+    if (error?.message === 'CONVERSATION_PAYLOAD_TOO_LARGE') {
+      return res.status(413).json({ error: 'Conversation is too large for cloud sync.' });
+    }
+    console.error('[SpexSync] Failed to upsert cloud conversation:', error?.message || error);
+    return res.status(500).json({ error: 'Failed to sync conversation to cloud.' });
+  }
+};
+
+export const deleteSyncedSpexConversation = async (req: Request, res: Response) => {
+  try {
+    const userId = (req as any).dbUser?.id || (req as any).userId;
+    if (!userId) {
+      return res.status(401).json({ error: 'Unauthorized: Active authenticated session required.' });
+    }
+
+    const conversationId = String(req.params?.conversationId || '').trim();
+    const result = await removeCloudSpexConversation(userId, conversationId);
+    return res.json(result);
+  } catch (error: any) {
+    if (error?.message === 'INVALID_CONVERSATION_ID') {
+      return res.status(400).json({ error: 'Invalid conversation ID format.' });
+    }
+    console.error('[SpexSync] Failed to remove cloud conversation:', error?.message || error);
+    return res.status(500).json({ error: 'Failed to remove conversation from cloud.' });
+  }
+};
+

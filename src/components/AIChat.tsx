@@ -47,6 +47,9 @@ import {
   AudioLines,
   Landmark,
   Database,
+  Cloud,
+  CloudOff,
+  Lock,
 } from 'lucide-react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -92,6 +95,12 @@ import {
   DEFAULT_AI_PROVIDER_META,
   type AiProviderRoutingMeta,
 } from './chat/AiModelRoutingPanel';
+import { reconcileSelectiveCloudSync } from '../features/intelligence/domain/spexSyncEngine';
+import {
+  fetchCloudSpexConversations,
+  pushCloudSpexConversation,
+  removeCloudSpexConversation,
+} from '../lib/spexSyncApi';
 
 /**
  * Ensures Markdown tables have a blank line before the header row and valid GFM separator rows
@@ -498,6 +507,14 @@ export interface ChatConversation {
   responseDepth: AiResponseDepth;
   pinned?: boolean;
   messages: Message[];
+  /** Explicit per-conversation opt-in for encrypted cross-device cloud sync. Defaults to false (Local Only). */
+  cloudSync?: boolean;
+  /** Last confirmed server sync timestamp (ms). */
+  cloudSyncedAt?: number;
+  /** True when a cloud-synced thread has local changes awaiting upload. */
+  pendingCloudSync?: boolean;
+  /** Owner account ID that synced this thread. */
+  cloudOwnerId?: string;
 }
 
 const CONVERSATIONS_STORAGE_KEY = 'truespend_chat_conversations_v1';
@@ -1212,6 +1229,7 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
             messages: nextMessages,
             title: nextTitle,
             updatedAt: Date.now(),
+            pendingCloudSync: conv.cloudSync ? true : conv.pendingCloudSync,
           };
         });
       });
@@ -1223,6 +1241,11 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
   const [showConversationsPanel, setShowConversationsPanel] = useState(false);
   const [showMobileControlsSheet, setShowMobileControlsSheet] = useState(false);
   const [conversationSearch, setConversationSearch] = useState('');
+  const [conversationFilter, setConversationFilter] = useState<'all' | 'cloud' | 'local'>('all');
+  const [syncingConversationIds, setSyncingConversationIds] = useState<Record<string, boolean>>({});
+  const [isRefreshingCloud, setIsRefreshingCloud] = useState(false);
+  const [cloudSyncNotice, setCloudSyncNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const removeFromCloudRef = useRef<((convId: string) => void) | null>(null);
   const [editingConvId, setEditingConvId] = useState<string | null>(null);
   const [editingConvTitle, setEditingConvTitle] = useState('');
 
@@ -1328,6 +1351,7 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
         focusScopes: scopesToUse,
         responseDepth,
         pinned: false,
+        cloudSync: false,
         messages: [createDefaultWelcomeMessage(scopesToUse)],
       };
 
@@ -1366,7 +1390,10 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
   const handleDeleteConversation = useCallback(
     (convId: string, e?: React.MouseEvent) => {
       e?.stopPropagation();
+      let wasCloudSynced = false;
       setConversations((prev) => {
+        const target = prev.find((c) => c.id === convId);
+        wasCloudSynced = Boolean(target?.cloudSync);
         const remaining = prev.filter((c) => c.id !== convId);
         if (remaining.length === 0) {
           const fresh: ChatConversation = {
@@ -1377,6 +1404,7 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
             focusScopes,
             responseDepth,
             pinned: false,
+            cloudSync: false,
             messages: [createDefaultWelcomeMessage(focusScopes)],
           };
           setActiveConversationId(fresh.id);
@@ -1387,6 +1415,9 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
         }
         return remaining;
       });
+      if (wasCloudSynced) {
+        removeFromCloudRef.current?.(convId);
+      }
     },
     [activeConversationId, focusScopes, responseDepth],
   );
@@ -1394,7 +1425,16 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
   const handleTogglePinConversation = useCallback((convId: string, e?: React.MouseEvent) => {
     e?.stopPropagation();
     setConversations((prev) =>
-      prev.map((c) => (c.id === convId ? { ...c, pinned: !c.pinned } : c)),
+      prev.map((c) =>
+        c.id === convId
+          ? {
+              ...c,
+              pinned: !c.pinned,
+              updatedAt: c.cloudSync ? Date.now() : c.updatedAt,
+              pendingCloudSync: c.cloudSync ? true : c.pendingCloudSync,
+            }
+          : c,
+      ),
     );
   }, []);
 
@@ -1402,16 +1442,36 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
     const trimmed = editingConvTitle.trim();
     if (trimmed) {
       setConversations((prev) =>
-        prev.map((c) => (c.id === convId ? { ...c, title: trimmed, updatedAt: Date.now() } : c)),
+        prev.map((c) =>
+          c.id === convId
+            ? {
+                ...c,
+                title: trimmed,
+                updatedAt: Date.now(),
+                pendingCloudSync: c.cloudSync ? true : c.pendingCloudSync,
+              }
+            : c,
+        ),
       );
     }
     setEditingConvId(null);
     setEditingConvTitle('');
   }, [editingConvTitle]);
 
+  const cloudSyncedCount = useMemo(
+    () => conversations.filter((c) => Boolean(c.cloudSync)).length,
+    [conversations],
+  );
+  const localOnlyCount = useMemo(
+    () => conversations.length - cloudSyncedCount,
+    [conversations.length, cloudSyncedCount],
+  );
+
   const filteredConversations = useMemo(() => {
     const q = conversationSearch.trim().toLowerCase();
     const list = conversations.filter((c) => {
+      if (conversationFilter === 'cloud' && !c.cloudSync) return false;
+      if (conversationFilter === 'local' && c.cloudSync) return false;
       if (!q) return true;
       if (c.title.toLowerCase().includes(q)) return true;
       return c.messages.some((m) => m.content.toLowerCase().includes(q));
@@ -1422,7 +1482,7 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
       }
       return b.updatedAt - a.updatedAt;
     });
-  }, [conversations, conversationSearch]);
+  }, [conversations, conversationSearch, conversationFilter]);
 
   const handleToggleFocusScope = (scopeId: AiDataFocusScope) => {
     setFocusScopes((prev) => {
@@ -1442,7 +1502,16 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
         localStorage.setItem('truespend_ai_focus_scopes', JSON.stringify(next));
       } catch {}
       setConversations((convs) =>
-        convs.map((c) => (c.id === activeConversationId ? { ...c, focusScopes: next } : c)),
+        convs.map((c) =>
+          c.id === activeConversationId
+            ? {
+                ...c,
+                focusScopes: next,
+                updatedAt: c.cloudSync ? Date.now() : c.updatedAt,
+                pendingCloudSync: c.cloudSync ? true : c.pendingCloudSync,
+              }
+            : c,
+        ),
       );
       return next;
     });
@@ -1454,7 +1523,16 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
       localStorage.setItem('truespend_ai_response_depth', depth);
     } catch {}
     setConversations((convs) =>
-      convs.map((c) => (c.id === activeConversationId ? { ...c, responseDepth: depth } : c)),
+      convs.map((c) =>
+        c.id === activeConversationId
+          ? {
+              ...c,
+              responseDepth: depth,
+              updatedAt: c.cloudSync ? Date.now() : c.updatedAt,
+              pendingCloudSync: c.cloudSync ? true : c.pendingCloudSync,
+            }
+          : c,
+      ),
     );
   };
 
@@ -1512,6 +1590,256 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
     () => 'webkitSpeechRecognition' in window || 'SpeechRecognition' in window,
   );
   const { token, user } = useAuth();
+
+  // ─── Selective Cross-Device Encrypted Cloud Sync ─────────────────────────
+  const conversationsRef = useRef<ChatConversation[]>(conversations);
+  conversationsRef.current = conversations;
+  const inFlightPushIdsRef = useRef<Set<string>>(new Set());
+  const cloudNoticeTimerRef = useRef<number | null>(null);
+
+  const showCloudNotice = useCallback((type: 'success' | 'error', text: string) => {
+    setCloudSyncNotice({ type, text });
+    if (cloudNoticeTimerRef.current) {
+      window.clearTimeout(cloudNoticeTimerRef.current);
+    }
+    cloudNoticeTimerRef.current = window.setTimeout(() => {
+      setCloudSyncNotice(null);
+      cloudNoticeTimerRef.current = null;
+    }, 3600);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (cloudNoticeTimerRef.current) {
+        window.clearTimeout(cloudNoticeTimerRef.current);
+      }
+    };
+  }, []);
+
+  const pushConversationToCloud = useCallback(
+    async (conv: ChatConversation, options?: { notifyOnSuccess?: boolean }) => {
+      if (!token || !conv.cloudSync) return;
+      if (inFlightPushIdsRef.current.has(conv.id)) return;
+      inFlightPushIdsRef.current.add(conv.id);
+      setSyncingConversationIds((prev) => ({ ...prev, [conv.id]: true }));
+      try {
+        const res = await pushCloudSpexConversation(token, conv);
+        const syncedAt = res.conversation?.syncedAt || res.serverTime || Date.now();
+        setConversations((prev) =>
+          prev.map((item) => {
+            if (item.id !== conv.id || !item.cloudSync) return item;
+            const changedWhileInFlight = item.updatedAt > conv.updatedAt;
+            return {
+              ...item,
+              cloudSyncedAt: syncedAt,
+              cloudOwnerId: user?.id || item.cloudOwnerId,
+              pendingCloudSync: changedWhileInFlight,
+            };
+          }),
+        );
+        if (options?.notifyOnSuccess) {
+          showCloudNotice('success', 'Synced & encrypted across all devices.');
+        }
+      } catch (err: any) {
+        if (options?.notifyOnSuccess) {
+          showCloudNotice('error', err?.message || 'Offline — will sync automatically when online.');
+        }
+      } finally {
+        inFlightPushIdsRef.current.delete(conv.id);
+        setSyncingConversationIds((prev) => {
+          const next = { ...prev };
+          delete next[conv.id];
+          return next;
+        });
+      }
+    },
+    [token, user?.id, showCloudNotice],
+  );
+
+  const pullCloudConversations = useCallback(
+    async (options?: { manual?: boolean }) => {
+      if (!token) return;
+      if (options?.manual) {
+        setIsRefreshingCloud(true);
+      }
+      try {
+        const res = await fetchCloudSpexConversations(token);
+        const currentLocal = conversationsRef.current;
+        const reconciled = reconcileSelectiveCloudSync({
+          localConversations: currentLocal,
+          cloudConversations: res.conversations || [],
+          cloudTombstones: res.tombstones || [],
+          currentUserId: user?.id || null,
+        });
+
+        // Ensure at least one conversation remains if the last visible thread was removed remotely
+        let nextConversations = reconciled.conversations.map((conv) => ({
+          ...conv,
+          messages: Array.isArray(conv.messages) && conv.messages.length > 0
+            ? conv.messages.map(sanitizeStoredMessage)
+            : [createDefaultWelcomeMessage(conv.focusScopes || ['all'])],
+        }));
+
+        if (nextConversations.length === 0) {
+          nextConversations = [
+            {
+              id: `conv_${Date.now()}`,
+              title: 'New Financial Thread',
+              createdAt: Date.now(),
+              updatedAt: Date.now(),
+              focusScopes: ['all'],
+              responseDepth: 'deep_creative',
+              pinned: false,
+              cloudSync: false,
+              messages: [createDefaultWelcomeMessage(['all'])],
+            },
+          ];
+        }
+
+        if (
+          reconciled.addedFromCloudCount > 0 ||
+          reconciled.updatedFromCloudCount > 0 ||
+          reconciled.removedByTombstoneCount > 0
+        ) {
+          setConversations(nextConversations);
+        }
+
+        // Flush only threads that were ALREADY explicitly opted into cloudSync
+        for (const toPush of reconciled.conversationsToPush) {
+          if (toPush.cloudSync) {
+            void pushConversationToCloud(toPush);
+          }
+        }
+
+        if (options?.manual) {
+          const syncedTotal = nextConversations.filter((c) => c.cloudSync).length;
+          showCloudNotice(
+            'success',
+            syncedTotal > 0
+              ? `Cloud up to date (${syncedTotal} synced thread${syncedTotal === 1 ? '' : 's'}).`
+              : 'Cloud up to date. No threads opted in yet.',
+          );
+        }
+      } catch (err: any) {
+        if (options?.manual) {
+          showCloudNotice('error', err?.message || 'Unable to reach cloud sync right now.');
+        }
+      } finally {
+        if (options?.manual) {
+          setIsRefreshingCloud(false);
+        }
+      }
+    },
+    [token, user?.id, pushConversationToCloud, showCloudNotice],
+  );
+
+  const handleToggleCloudSyncConversation = useCallback(
+    async (convId: string, e?: React.MouseEvent) => {
+      e?.stopPropagation();
+      if (!token) {
+        showCloudNotice('error', 'Sign in to sync conversations across devices.');
+        return;
+      }
+
+      const target = conversationsRef.current.find((c) => c.id === convId);
+      if (!target) return;
+
+      if (target.cloudSync) {
+        // Turn OFF cloud sync: keep full conversation locally, remove from cloud so other devices stop showing it
+        setConversations((prev) =>
+          prev.map((c) =>
+            c.id === convId
+              ? {
+                  ...c,
+                  cloudSync: false,
+                  pendingCloudSync: false,
+                  cloudSyncedAt: undefined,
+                }
+              : c,
+          ),
+        );
+        setSyncingConversationIds((prev) => ({ ...prev, [convId]: true }));
+        try {
+          await removeCloudSpexConversation(token, convId);
+          showCloudNotice('success', 'Removed from cloud — kept locally on this device.');
+        } catch (err: any) {
+          showCloudNotice('error', err?.message || 'Kept locally, but cloud removal failed.');
+        } finally {
+          setSyncingConversationIds((prev) => {
+            const next = { ...prev };
+            delete next[convId];
+            return next;
+          });
+        }
+      } else {
+        // Turn ON cloud sync for this specific conversation
+        const now = Date.now();
+        const updatedConv: ChatConversation = {
+          ...target,
+          cloudSync: true,
+          pendingCloudSync: true,
+          cloudOwnerId: user?.id || target.cloudOwnerId,
+          updatedAt: now,
+        };
+        setConversations((prev) => prev.map((c) => (c.id === convId ? updatedConv : c)));
+        await pushConversationToCloud(updatedConv, { notifyOnSuccess: true });
+      }
+    },
+    [token, user?.id, pushConversationToCloud, showCloudNotice],
+  );
+
+  useEffect(() => {
+    removeFromCloudRef.current = (convId: string) => {
+      if (!token) return;
+      void removeCloudSpexConversation(token, convId).catch(() => undefined);
+    };
+  }, [token]);
+
+  // Initial pull on auth + focus/visibility/reconnect + lightweight 45s poll
+  useEffect(() => {
+    if (!token) return;
+    void pullCloudConversations();
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void pullCloudConversations();
+      }
+    };
+    const handleOnline = () => {
+      void pullCloudConversations();
+    };
+    window.addEventListener('focus', handleOnline);
+    window.addEventListener('online', handleOnline);
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void pullCloudConversations();
+      }
+    }, 45_000);
+
+    return () => {
+      window.removeEventListener('focus', handleOnline);
+      window.removeEventListener('online', handleOnline);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.clearInterval(intervalId);
+    };
+  }, [token, pullCloudConversations]);
+
+  // Debounced auto-push ONLY for conversations explicitly marked `cloudSync === true`
+  useEffect(() => {
+    if (!token) return;
+    const pendingSynced = conversations.filter((c) => c.cloudSync && c.pendingCloudSync);
+    if (pendingSynced.length === 0) return;
+
+    const timer = window.setTimeout(() => {
+      for (const conv of pendingSynced) {
+        void pushConversationToCloud(conv);
+      }
+    }, 900);
+
+    return () => window.clearTimeout(timer);
+  }, [conversations, token, pushConversationToCloud]);
 
   useEffect(() => {
     const syncModel = () => {
@@ -2561,6 +2889,34 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
 
           <button
             type="button"
+            data-testid="mobile-spex-cloud-sync-btn"
+            aria-pressed={Boolean(activeConversation?.cloudSync)}
+            disabled={!activeConversation || Boolean(syncingConversationIds[activeConversation.id])}
+            onClick={() => activeConversation && void handleToggleCloudSyncConversation(activeConversation.id)}
+            title={
+              activeConversation?.cloudSync
+                ? 'Synced & encrypted across all your devices. Tap to keep local only.'
+                : 'Local only on this device. Tap to sync this conversation across all your devices.'
+            }
+            className={cn(
+              'inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap shrink-0 border transition-colors cursor-pointer disabled:opacity-60',
+              activeConversation?.cloudSync
+                ? 'bg-sky-600 text-white border-sky-600 shadow-2xs'
+                : 'bg-white dark:bg-gray-800 text-gray-700 dark:text-gray-200 border-gray-200 dark:border-gray-700',
+            )}
+          >
+            {activeConversation && syncingConversationIds[activeConversation.id] ? (
+              <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+            ) : activeConversation?.cloudSync ? (
+              <Cloud className="w-3 h-3 shrink-0" />
+            ) : (
+              <CloudOff className="w-3 h-3 shrink-0 text-gray-400" />
+            )}
+            <span>{activeConversation?.cloudSync ? 'Synced' : 'Local'}</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => {
               setShowConversationsPanel(false);
               setShowMobileControlsSheet((prev) => !prev);
@@ -2996,6 +3352,35 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
               </span>
             </button>
 
+            {/* 1-Click Selective Cloud Sync Toggle for Active Conversation */}
+            <button
+              type="button"
+              data-testid="spex-cloud-sync-btn"
+              aria-pressed={Boolean(activeConversation?.cloudSync)}
+              disabled={!activeConversation || Boolean(syncingConversationIds[activeConversation.id])}
+              onClick={() => activeConversation && void handleToggleCloudSyncConversation(activeConversation.id)}
+              title={
+                activeConversation?.cloudSync
+                  ? 'Synced & encrypted across Web and Android. Click to remove from cloud and keep on this device only.'
+                  : 'Private to this device only. Click to sync & encrypt this conversation across all your devices.'
+              }
+              className={cn(
+                'inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition-all border whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60',
+                activeConversation?.cloudSync
+                  ? 'bg-sky-600 hover:bg-sky-700 text-white border-sky-600 shadow-xs'
+                  : 'bg-gray-50 dark:bg-gray-800 hover:bg-gray-100 dark:hover:bg-gray-700 border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200',
+              )}
+            >
+              {activeConversation && syncingConversationIds[activeConversation.id] ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+              ) : activeConversation?.cloudSync ? (
+                <Cloud className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <CloudOff className="w-3.5 h-3.5 shrink-0 text-gray-400" />
+              )}
+              <span>{activeConversation?.cloudSync ? 'Synced' : 'Local'}</span>
+            </button>
+
             {/* Focus, Depth & Voice Popover */}
             <div className="relative" ref={desktopFocusPopoverRef}>
               <button
@@ -3294,15 +3679,25 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
                   <div className="flex items-center gap-1">
                     <button
                       type="button"
+                      data-testid="spex-refresh-cloud-btn"
+                      onClick={() => void pullCloudConversations({ manual: true })}
+                      disabled={isRefreshingCloud || !token}
+                      title="Refresh cloud-synced conversations from other devices"
+                      className="p-1.5 rounded-lg text-gray-500 hover:text-sky-600 dark:text-gray-400 dark:hover:text-sky-400 hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors disabled:opacity-50 cursor-pointer"
+                    >
+                      <RefreshCw className={cn('w-3.5 h-3.5', isRefreshingCloud && 'animate-spin text-sky-500')} />
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => handleCreateNewConversation()}
-                      className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white px-2.5 py-1 text-[11px] font-semibold transition-colors"
+                      className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white px-2.5 py-1 text-[11px] font-semibold transition-colors cursor-pointer"
                     >
                       <Plus className="w-3 h-3" /> New
                     </button>
                     <button
                       type="button"
                       onClick={() => setShowConversationsPanel(false)}
-                      className="p-1.5 rounded-lg text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-800"
+                      className="p-1.5 rounded-lg text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-800 cursor-pointer"
                       title="Close sidebar"
                     >
                       <X className="w-4 h-4" />
@@ -3329,11 +3724,53 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
                     </button>
                   )}
                 </div>
+
+                {/* Visibility Scope Filter Tabs (All / Cloud / Local) */}
+                <div className="grid grid-cols-3 gap-1 rounded-lg bg-gray-100 dark:bg-gray-800/80 p-0.5 text-[11px] font-medium">
+                  {(
+                    [
+                      { id: 'all', label: `All (${conversations.length})` },
+                      { id: 'cloud', label: `Cloud (${cloudSyncedCount})` },
+                      { id: 'local', label: `Local (${localOnlyCount})` },
+                    ] as const
+                  ).map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      data-testid={`spex-thread-filter-${tab.id}`}
+                      onClick={() => setConversationFilter(tab.id)}
+                      className={cn(
+                        'rounded-md py-1 px-1.5 text-center transition-colors truncate cursor-pointer',
+                        conversationFilter === tab.id
+                          ? 'bg-white dark:bg-gray-900 text-gray-900 dark:text-white shadow-2xs font-semibold'
+                          : 'text-gray-500 dark:text-gray-400 hover:text-gray-800 dark:hover:text-gray-200',
+                      )}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+
+                {cloudSyncNotice && (
+                  <div
+                    role="status"
+                    className={cn(
+                      'rounded-lg px-2.5 py-1.5 text-[11px] font-medium flex items-center gap-1.5',
+                      cloudSyncNotice.type === 'success'
+                        ? 'bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300 border border-sky-200/80 dark:border-sky-800/70'
+                        : 'bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border border-amber-200/80 dark:border-amber-800/70',
+                    )}
+                  >
+                    <Lock className="w-3 h-3 shrink-0" />
+                    <span className="truncate">{cloudSyncNotice.text}</span>
+                  </div>
+                )}
               </div>
 
               <div className="flex-1 overflow-y-auto p-2 space-y-1">
                 {filteredConversations.map((conv) => {
                   const isActive = conv.id === activeConversation?.id;
+                  const isSyncing = Boolean(syncingConversationIds[conv.id]);
                   const userMsgCount = conv.messages.filter((m) => m.role === 'user').length;
                   const lastMsg = conv.messages[conv.messages.length - 1];
                   const isEditing = editingConvId === conv.id;
@@ -3346,6 +3783,7 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
                   return (
                     <div
                       key={conv.id}
+                      data-testid={`spex-thread-row-${conv.id}`}
                       onClick={() => handleSelectConversation(conv)}
                       className={cn(
                         'group rounded-xl p-2.5 cursor-pointer transition-colors border',
@@ -3403,12 +3841,44 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
                         )}
 
                         {!isEditing && (
-                          <div className="flex items-center gap-0.5 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity shrink-0">
+                          <div
+                            className={cn(
+                              'flex items-center gap-0.5 transition-opacity shrink-0',
+                              conv.cloudSync
+                                ? 'opacity-100'
+                                : 'opacity-100 sm:opacity-0 sm:group-hover:opacity-100',
+                            )}
+                          >
+                            <button
+                              type="button"
+                              data-testid={`spex-thread-cloud-toggle-${conv.id}`}
+                              disabled={isSyncing}
+                              onClick={(e) => void handleToggleCloudSyncConversation(conv.id, e)}
+                              title={
+                                conv.cloudSync
+                                  ? 'Synced across all devices (encrypted). Click to keep local only.'
+                                  : 'Local only. Click to sync this conversation across all devices.'
+                              }
+                              className={cn(
+                                'p-1 rounded transition-colors cursor-pointer disabled:opacity-60',
+                                conv.cloudSync
+                                  ? 'text-sky-600 dark:text-sky-400 bg-sky-50 dark:bg-sky-950/60 hover:bg-sky-100 dark:hover:bg-sky-900/60'
+                                  : 'text-gray-400 hover:text-sky-600 dark:hover:text-sky-400 hover:bg-white dark:hover:bg-gray-700',
+                              )}
+                            >
+                              {isSyncing ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : conv.cloudSync ? (
+                                <Cloud className="w-3 h-3" />
+                              ) : (
+                                <CloudOff className="w-3 h-3" />
+                              )}
+                            </button>
                             <button
                               type="button"
                               onClick={(e) => handleTogglePinConversation(conv.id, e)}
                               title={conv.pinned ? 'Unpin conversation' : 'Pin conversation'}
-                              className="p-1 rounded hover:bg-white dark:hover:bg-gray-700 text-gray-400 hover:text-amber-500"
+                              className="p-1 rounded hover:bg-white dark:hover:bg-gray-700 text-gray-400 hover:text-amber-500 cursor-pointer"
                             >
                               <Pin className="w-3 h-3" />
                             </button>
@@ -3420,7 +3890,7 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
                                 setEditingConvTitle(conv.title);
                               }}
                               title="Rename conversation"
-                              className="p-1 rounded hover:bg-white dark:hover:bg-gray-700 text-gray-400 hover:text-indigo-600"
+                              className="p-1 rounded hover:bg-white dark:hover:bg-gray-700 text-gray-400 hover:text-indigo-600 cursor-pointer"
                             >
                               <Edit2 className="w-3 h-3" />
                             </button>
@@ -3428,7 +3898,7 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
                               type="button"
                               onClick={(e) => handleDeleteConversation(conv.id, e)}
                               title="Delete conversation"
-                              className="p-1 rounded hover:bg-white dark:hover:bg-gray-700 text-gray-400 hover:text-rose-600"
+                              className="p-1 rounded hover:bg-white dark:hover:bg-gray-700 text-gray-400 hover:text-rose-600 cursor-pointer"
                             >
                               <Trash2 className="w-3 h-3" />
                             </button>
@@ -3436,10 +3906,23 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
                         )}
                       </div>
 
-                      <div className="mt-1 flex items-center justify-between text-[11px] text-gray-400 dark:text-gray-500 tabular-nums">
-                        <span className="truncate">
-                          {scopeLabel ? `${scopeLabel} · ` : ''}
-                          {userMsgCount} prompt{userMsgCount === 1 ? '' : 's'}
+                      <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-gray-400 dark:text-gray-500 tabular-nums">
+                        <span className="inline-flex items-center gap-1.5 truncate">
+                          {conv.cloudSync ? (
+                            <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-sky-600 dark:text-sky-400 shrink-0">
+                              <Cloud className="w-2.5 h-2.5" />
+                              {conv.pendingCloudSync ? 'Syncing…' : 'Cloud'}
+                            </span>
+                          ) : (
+                            <span className="text-[10px] font-medium text-gray-400 dark:text-gray-500 shrink-0">
+                              Local
+                            </span>
+                          )}
+                          <span>·</span>
+                          <span className="truncate">
+                            {scopeLabel ? `${scopeLabel} · ` : ''}
+                            {userMsgCount} prompt{userMsgCount === 1 ? '' : 's'}
+                          </span>
                         </span>
                         <span className="shrink-0">{formatRelativeTime(conv.updatedAt)}</span>
                       </div>
@@ -3448,10 +3931,19 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
                 })}
 
                 {filteredConversations.length === 0 && (
-                  <div className="py-8 text-center text-xs text-gray-400">
-                    No matching conversations found.
+                  <div className="py-8 px-3 text-center text-xs text-gray-400">
+                    {conversationFilter === 'cloud'
+                      ? 'No conversations synced to cloud yet. Click the cloud icon on any thread to share it across devices.'
+                      : conversationFilter === 'local'
+                        ? 'No local-only conversations.'
+                        : 'No matching conversations found.'}
                   </div>
                 )}
+              </div>
+
+              <div className="px-3 py-2 border-t border-gray-100 dark:border-gray-800 bg-gray-50/70 dark:bg-gray-900/80 text-[10px] text-gray-500 dark:text-gray-400 flex items-center gap-1.5">
+                <Lock className="w-3 h-3 text-sky-500 shrink-0" />
+                <span>Threads stay local by default. Toggle the cloud icon on any thread to sync encrypted across devices.</span>
               </div>
             </div>
           )}

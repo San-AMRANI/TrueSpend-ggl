@@ -1322,6 +1322,29 @@ export const transactionTemplatesRelations = relations(transactionTemplates, ({ 
   }),
 }));
 
+export const spexConversations = pgTable(
+  'spex_conversations',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    userId: uuid('user_id').references(() => users.id, { onDelete: 'cascade' }).notNull(),
+    conversationId: text('conversation_id').notNull(),
+    payloadEncrypted: text('payload_encrypted').notNull(),
+    messageCount: integer('message_count').default(0).notNull(),
+    pinned: boolean('pinned').default(false).notNull(),
+    createdAtMs: text('created_at_ms').notNull(),
+    updatedAtMs: text('updated_at_ms').notNull(),
+    deletedAtMs: text('deleted_at_ms'),
+    syncedAt: timestamp('synced_at').defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('spex_conversations_user_conv_unique').on(table.userId, table.conversationId),
+    index('spex_conversations_user_synced_idx').on(table.userId, table.syncedAt),
+  ]
+);
 
-
-
+export const spexConversationsRelations = relations(spexConversations, ({ one }) => ({
+  user: one(users, {
+    fields: [spexConversations.userId],
+    references: [users.id],
+  }),
+}));
