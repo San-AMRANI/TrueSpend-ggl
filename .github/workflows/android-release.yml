@@ -6,6 +6,11 @@ on:
       - android-app
       - android-app-release
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional semantic version override (e.g. 2.0.1 or 2.1.0). Leave empty to auto-increment.'
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -16,6 +21,61 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve next Android semantic version
+        id: version
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --force
+
+          # Base MAJOR.MINOR.PATCH from package.json (e.g. 2.0.0)
+          pkg_version=$(node -p "require('./package.json').version.replace(/^v/, '')")
+          IFS='.' read -r pkg_major pkg_minor pkg_patch <<< "$pkg_version"
+          pkg_major=${pkg_major:-2}
+          pkg_minor=${pkg_minor:-0}
+          pkg_patch=${pkg_patch:-0}
+
+          if [ -n "${INPUT_VERSION:-}" ]; then
+            next_version="${INPUT_VERSION#v}"
+          else
+            # Find highest existing patch tag for current MAJOR.MINOR series (e.g. android-v2.0.*)
+            max_patch=-1
+            while IFS= read -r tag; do
+              [ -z "$tag" ] && continue
+              ver="${tag#android-v}"
+              if [[ "$ver" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+                if [ "${BASH_REMATCH[1]}" = "$pkg_major" ] && [ "${BASH_REMATCH[2]}" = "$pkg_minor" ]; then
+                  p=$((10#${BASH_REMATCH[3]}))
+                  if [ "$p" -gt "$max_patch" ]; then
+                    max_patch="$p"
+                  fi
+                fi
+              fi
+            done < <(git tag --list "android-v${pkg_major}.${pkg_minor}.*")
+
+            if [ "$max_patch" -ge 0 ]; then
+              next_patch=$((max_patch + 1))
+            else
+              next_patch=$((10#${pkg_patch}))
+            fi
+            next_version="${pkg_major}.${pkg_minor}.${next_patch}"
+          fi
+
+          IFS='.' read -r v_major v_minor v_patch <<< "$next_version"
+          version_code=$(( 10#${v_major:-2} * 10000 + 10#${v_minor:-0} * 100 + 10#${v_patch:-0} ))
+          release_tag="android-v${next_version}"
+
+          echo "Resolved Android version: ${next_version} (tag: ${release_tag}, versionCode: ${version_code})"
+          {
+            echo "version=${next_version}"
+            echo "tag=${release_tag}"
+            echo "code=${version_code}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Set up Java 21
         uses: actions/setup-java@v4
@@ -33,16 +93,20 @@ jobs:
         run: npm ci
 
       - name: Build Android APK
+        env:
+          ANDROID_VERSION_NAME: ${{ steps.version.outputs.version }}
+          ANDROID_VERSION_CODE: ${{ steps.version.outputs.code }}
         run: npm run android:apk:debug
 
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
         run: |
-          release_tag="android-v1.0.${GITHUB_RUN_NUMBER}"
           cp android/app/build/outputs/apk/debug/app-debug.apk TrueSpend.apk
-          gh release create "$release_tag" \
+          gh release create "$RELEASE_TAG" \
             TrueSpend.apk \
             --target "$GITHUB_SHA" \
-            --title "TrueSpend Android $release_tag" \
+            --title "TrueSpend Android ${RELEASE_VERSION}" \
             --generate-notes
