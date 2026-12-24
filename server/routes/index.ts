@@ -25,11 +25,9 @@ import assetLogoRoutes from './assetLogoRoutes.js';
 import merchantRoutes from './merchantRoutes.js';
 import walletForecastRoutes from './walletForecastRoutes.js';
 import transactionTemplateRoutes from './transactionTemplateRoutes.js';
-import { NotificationController } from '../controllers/NotificationController.js';
-import { requireAuth } from '../../src/middleware/auth.js';
+import notificationRoutes from './notificationRoutes.js';
 
 const apiRouter = Router();
-const notificationController = new NotificationController();
 
 apiRouter.get('/health', async (_req, res) => {
   try {
@@ -86,11 +84,7 @@ apiRouter.use('/', merchantRoutes);
 apiRouter.use('/', walletForecastRoutes);
 apiRouter.use('/', transactionTemplateRoutes);
 
-// Push Notifications v2
-apiRouter.get('/notifications/vapid-public-key', notificationController.getPublicKey);
-apiRouter.post('/notifications/subscribe', requireAuth, notificationController.subscribe);
-apiRouter.post('/notifications/unsubscribe', requireAuth, notificationController.unsubscribe);
-apiRouter.get('/notifications/preferences', requireAuth, notificationController.getPreferences);
-apiRouter.put('/notifications/preferences', requireAuth, notificationController.updatePreferences);
+// TrueSpend Pulse Notifications v3
+apiRouter.use('/notifications', notificationRoutes);
 
 export default apiRouter;

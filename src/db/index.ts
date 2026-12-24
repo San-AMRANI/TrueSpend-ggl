@@ -1539,10 +1539,58 @@ export const CORE_DDL_STATEMENTS: DDLStatement[] = [
     optional: true,
     sql: `CREATE INDEX IF NOT EXISTS "spex_conversations_user_synced_idx" ON "spex_conversations"("user_id", "synced_at" DESC)`,
   },
+  // TrueSpend Pulse Notification System v3 (Additive)
+  {
+    label: 'alter notification_preferences add delivery_mode',
+    sql: `ALTER TABLE "notification_preferences" ADD COLUMN IF NOT EXISTS "delivery_mode" text NOT NULL DEFAULT 'instant_and_briefing'`,
+  },
+  {
+    label: 'alter notification_preferences add evening_wrap_enabled',
+    sql: `ALTER TABLE "notification_preferences" ADD COLUMN IF NOT EXISTS "evening_wrap_enabled" boolean NOT NULL DEFAULT false`,
+  },
+  {
+    label: 'alter notification_preferences add evening_wrap_time',
+    sql: `ALTER TABLE "notification_preferences" ADD COLUMN IF NOT EXISTS "evening_wrap_time" text NOT NULL DEFAULT '20:30'`,
+  },
+  {
+    label: 'alter notification_preferences add smart_rules_json',
+    sql: `ALTER TABLE "notification_preferences" ADD COLUMN IF NOT EXISTS "smart_rules_json" text NOT NULL DEFAULT '{}'`,
+  },
+  {
+    label: 'table user_notifications',
+    sql: `CREATE TABLE IF NOT EXISTS "user_notifications" (
+      "id" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,
+      "user_id" uuid NOT NULL REFERENCES "users"("id") ON DELETE CASCADE,
+      "dedupe_key" text NOT NULL,
+      "pillar" text NOT NULL DEFAULT 'guardrails',
+      "priority" text NOT NULL DEFAULT 'info',
+      "title" text NOT NULL,
+      "body" text NOT NULL,
+      "metric_label" text,
+      "action_tab" text NOT NULL DEFAULT 'overview',
+      "action_label" text NOT NULL DEFAULT 'Open',
+      "status" text NOT NULL DEFAULT 'unread',
+      "snoozed_until" timestamp,
+      "source" text NOT NULL DEFAULT 'live_rule',
+      "occurred_at" timestamp NOT NULL DEFAULT now(),
+      "read_at" timestamp,
+      "created_at" timestamp NOT NULL DEFAULT now(),
+      "updated_at" timestamp NOT NULL DEFAULT now()
+    )`,
+  },
+  {
+    label: 'idx user_notifications_user_dedupe_unique',
+    sql: `CREATE UNIQUE INDEX IF NOT EXISTS "user_notifications_user_dedupe_unique" ON "user_notifications"("user_id", "dedupe_key")`,
+  },
+  {
+    label: 'idx user_notifications_user_status_idx',
+    optional: true,
+    sql: `CREATE INDEX IF NOT EXISTS "user_notifications_user_status_idx" ON "user_notifications"("user_id", "status", "occurred_at" DESC)`,
+  },
 ];
 
-export const CURRENT_SCHEMA_VERSION = 2026122401;
-export const SCHEMA_MIGRATION_DESCRIPTION = 'TrueSpend 2.0 schema (Selective Encrypted SPEX Cloud Sync)';
+export const CURRENT_SCHEMA_VERSION = 2026122402;
+export const SCHEMA_MIGRATION_DESCRIPTION = 'TrueSpend 2.0 schema (Pulse Signal Notification Inbox & Custom Alert Rules)';
 
 export interface MigrationQueryExecutor {
   query: (text: string, params?: any[]) => Promise<{ rows: any[] }>;

@@ -304,17 +304,17 @@ export const GlobalUtilityBar: React.FC<GlobalUtilityBarProps> = ({
         </button>
       )}
 
-      {/* Alerts Bell */}
+      {/* Pulse Inbox Bell */}
       <button
         type="button"
-        aria-label={`Smart notifications${unreadNotifCount > 0 ? ` (${unreadNotifCount} unread)` : ''}`}
+        aria-label={`Pulse notifications${unreadNotifCount > 0 ? ` (${unreadNotifCount} unread)` : ''}`}
         onClick={() => window.dispatchEvent(new CustomEvent('truespend:openNotifications'))}
-        title="Smart Notifications & Financial Insights"
+        title="TrueSpend Pulse Inbox"
         className="relative inline-flex items-center gap-1 px-1.5 sm:px-2.5 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50/80 dark:bg-gray-800/80 hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-300 text-xs font-medium transition-colors shrink-0 whitespace-nowrap cursor-pointer"
       >
         <Bell className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
         <span className={`hidden ${desktopNavLayout === 'top' ? '2xl:inline' : 'xl:inline'}`}>
-          Alerts
+          Pulse
         </span>
         {unreadNotifCount > 0 && (
           <span className="px-1.5 py-0.2 rounded-full text-[10px] font-mono tabular-nums font-bold bg-indigo-600 text-white">

@@ -511,7 +511,7 @@ export const pushSubscriptions = pgTable('push_subscriptions', {
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
 
-/** User Preferences for Notification Engine v2 */
+/** User Preferences for Notification Engine v3 (TrueSpend Pulse) */
 export const notificationPreferences = pgTable('notification_preferences', {
   id: uuid('id').defaultRandom().primaryKey(),
   userId: uuid('user_id').references(() => users.id).notNull().unique(),
@@ -526,7 +526,35 @@ export const notificationPreferences = pgTable('notification_preferences', {
   timezone: text('timezone').default('Africa/Casablanca').notNull(),
   quietHoursStart: text('quiet_hours_start').default('22:00').notNull(),
   quietHoursEnd: text('quiet_hours_end').default('07:00').notNull(),
+  deliveryMode: text('delivery_mode').default('instant_and_briefing').notNull(),
+  eveningWrapEnabled: boolean('evening_wrap_enabled').default(false).notNull(),
+  eveningWrapTime: text('evening_wrap_time').default('20:30').notNull(),
+  smartRulesJson: text('smart_rules_json').default('{}').notNull(),
 });
+
+/** Persistent Cross-Device Notification Inbox (TrueSpend Pulse) */
+export const userNotifications = pgTable('user_notifications', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  userId: uuid('user_id').references(() => users.id, { onDelete: 'cascade' }).notNull(),
+  dedupeKey: text('dedupe_key').notNull(),
+  pillar: text('pillar').default('guardrails').notNull(), // 'guardrails' | 'commitments' | 'wealth' | 'briefings' | 'system'
+  priority: text('priority').default('info').notNull(), // 'urgent' | 'action' | 'info' | 'win'
+  title: text('title').notNull(),
+  body: text('body').notNull(),
+  metricLabel: text('metric_label'),
+  actionTab: text('action_tab').default('overview').notNull(),
+  actionLabel: text('action_label').default('Open').notNull(),
+  status: text('status').default('unread').notNull(), // 'unread' | 'read' | 'snoozed' | 'archived'
+  snoozedUntil: timestamp('snoozed_until'),
+  source: text('source').default('live_rule').notNull(), // 'live_rule' | 'briefing' | 'automation' | 'test'
+  occurredAt: timestamp('occurred_at').defaultNow().notNull(),
+  readAt: timestamp('read_at'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+}, (table) => [
+  uniqueIndex('user_notifications_user_dedupe_unique').on(table.userId, table.dedupeKey),
+  index('user_notifications_user_status_idx').on(table.userId, table.status, table.occurredAt),
+]);
 
 /** Log of delivered notifications for idempotency */
 export const notificationDeliveries = pgTable('notification_deliveries', {
