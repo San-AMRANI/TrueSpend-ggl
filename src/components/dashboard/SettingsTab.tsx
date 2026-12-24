@@ -29,14 +29,11 @@ import {
 } from '../../lib/settingsNav';
 import { SettingsGeneralSection } from './settings/SettingsGeneralSection';
 import { SettingsAutomationSection } from './settings/SettingsAutomationSection';
-import {
-  SettingsNotificationsSection,
-  type NotificationsApi,
-} from './settings/SettingsNotificationsSection';
+import { SettingsNotificationsSection } from './settings/SettingsNotificationsSection';
 import { SettingsSecuritySection } from './settings/SettingsSecuritySection';
 import { SettingsDataMobileSection } from './settings/SettingsDataMobileSection';
 import { FinancialMemoryAndRulesPanel } from './FinancialMemoryAndRulesPanel';
-import type { NotificationCategory } from '../../hooks/useNotifications';
+import type { UseNotificationsReturn } from '../../hooks/useNotifications';
 import type {
   Wallet,
   Subscription,
@@ -86,7 +83,7 @@ interface SettingsTabProps {
     }
   ) => Promise<any>;
   handleDeleteWallet?: (id: string, reassignToWalletId?: string) => Promise<any>;
-  notifications: NotificationsApi;
+  notifications: UseNotificationsReturn;
   onDataChange?: () => Promise<void> | void;
 }
 
@@ -118,6 +115,18 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 }) => {
   const [activeSection, setActiveSection] = useState<SettingsSectionId>('general');
   const [searchQuery, setSearchQuery] = useState('');
+
+  useEffect(() => {
+    const handleOpenSection = (e: Event) => {
+      const detail = (e as CustomEvent<string>).detail as SettingsSectionId | undefined;
+      if (detail && getSettingsSectionById(detail)) {
+        setActiveSection(detail);
+        setSearchQuery('');
+      }
+    };
+    window.addEventListener('truespend:openSettingsSection', handleOpenSection);
+    return () => window.removeEventListener('truespend:openSettingsSection', handleOpenSection);
+  }, []);
 
   const importFileRef = useRef<HTMLInputElement>(null);
   const validateFileRef = useRef<HTMLInputElement>(null);
@@ -620,47 +629,6 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     }
   };
 
-  const handleToggleNotifications = async () => {
-    if (!notifications.supported) {
-      showToast('Your browser does not support notifications.');
-      return;
-    }
-    const isCurrentlyEnabled =
-      notifications.serverSettings?.enabled ?? notifications.settings.enabled;
-
-    if (!isCurrentlyEnabled) {
-      if (notifications.permission !== 'granted') {
-        const granted = await notifications.requestPermission();
-        if (!granted) {
-          showToast('Permission denied. Allow notifications in browser settings.');
-          return;
-        }
-      }
-      notifications.updateSettings({ enabled: true });
-      notifications.updateServerPreferences({ enabled: true });
-      showToast('Notifications enabled.');
-    } else {
-      notifications.updateSettings({ enabled: false });
-      notifications.updateServerPreferences({ enabled: false });
-      showToast('Notifications disabled.');
-    }
-  };
-
-  const handleSendTest = async (preferredCategory?: NotificationCategory) => {
-    if (notifications.permission !== 'granted') {
-      const granted = await notifications.requestPermission();
-      if (!granted) {
-        showToast('Please allow browser notifications first.');
-        return;
-      }
-    }
-    await notifications.sendNow(undefined, preferredCategory);
-    const label = preferredCategory
-      ? preferredCategory.charAt(0).toUpperCase() + preferredCategory.slice(1)
-      : 'Smart';
-    showToast(`${label} test notification sent.`);
-  };
-
   const jumpToSection = (id: SettingsSectionId) => {
     setActiveSection(id);
     setSearchQuery('');
@@ -931,8 +899,6 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               {activeSection === 'notifications' && (
                 <SettingsNotificationsSection
                   notifications={notifications}
-                  onToggleNotifications={handleToggleNotifications}
-                  onSendTest={handleSendTest}
                   showToast={showToast}
                   onOpenNotificationListener={() => jumpToSection('automation')}
                 />

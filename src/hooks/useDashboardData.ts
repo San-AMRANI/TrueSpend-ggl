@@ -270,67 +270,104 @@ export function useDashboardData(token: string | null, experienceTier?: Experien
     ensureInvestmentsLoaded,
   ]);
 
-  // When fresh data arrives, schedule (or re-schedule) the smart notification stream
+  // When fresh financial data arrives, sync live snapshot with TrueSpend Pulse (Web + Android)
   useEffect(() => {
     if (!kpis) return;
     const now = new Date();
     const currentYear = now.getUTCFullYear();
     const currentMonth = now.getUTCMonth() + 1;
-    const monthlyBudgets = budgets.filter(
-      b => b.year === currentYear && b.month === currentMonth,
-    );
-    const totalBudget = monthlyBudgets.reduce((s, b) => s + parseFloat(b.amount as any), 0);
+    const todayKey = now.toISOString().slice(0, 10);
 
-    let totalSpent = 0;
+    const monthlyBudgets = budgets.filter(
+      (b) => b.year === currentYear && b.month === currentMonth
+    );
+
     const spentByCategory = new Map<string, number>();
+    let todayExpenseMad = 0;
+
     for (const tx of transactions) {
       if (tx.type !== 'Expense') continue;
       const d = new Date(tx.createdAt);
-      if (d.getUTCFullYear() !== currentYear || d.getUTCMonth() + 1 !== currentMonth) continue;
+      if (Number.isNaN(d.getTime())) continue;
       const net = netExpenseOf(tx);
-      totalSpent += net;
-      if (tx.category) {
-        spentByCategory.set(tx.category, (spentByCategory.get(tx.category) || 0) + net);
+      if (d.getUTCFullYear() === currentYear && d.getUTCMonth() + 1 === currentMonth) {
+        if (tx.category) {
+          spentByCategory.set(tx.category, (spentByCategory.get(tx.category) || 0) + net);
+        }
+      }
+      if (d.toISOString().slice(0, 10) === todayKey) {
+        todayExpenseMad += net;
       }
     }
-
-    const monthlyIncome = parseFloat((kpis as any).monthlyIncome ?? 0);
-    const monthlyExpenses = parseFloat((kpis as any).monthlyExpenses ?? 0);
-
-    const overspentCategories = monthlyBudgets
-      .filter(b => (spentByCategory.get(b.category) || 0) > parseFloat(b.amount as any))
-      .map(b => b.category);
-
-    const topCategory =
-      [...monthlyBudgets].sort((a, b) => parseFloat(b.amount as any) - parseFloat(a.amount as any))[0]
-        ?.category ?? null;
 
     const totalLiquidBalance = ((kpis as any).accounts || [])
       .filter((a: any) => a.type !== 'Investment')
       .reduce((s: number, a: any) => s + Number(a.balance || 0), 0);
 
-    notifications.scheduleDaily({
-      monthlyExpenses,
-      monthlyIncome,
-      totalBudget,
-      totalSpent,
-      daysUntilPayday: (kpis as any).daysUntilPayday ?? 0,
-      dailyAllowance: (kpis as any).dailyAllowance ?? 0,
-      dailyRemaining: (kpis as any).dailyRemaining ?? 0,
-      overspentCategories,
-      topCategory,
-      savings: Math.max(0, monthlyIncome - monthlyExpenses),
-      transactions,
-      subscriptions,
-      investmentsData,
-      debts,
-      goals,
-      payrolls,
-      budgets,
-      emergencyBuffer: Number((kpis as any)?.emergencyBuffer || 0),
+    const positions = [
+      ...((investmentsData as any)?.stocks?.positions || []),
+      ...((investmentsData as any)?.crypto?.positions || []),
+    ].map((pos: any) => ({
+      symbol: String(pos.symbol || pos.ticker || ''),
+      name: pos.name ? String(pos.name) : undefined,
+      dayChangePct:
+        pos.dayChangePct !== undefined && pos.dayChangePct !== null
+          ? Number(pos.dayChangePct)
+          : pos.changePercent24h !== undefined && pos.changePercent24h !== null
+          ? Number(pos.changePercent24h)
+          : null,
+    }));
+
+    notifications.syncFinancialSnapshot({
+      now,
+      dateKey: todayKey,
+      monthlyIncome: Number((kpis as any).monthlyIncome ?? 0),
+      monthlyExpenses: Number((kpis as any).monthlyExpenses ?? 0),
+      dailyAllowance: Number((kpis as any).dailyAllowance ?? 0),
+      dailyRemaining: Number((kpis as any).dailyRemaining ?? 0),
+      daysUntilPayday: Number((kpis as any).daysUntilPayday ?? 0),
+      emergencyBuffer: Number((kpis as any)?.emergencyBuffer ?? 0),
       totalLiquidBalance,
+      todayExpenseMad,
+      budgets: monthlyBudgets.map((b) => ({
+        category: b.category,
+        amount: Number(b.amount || 0),
+        spent: spentByCategory.get(b.category) || 0,
+      })),
+      subscriptions: subscriptions.map((s: any) => ({
+        id: s.id,
+        name: s.name,
+        amount: Number(s.amount || 0),
+        currency: s.currency,
+        status: s.status,
+        nextBillingDate: s.nextBillingDate,
+      })),
+      debts: debts.map((d: any) => ({
+        id: d.id,
+        contactName: d.contactName || d.personName,
+        type: d.type,
+        status: d.status,
+        amount: Number(d.originalAmount ?? d.amount ?? 0),
+        remainingAmount: Number(d.remainingBalance ?? d.remainingAmount ?? d.amount ?? 0),
+        createdAt: d.createdAt,
+      })),
+      goals: goals.map((g: any) => ({
+        id: g.id,
+        name: g.name,
+        targetAmount: Number(g.targetAmount || 0),
+        currentAmount: Number(g.currentAmount || 0),
+        deadline: g.deadline,
+      })),
+      payrolls: payrolls.map((p: any) => ({
+        id: p.id,
+        label: p.description || 'Scheduled Payroll',
+        amount: Number(p.amount || 0),
+        status: p.status,
+        scheduledDate: p.scheduledFor ?? p.expectedDate,
+      })),
+      positions,
     });
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [kpis, budgets, transactions, subscriptions, investmentsData, debts, goals, payrolls]);
 
   useEffect(() => {

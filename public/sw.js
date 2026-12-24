@@ -1,67 +1,85 @@
 /**
- * TrueSpend Service Worker
+ * TrueSpend Pulse Service Worker (Web Push + Deep-Link Routing)
  *
  * Responsibilities:
- * 1. Handle notification click events (focus or open the app)
- * 2. Keep the SW alive so showNotification() works from the main thread
- * 3. Handle periodic sync for background notification delivery
+ * 1. Render rich TrueSpend Pulse Web Push notifications with category/priority metadata
+ * 2. Deep-link notification taps directly into the active SPA tab via postMessage or URL params
+ * 3. Keep the SW ready for foreground showNotification() calls
  */
 
-// Install: activate immediately so updates take effect right away
-self.addEventListener('install', function (event) {
+self.addEventListener('install', function () {
   self.skipWaiting();
 });
 
-// Activate: claim all open clients immediately
 self.addEventListener('activate', function (event) {
   event.waitUntil(self.clients.claim());
 });
 
-// Push notification support (standby for future server-push)
 self.addEventListener('push', function (event) {
   if (!event.data) return;
+
+  let payload = {
+    title: 'TrueSpend Pulse',
+    body: '',
+    icon: '/icon-192.png',
+    url: '/',
+    actionTab: 'overview',
+    notificationId: null,
+    pillar: 'system',
+    priority: 'info',
+    tag: 'truespend-pulse',
+  };
+
   try {
-    const payload = event.data.json();
-    event.waitUntil(
-      self.registration.showNotification(payload.title || 'TrueSpend', {
-        body: payload.body || '',
-        icon: '/logo.png',
-        badge: '/logo.png',
-        tag: payload.tag || 'truespend-notification',
-        data: {
-          url: payload.url || '/dashboard'
-        }
-      })
-    );
-  } catch (e) {
-    // Not JSON, show raw text
-    event.waitUntil(
-      self.registration.showNotification('TrueSpend', {
-        body: event.data.text(),
-        icon: '/logo.png',
-        badge: '/logo.png',
-        tag: 'truespend-notification',
-      })
-    );
+    const parsed = event.data.json();
+    payload = { ...payload, ...parsed };
+  } catch {
+    payload.body = event.data.text();
   }
+
+  const options = {
+    body: payload.body || '',
+    icon: payload.icon || '/icon-192.png',
+    badge: '/icon-192.png',
+    tag: payload.tag || 'truespend-pulse',
+    renotify: payload.priority === 'urgent',
+    requireInteraction: payload.priority === 'urgent',
+    data: {
+      url: payload.url || '/',
+      actionTab: payload.actionTab || 'overview',
+      notificationId: payload.notificationId || null,
+      pillar: payload.pillar || 'system',
+      priority: payload.priority || 'info',
+    },
+  };
+
+  event.waitUntil(self.registration.showNotification(payload.title || 'TrueSpend Pulse', options));
 });
 
-// When user clicks a notification, focus or open the app
 self.addEventListener('notificationclick', function (event) {
   event.notification.close();
-  const targetUrl = event.notification.data?.url || '/';
-  
+
+  const data = event.notification.data || {};
+  const actionTab = typeof data.actionTab === 'string' && data.actionTab ? data.actionTab : 'overview';
+  const notificationId = typeof data.notificationId === 'string' ? data.notificationId : null;
+  const fallbackUrl =
+    typeof data.url === 'string' && data.url.startsWith('/')
+      ? data.url
+      : `/?tab=${encodeURIComponent(actionTab)}${notificationId ? `&notifId=${encodeURIComponent(notificationId)}` : ''}`;
+
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(function (clientList) {
-      // Try to focus an existing window
       for (const client of clientList) {
         if (client.url && 'focus' in client) {
-          // You could also navigate the focused client: client.navigate(targetUrl)
+          client.postMessage({
+            type: 'TRUESPEND_NOTIFICATION_CLICK',
+            actionTab,
+            notificationId,
+          });
           return client.focus();
         }
       }
-      // Otherwise open a new one
-      return self.clients.openWindow(targetUrl);
+      return self.clients.openWindow(fallbackUrl);
     })
   );
 });

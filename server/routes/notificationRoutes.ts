@@ -1,53 +1,26 @@
 import { Router } from 'express';
+import { notificationController } from '../controllers/NotificationController.js';
 import { requireAuth } from '../../src/middleware/auth.js';
-import { db } from '../../src/db/index.js';
-import { pushSubscriptions, users } from '../../src/db/schema.js';
-import { eq } from 'drizzle-orm';
 
 const router = Router();
 
-router.get('/notifications/vapid-public-key', requireAuth, (_req, res) => {
-  const publicKey = process.env.VAPID_PUBLIC_KEY || '';
-  if (!publicKey) {
-    return res.status(503).json({ error: 'Push notifications are not configured on this server.' });
-  }
-  return res.json({ publicKey });
-});
+// Public VAPID key lookup
+router.get('/vapid-public-key', notificationController.getPublicKey);
 
+// Authenticated Web Push subscription management
+router.post('/subscribe', requireAuth, notificationController.subscribe);
+router.post('/unsubscribe', requireAuth, notificationController.unsubscribe);
 
-router.post('/notifications/subscribe', requireAuth, async (req, res) => {
-  const { subscription, settings } = req.body;
-  const user = (req as any).dbUser;
+// Authenticated Pulse preferences
+router.get('/preferences', requireAuth, notificationController.getPreferences);
+router.put('/preferences', requireAuth, notificationController.updatePreferences);
 
-  if (!subscription || !subscription.endpoint) {
-    return res.status(400).json({ error: 'Invalid subscription' });
-  }
-
-  try {
-    // Save or update subscription
-    const existing = await db.select().from(pushSubscriptions).where(eq(pushSubscriptions.endpoint, subscription.endpoint));
-    
-    if (existing.length === 0) {
-      await db.insert(pushSubscriptions).values({
-        userId: user.id,
-        endpoint: subscription.endpoint,
-        p256dh: subscription.keys.p256dh,
-        auth: subscription.keys.auth,
-      });
-    }
-
-    // Update user settings
-    await db.update(users).set({
-      notificationEnabled: settings.enabled ? 1 : 0,
-      notificationTime: settings.time // Make sure client sends UTC time if needed, or we just rely on client's local HH:MM string and server assumes it's UTC for matching. Wait! Timezones!
-      // For simplicity, we just save what the client sends. But server is in UTC.
-    }).where(eq(users.id, user.id));
-
-    res.status(201).json({});
-  } catch (error) {
-    console.error('Error saving subscription', error);
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
+// Authenticated Cross-Device Pulse Inbox
+router.get('/inbox', requireAuth, notificationController.getInbox);
+router.post('/evaluate', requireAuth, notificationController.evaluateInbox);
+router.post('/mark-all-read', requireAuth, notificationController.markAllRead);
+router.delete('/archived', requireAuth, notificationController.clearArchived);
+router.post('/test', requireAuth, notificationController.sendTest);
+router.patch('/:id', requireAuth, notificationController.updateItem);
 
 export default router;

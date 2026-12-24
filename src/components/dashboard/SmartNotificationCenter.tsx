@@ -1,56 +1,76 @@
-import React, { useState, useEffect } from 'react';
-import { AnimatePresence, motion } from 'motion/react';
+/**
+ * SmartNotificationCenter — TrueSpend Pulse Inbox Drawer
+ *
+ * Cross-device, server-persisted financial alert & briefing inbox.
+ * Replaces the legacy ephemeral random-fact feed with actionable, stateful controls
+ * (Mark Read/Unread, Snooze, Archive, Deep-Link Navigation) and a calm daily pulse strip.
+ */
+
+import React, { useEffect, useState } from 'react';
 import {
-  Bell,
-  CalendarDays,
-  Repeat,
-  Send,
-  Settings,
-  Sparkles,
-  TrendingUp,
-  WalletCards,
-  X,
-  Shuffle,
+  Archive,
   ArrowUpRight,
-  Zap,
+  Bell,
+  Check,
+  CheckCheck,
+  Clock,
+  RefreshCw,
+  RotateCcw,
+  SlidersHorizontal,
+  Trash2,
+  X,
 } from 'lucide-react';
-import type { DashboardTab } from '../../types';
 import type {
-  NotificationCategory,
-  SmartNotificationItem,
+  InboxFilterTab,
+  NotificationActionTab,
+  NotificationPillar,
+  NotificationPriority,
+  PulseNotificationItem,
+  SnoozePreset,
+  UseNotificationsReturn,
 } from '../../hooks/useNotifications';
+import type { DashboardTab } from '../../types';
 
 interface SmartNotificationCenterProps {
   isOpen: boolean;
   onClose: () => void;
-  notifications: {
-    supported: boolean;
-    permission: NotificationPermission;
-    smartFeed: SmartNotificationItem[];
-    unreadCount?: number;
-    shuffleFeed?: () => void;
-    requestPermission: () => Promise<boolean>;
-    sendNow: (
-      data?: any,
-      preferredCategory?: NotificationCategory,
-      customPayload?: { title: string; body: string }
-    ) => Promise<void> | void;
-    sendRandomBurst?: (count?: number) => Promise<void> | void;
-  };
-  onNavigateTab: (tab: DashboardTab) => void;
+  notifications: UseNotificationsReturn;
+  onNavigateTab?: (tab: DashboardTab) => void;
 }
 
-const CATEGORY_TABS: Array<{
-  id: 'all' | NotificationCategory;
-  label: string;
-}> = [
-  { id: 'all', label: 'All Stream' },
-  { id: 'calendar', label: 'Calendar Events' },
-  { id: 'subscriptions', label: 'Subscriptions' },
-  { id: 'stocks', label: 'Stocks' },
-  { id: 'budgets', label: 'Budgets & Debts' },
-  { id: 'creative', label: 'Creative' },
-];
+const PILLAR_LABELS: Record<NotificationPillar | 'all', string> = {
+  all: 'All',
+  guardrails: 'Guardrails',
+  commitments: 'Commitments',
+  wealth: 'Wealth',
+  briefings: 'Briefings',
+  system: 'System',
+};
+
+const PRIORITY_DOT_CLASS: Record<NotificationPriority, string> = {
+  urgent: 'bg-rose-500',
+  action: 'bg-amber-500',
+  win: 'bg-emerald-500',
+  info: 'bg-indigo-500',
+};
+
+function formatRelativeTime(iso: string): string {
+  const ts = new Date(iso).getTime();
+  if (Number.isNaN(ts)) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return 'Just now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDays = Math.floor(diffHr / 24);
+  if (diffDays < 7) return `${diffDays}d ago`;
+  return new Date(iso).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+}
+
+function formatMad(value: number): string {
+  return `${Math.round(value).toLocaleString('en-US')} MAD`;
+}
 
 export const SmartNotificationCenter: React.FC<SmartNotificationCenterProps> = ({
   isOpen,
@@ -58,345 +78,480 @@ export const SmartNotificationCenter: React.FC<SmartNotificationCenterProps> = (
   notifications,
   onNavigateTab,
 }) => {
-  const [selectedCategory, setSelectedCategory] = useState<'all' | NotificationCategory>('all');
-  const [pushedId, setPushedId] = useState<string | null>(null);
-  const [bursting, setBursting] = useState(false);
+  const [openSnoozeId, setOpenSnoozeId] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!isOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isOpen, onClose]);
+    if (isOpen) {
+      setOpenSnoozeId(null);
+      void notifications.evaluateNow();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen]);
 
-  const filteredItems =
-    selectedCategory === 'all'
-      ? notifications.smartFeed
-      : notifications.smartFeed.filter((item) => item.category === selectedCategory);
+  if (!isOpen) return null;
 
-  const getCategoryIcon = (cat: NotificationCategory) => {
-    switch (cat) {
-      case 'stocks':
-        return <TrendingUp className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />;
-      case 'subscriptions':
-        return <Repeat className="h-4 w-4 text-rose-600 dark:text-rose-400" />;
-      case 'calendar':
-        return <CalendarDays className="h-4 w-4 text-amber-600 dark:text-amber-400" />;
-      case 'budgets':
-        return <WalletCards className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />;
-      case 'creative':
-        return <Sparkles className="h-4 w-4 text-purple-600 dark:text-purple-400" />;
+  const {
+    items,
+    counts,
+    briefing,
+    activeStatusTab,
+    activePillar,
+    loadingInbox,
+    evaluating,
+    isNative,
+    setStatusFilter,
+    setPillarFilter,
+    evaluateNow,
+    markRead,
+    markUnread,
+    snoozeItem,
+    unsnoozeItem,
+    archiveItem,
+    restoreItem,
+    markAllRead,
+    clearArchived,
+  } = notifications;
+
+  const statusTabs: Array<{ id: InboxFilterTab; label: string; count: number }> = [
+    { id: 'unread', label: 'Unread', count: counts.unread },
+    { id: 'all', label: 'Inbox', count: counts.active },
+    { id: 'snoozed', label: 'Snoozed', count: counts.snoozed },
+    { id: 'archived', label: 'Archive', count: counts.archived },
+  ];
+
+  const pillarOptions: Array<NotificationPillar | 'all'> = [
+    'all',
+    'guardrails',
+    'commitments',
+    'wealth',
+    'briefings',
+  ];
+
+  const handleOpenAction = (item: PulseNotificationItem) => {
+    if (item.status === 'unread') {
+      void markRead(item.id);
+    }
+    const targetTab: NotificationActionTab = item.actionTab || 'overview';
+    if (onNavigateTab) {
+      onNavigateTab(targetTab);
+    } else {
+      window.dispatchEvent(new CustomEvent('truespend:setTab', { detail: targetTab }));
+      onClose();
     }
   };
 
-  const getCategoryLabel = (cat: NotificationCategory) => {
-    switch (cat) {
-      case 'calendar':
-        return 'Calendar';
-      case 'subscriptions':
-        return 'Subscription';
-      case 'stocks':
-        return 'Stocks';
-      case 'budgets':
-        return 'Budgets & Debts';
-      case 'creative':
-        return 'Creative';
+  const handleOpenSettings = () => {
+    if (onNavigateTab) {
+      onNavigateTab('settings');
+    } else {
+      window.dispatchEvent(new CustomEvent('truespend:setTab', { detail: 'settings' }));
+      onClose();
     }
+    // Focus notifications section in Settings on next tick
+    window.setTimeout(() => {
+      window.dispatchEvent(
+        new CustomEvent('truespend:openSettingsSection', { detail: 'notifications' })
+      );
+    }, 60);
   };
 
-  const getSeverityBadgeStyle = (sev: SmartNotificationItem['severity']) => {
-    switch (sev) {
-      case 'critical':
-        return 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800/70';
-      case 'warning':
-        return 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800/70';
-      case 'opportunity':
-        return 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/70';
-      default:
-        return 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800/70';
-    }
-  };
-
-  const handlePushItemToBrowser = async (item: SmartNotificationItem) => {
-    if (notifications.permission !== 'granted') {
-      const granted = await notifications.requestPermission();
-      if (!granted) return;
-    }
-    await notifications.sendNow(undefined, item.category, {
-      title: item.title,
-      body: item.body,
-    });
-    setPushedId(item.id);
-    setTimeout(() => setPushedId(null), 2000);
-  };
-
-  const handlePushRandomNow = async () => {
-    if (notifications.permission !== 'granted') {
-      const granted = await notifications.requestPermission();
-      if (!granted) return;
-    }
-    const targetCat = selectedCategory === 'all' ? undefined : selectedCategory;
-    await notifications.sendNow(undefined, targetCat);
-    setPushedId('random-single');
-    setTimeout(() => setPushedId(null), 1800);
-  };
-
-  const handleBurstThreeRandom = async () => {
-    if (!notifications.sendRandomBurst) return;
-    setBursting(true);
-    try {
-      await notifications.sendRandomBurst(3);
-    } finally {
-      setTimeout(() => setBursting(false), 1200);
-    }
+  const handleSnooze = (id: string, preset: SnoozePreset) => {
+    setOpenSnoozeId(null);
+    void snoozeItem(id, preset);
   };
 
   return (
-    <AnimatePresence>
-      {isOpen && (
-        <motion.div
-          key="notif-drawer-backdrop"
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: 0.16 }}
-          className="fixed inset-0 z-[85] flex justify-end bg-black/50 backdrop-blur-[2px]"
-          onClick={onClose}
-        >
-          <motion.div
-            key="notif-drawer-panel"
-            initial={{ x: '100%' }}
-            animate={{ x: 0 }}
-            exit={{ x: '100%' }}
-            transition={{ type: 'spring', damping: 28, stiffness: 320, mass: 0.7 }}
-            className="w-full max-w-lg bg-white dark:bg-gray-900 border-l border-gray-200 dark:border-gray-800 h-full flex flex-col shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
+    <div
+      className="fixed inset-0 z-50 flex justify-end bg-gray-950/35 dark:bg-black/60 backdrop-blur-[2px]"
+      role="dialog"
+      aria-modal="true"
+      aria-label="TrueSpend Pulse Notification Inbox"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className="relative flex h-full w-full max-w-[440px] flex-col bg-white dark:bg-gray-950 border-l border-gray-200 dark:border-gray-800 shadow-2xl">
         {/* Header */}
-        <div className="p-4 sm:p-5 border-b border-gray-200 dark:border-gray-800 space-y-3">
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
-              <div className="h-9 w-9 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200/70 dark:border-indigo-800/60 flex items-center justify-center text-indigo-600 dark:text-indigo-400">
-                <Bell className="h-4 w-4" />
-              </div>
-              <div>
-                <div className="flex items-center gap-2">
-                  <h3 className="text-sm sm:text-base font-bold text-gray-900 dark:text-white">
-                    Live Multi-Domain Notification Stream
-                  </h3>
-                  <span className="px-2 py-0.5 rounded-md text-[11px] font-mono font-bold bg-indigo-600 text-white">
-                    {notifications.smartFeed.length} active
-                  </span>
-                </div>
-                <p className="text-xs text-gray-500 dark:text-gray-400">
-                  Approaching Calendar events, Subscriptions, Stocks, Budgets &amp; Creative Radar
-                </p>
-              </div>
+        <header className="flex items-center justify-between px-5 py-4 border-b border-gray-200 dark:border-gray-800">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <h2 className="text-base font-semibold tracking-tight text-gray-900 dark:text-gray-50">
+                Pulse Inbox
+              </h2>
+              {counts.unread > 0 && (
+                <span className="text-xs font-mono tabular-nums font-semibold text-indigo-600 dark:text-indigo-400">
+                  {counts.unread} unread
+                </span>
+              )}
             </div>
-
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                onClick={() => {
-                  onClose();
-                  onNavigateTab('settings');
-                }}
-                title="Notification Settings & Channels"
-                className="p-1.5 rounded-lg text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors cursor-pointer"
-              >
-                <Settings className="h-4 w-4" />
-              </button>
-              <button
-                type="button"
-                onClick={onClose}
-                aria-label="Close notifications"
-                className="p-1.5 rounded-lg text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors cursor-pointer"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
+            <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5 truncate">
+              {briefing?.headline || 'Actionable alerts & calm daily cashflow briefings'}
+            </p>
           </div>
 
-          {/* Quick Random Action Bar */}
-          <div className="flex flex-wrap items-center gap-2 pt-1">
+          <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
-              onClick={handlePushRandomNow}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 text-white hover:bg-indigo-700 transition-colors cursor-pointer shadow-2xs"
+              onClick={() => void evaluateNow()}
+              disabled={evaluating}
+              aria-label="Refresh signals"
+              title="Re-evaluate live financial signals"
+              className="p-2 rounded-lg text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-100 hover:bg-gray-100 dark:hover:bg-gray-900 transition-colors cursor-pointer disabled:opacity-50"
             >
-              <Send className="h-3.5 w-3.5" />
-              <span>
-                {pushedId === 'random-single'
-                  ? 'Random Alert Sent!'
-                  : selectedCategory === 'all'
-                  ? 'Send Random Notification'
-                  : `Send Random ${getCategoryLabel(selectedCategory)} Alert`}
-              </span>
+              <RefreshCw className={`h-4 w-4 ${evaluating ? 'animate-spin' : ''}`} />
             </button>
-
-            {notifications.sendRandomBurst && (
+            {counts.unread > 0 && (
               <button
                 type="button"
-                onClick={handleBurstThreeRandom}
-                disabled={bursting}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-60 transition-colors cursor-pointer shadow-2xs"
+                onClick={() => void markAllRead()}
+                aria-label="Mark all read"
+                title="Mark all notifications as read"
+                className="p-2 rounded-lg text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-100 hover:bg-gray-100 dark:hover:bg-gray-900 transition-colors cursor-pointer"
               >
-                <Zap className="h-3.5 w-3.5" />
-                <span>{bursting ? 'Sending 3 Alerts…' : 'Burst 3 Diverse Alerts'}</span>
+                <CheckCheck className="h-4 w-4" />
               </button>
             )}
+            <button
+              type="button"
+              onClick={handleOpenSettings}
+              aria-label="Notification rules"
+              title="Pulse rules & delivery schedule"
+              className="p-2 rounded-lg text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-100 hover:bg-gray-100 dark:hover:bg-gray-900 transition-colors cursor-pointer"
+            >
+              <SlidersHorizontal className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close Pulse Inbox"
+              className="p-2 rounded-lg text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-100 hover:bg-gray-100 dark:hover:bg-gray-900 transition-colors cursor-pointer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </header>
 
-            {notifications.shuffleFeed && (
+        {/* Calm Today's Pulse Strip */}
+        {briefing && (
+          <div className="grid grid-cols-3 divide-x divide-gray-200 dark:divide-gray-800 border-b border-gray-200 dark:border-gray-800 bg-gray-50/70 dark:bg-gray-900/40">
+            <div className="px-4 py-2.5">
+              <div className="text-[11px] font-medium text-gray-500 dark:text-gray-400">
+                Safe today
+              </div>
+              <div
+                className={`text-sm font-semibold font-mono tabular-nums mt-0.5 ${
+                  briefing.safeToSpendTodayMad < 0
+                    ? 'text-rose-600 dark:text-rose-400'
+                    : 'text-gray-900 dark:text-gray-100'
+                }`}
+              >
+                {formatMad(briefing.safeToSpendTodayMad)}
+              </div>
+            </div>
+            <div className="px-4 py-2.5">
+              <div className="text-[11px] font-medium text-gray-500 dark:text-gray-400">
+                Next payday
+              </div>
+              <div className="text-sm font-semibold font-mono tabular-nums text-gray-900 dark:text-gray-100 mt-0.5">
+                {briefing.daysUntilPayday === 0 ? 'Today' : `${briefing.daysUntilPayday}d`}
+              </div>
+            </div>
+            <div className="px-4 py-2.5">
+              <div className="text-[11px] font-medium text-gray-500 dark:text-gray-400">
+                7d renewals
+              </div>
+              <div className="text-sm font-semibold font-mono tabular-nums text-gray-900 dark:text-gray-100 mt-0.5">
+                {briefing.upcomingBillsCount > 0
+                  ? `${briefing.upcomingBillsCount} · ${Math.round(briefing.upcomingBillsTotalMad).toLocaleString('en-US')}`
+                  : 'None'}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Segmented Status Tabs */}
+        <div className="px-5 pt-3 pb-2 border-b border-gray-200 dark:border-gray-800 space-y-2.5">
+          <div
+            className="grid grid-cols-4 gap-1 p-1 rounded-lg bg-gray-100 dark:bg-gray-900"
+            role="tablist"
+            aria-label="Inbox status"
+          >
+            {statusTabs.map((tab) => {
+              const isSelected = activeStatusTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  onClick={() => setStatusFilter(tab.id)}
+                  className={`flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                    isSelected
+                      ? 'bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-50 shadow-xs'
+                      : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-200'
+                  }`}
+                >
+                  <span>{tab.label}</span>
+                  {tab.count > 0 && (
+                    <span className="text-[11px] font-mono tabular-nums text-gray-400 dark:text-gray-500">
+                      {tab.count}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Quiet Pillar Text Filter */}
+          <div className="flex items-center justify-between gap-2 overflow-x-auto no-scrollbar">
+            <div className="flex items-center gap-3">
+              {pillarOptions.map((pillar) => {
+                const selected = activePillar === pillar;
+                return (
+                  <button
+                    key={pillar}
+                    type="button"
+                    onClick={() => setPillarFilter(pillar)}
+                    className={`text-xs pb-1 border-b-2 transition-colors whitespace-nowrap cursor-pointer ${
+                      selected
+                        ? 'border-indigo-600 dark:border-indigo-400 text-gray-900 dark:text-gray-50 font-medium'
+                        : 'border-transparent text-gray-500 dark:text-gray-400 hover:text-gray-800 dark:hover:text-gray-200'
+                    }`}
+                  >
+                    {PILLAR_LABELS[pillar]}
+                  </button>
+                );
+              })}
+            </div>
+
+            {activeStatusTab === 'archived' && counts.archived > 0 && (
               <button
                 type="button"
-                onClick={notifications.shuffleFeed}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-gray-100 dark:bg-gray-800 text-gray-700 dark:text-gray-300 hover:bg-gray-200 dark:hover:bg-gray-700 transition-colors cursor-pointer ml-auto"
+                onClick={() => void clearArchived()}
+                className="inline-flex items-center gap-1 text-xs text-rose-600 dark:text-rose-400 hover:underline whitespace-nowrap shrink-0 cursor-pointer pb-1"
               >
-                <Shuffle className="h-3.5 w-3.5" />
-                <span>Shuffle</span>
+                <Trash2 className="h-3 w-3" />
+                Clear all
               </button>
             )}
           </div>
         </div>
 
-        {/* Category Filter Bar */}
-        <div className="ts-scrollbar px-4 py-2.5 border-b border-gray-100 dark:border-gray-800 flex items-center gap-1.5 overflow-x-auto bg-gray-50/60 dark:bg-gray-950/50 shrink-0">
-          {CATEGORY_TABS.map((tab) => {
-            const count =
-              tab.id === 'all'
-                ? notifications.smartFeed.length
-                : notifications.smartFeed.filter((i) => i.category === tab.id).length;
-            const isActive = selectedCategory === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setSelectedCategory(tab.id)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 transition-all inline-flex items-center gap-1.5 cursor-pointer ${
-                  isActive
-                    ? 'bg-indigo-600 text-white shadow-2xs'
-                    : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-gray-800'
-                }`}
-              >
-                <span>{tab.label}</span>
-                <span
-                  className={`px-1.5 py-0.2 rounded text-[10px] font-mono tabular-nums ${
-                    isActive
-                      ? 'bg-indigo-500 text-white'
-                      : 'bg-gray-200/80 dark:bg-gray-800 text-gray-600 dark:text-gray-400'
-                  }`}
-                >
-                  {count}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Feed Content — Clean Stream Without Read/Ignore Clutter */}
-        <div className="ts-scrollbar flex-1 overflow-y-auto p-4 space-y-3">
-          {filteredItems.length === 0 ? (
-            <div className="p-8 rounded-xl border border-dashed border-gray-200 dark:border-gray-800 text-center space-y-2 my-6">
-              <div className="mx-auto h-10 w-10 rounded-xl bg-gray-100 dark:bg-gray-800 flex items-center justify-center text-gray-500">
-                <Bell className="h-5 w-5" />
+        {/* Feed List */}
+        <div className="flex-1 overflow-y-auto divide-y divide-gray-100 dark:divide-gray-800/80">
+          {loadingInbox && items.length === 0 ? (
+            <div className="p-5 space-y-4">
+              {[0, 1, 2].map((idx) => (
+                <div key={idx} className="space-y-2 animate-pulse">
+                  <div className="h-3.5 w-2/3 rounded bg-gray-100 dark:bg-gray-800" />
+                  <div className="h-3 w-full rounded bg-gray-100 dark:bg-gray-800" />
+                  <div className="h-3 w-1/2 rounded bg-gray-100 dark:bg-gray-800" />
+                </div>
+              ))}
+            </div>
+          ) : items.length === 0 ? (
+            <div className="flex flex-col items-center justify-center text-center px-8 py-16">
+              <div className="h-10 w-10 rounded-full border border-gray-200 dark:border-gray-800 flex items-center justify-center text-gray-400 dark:text-gray-500 mb-3">
+                <Bell className="h-4 w-4" />
               </div>
-              <h4 className="text-sm font-bold text-gray-900 dark:text-white">
-                No Insights in This Section Yet
-              </h4>
-              <p className="text-xs text-gray-500 dark:text-gray-400 max-w-xs mx-auto">
-                Enable this channel in Settings or add data to generate live insights.
+              <p className="text-sm font-medium text-gray-900 dark:text-gray-100">
+                {activeStatusTab === 'unread'
+                  ? 'You are all caught up'
+                  : activeStatusTab === 'snoozed'
+                  ? 'No snoozed alerts'
+                  : activeStatusTab === 'archived'
+                  ? 'Archive is empty'
+                  : 'All signals are clear'}
               </p>
+              <p className="text-xs text-gray-500 dark:text-gray-400 mt-1 max-w-[260px] leading-relaxed">
+                {activeStatusTab === 'unread'
+                  ? 'New cash guardrails, bill reminders, and daily briefings will appear here automatically.'
+                  : 'Adjust thresholds or test delivery anytime in Pulse notification settings.'}
+              </p>
+              <button
+                type="button"
+                onClick={handleOpenSettings}
+                className="mt-4 inline-flex items-center gap-1.5 text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+                Configure alert rules
+              </button>
             </div>
           ) : (
-            filteredItems.map((item) => (
-              <div
-                key={item.id}
-                className="p-4 rounded-xl border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 hover:border-indigo-300 dark:hover:border-indigo-800 transition-all space-y-2.5"
-              >
-                <div className="flex items-start justify-between gap-2.5">
-                  <div className="flex items-start gap-2.5 min-w-0">
-                    <div className="mt-0.5 p-2 rounded-lg bg-gray-100 dark:bg-gray-800 shrink-0">
-                      {getCategoryIcon(item.category)}
-                    </div>
-                    <div className="min-w-0">
-                      <span className="text-[10px] font-bold uppercase tracking-wider text-gray-400 block">
-                        {getCategoryLabel(item.category)}
-                      </span>
-                      <span className="text-xs sm:text-sm font-bold text-gray-900 dark:text-white leading-snug block">
-                        {item.title}
-                      </span>
+            items.map((item) => {
+              const isUnread = item.status === 'unread';
+              const isSnoozed = item.status === 'snoozed';
+              const isArchived = item.status === 'archived';
+              const snoozeOpen = openSnoozeId === item.id;
+
+              return (
+                <article
+                  key={item.id}
+                  className={`px-5 py-4 transition-colors ${
+                    isUnread
+                      ? 'bg-indigo-50/25 dark:bg-indigo-950/15'
+                      : 'bg-white dark:bg-gray-950'
+                  }`}
+                >
+                  <div className="flex items-start gap-3">
+                    <span
+                      className={`mt-1.5 h-2 w-2 rounded-full shrink-0 ${
+                        PRIORITY_DOT_CLASS[item.priority] || 'bg-indigo-500'
+                      } ${!isUnread ? 'opacity-40' : ''}`}
+                      aria-hidden="true"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-start justify-between gap-2">
+                        <h3
+                          className={`text-sm leading-snug ${
+                            isUnread
+                              ? 'font-semibold text-gray-900 dark:text-gray-50'
+                              : 'font-medium text-gray-700 dark:text-gray-300'
+                          }`}
+                        >
+                          {item.title}
+                        </h3>
+                        <span className="text-[11px] font-mono tabular-nums text-gray-400 dark:text-gray-500 shrink-0">
+                          {formatRelativeTime(item.occurredAt)}
+                        </span>
+                      </div>
+
+                      <div className="text-[11px] text-gray-500 dark:text-gray-400 mt-0.5 font-mono tabular-nums">
+                        {PILLAR_LABELS[item.pillar] || 'System'}
+                        {item.metricLabel ? ` · ${item.metricLabel}` : ''}
+                        {isSnoozed && item.snoozedUntil
+                          ? ` · Wakes ${new Date(item.snoozedUntil).toLocaleString('en-US', {
+                              month: 'short',
+                              day: 'numeric',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}`
+                          : ''}
+                      </div>
+
+                      <p className="text-xs text-gray-600 dark:text-gray-400 mt-1.5 leading-relaxed">
+                        {item.body}
+                      </p>
+
+                      {/* Action Row */}
+                      <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleOpenAction(item)}
+                          className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:text-indigo-700 dark:hover:text-indigo-300 cursor-pointer"
+                        >
+                          <span>{item.actionLabel || 'Open'}</span>
+                          <ArrowUpRight className="h-3.5 w-3.5" />
+                        </button>
+
+                        <div className="flex items-center gap-1">
+                          {!isArchived && !isSnoozed && (
+                            <div className="relative">
+                              <button
+                                type="button"
+                                onClick={() => setOpenSnoozeId(snoozeOpen ? null : item.id)}
+                                title="Snooze alert"
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-100 hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors cursor-pointer"
+                              >
+                                <Clock className="h-3 w-3" />
+                                <span>Snooze</span>
+                              </button>
+
+                              {snoozeOpen && (
+                                <div className="absolute right-0 bottom-full mb-1 z-20 w-40 rounded-lg border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 shadow-lg py-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleSnooze(item.id, '2h')}
+                                    className="w-full text-left px-3 py-1.5 text-xs text-gray-700 dark:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-800 cursor-pointer"
+                                  >
+                                    Later today (2h)
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleSnooze(item.id, 'tomorrow')}
+                                    className="w-full text-left px-3 py-1.5 text-xs text-gray-700 dark:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-800 cursor-pointer"
+                                  >
+                                    Tomorrow 09:00
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleSnooze(item.id, 'next_week')}
+                                    className="w-full text-left px-3 py-1.5 text-xs text-gray-700 dark:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-800 cursor-pointer"
+                                  >
+                                    Next week
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {isSnoozed && (
+                            <button
+                              type="button"
+                              onClick={() => void unsnoozeItem(item.id)}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 cursor-pointer"
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                              <span>Wake</span>
+                            </button>
+                          )}
+
+                          {!isArchived && !isSnoozed && (
+                            <button
+                              type="button"
+                              onClick={() => void (isUnread ? markRead(item.id) : markUnread(item.id))}
+                              title={isUnread ? 'Mark as read' : 'Mark as unread'}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-100 hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors cursor-pointer"
+                            >
+                              <Check className="h-3 w-3" />
+                              <span>{isUnread ? 'Read' : 'Unread'}</span>
+                            </button>
+                          )}
+
+                          {isArchived ? (
+                            <button
+                              type="button"
+                              onClick={() => void restoreItem(item.id)}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 cursor-pointer"
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                              <span>Restore</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => void archiveItem(item.id)}
+                              title="Archive alert"
+                              aria-label="Archive alert"
+                              className="p-1.5 rounded-md text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors cursor-pointer"
+                            >
+                              <Archive className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
                     </div>
                   </div>
-
-                  <span
-                    className={`px-2 py-0.5 rounded-md text-[11px] font-mono tabular-nums font-semibold border shrink-0 ${getSeverityBadgeStyle(
-                      item.severity
-                    )}`}
-                  >
-                    {item.metricBadge}
-                  </span>
-                </div>
-
-                <p className="text-xs text-gray-600 dark:text-gray-300 leading-relaxed">
-                  {item.body}
-                </p>
-
-                <div className="pt-2 border-t border-gray-100 dark:border-gray-800/80 flex items-center justify-between gap-2 text-xs">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onClose();
-                      onNavigateTab(item.actionTab);
-                    }}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md font-semibold bg-indigo-600 text-white hover:bg-indigo-700 transition-colors cursor-pointer"
-                  >
-                    <span>{item.actionLabel}</span>
-                    <ArrowUpRight className="h-3.5 w-3.5" />
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => handlePushItemToBrowser(item)}
-                    title="Send this alert as a browser notification now"
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md font-semibold bg-gray-100 dark:bg-gray-800 text-gray-700 dark:text-gray-300 hover:bg-gray-200 dark:hover:bg-gray-700 transition-colors cursor-pointer"
-                  >
-                    <Send className="h-3 w-3" />
-                    <span>{pushedId === item.id ? 'Sent!' : 'Push Alert'}</span>
-                  </button>
-                </div>
-              </div>
-            ))
+                </article>
+              );
+            })
           )}
         </div>
 
-        {/* Footer */}
-        <div className="p-3.5 border-t border-gray-200 dark:border-gray-800 bg-gray-50/80 dark:bg-gray-950/60 flex items-center justify-between gap-2 text-xs">
-          <span className="text-gray-500 dark:text-gray-400">
-            Browser Push:{' '}
-            <strong className="text-gray-900 dark:text-white">
-              {notifications.permission === 'granted'
-                ? 'Active (Random Multi-Section)'
-                : notifications.permission === 'denied'
-                ? 'Blocked'
-                : 'Not enabled'}
-            </strong>
+        {/* Quiet Footer */}
+        <footer className="flex items-center justify-between px-5 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] border-t border-gray-200 dark:border-gray-800 bg-gray-50/60 dark:bg-gray-900/40 text-xs text-gray-500 dark:text-gray-400">
+          <span>
+            {isNative ? 'Synced with Android channels' : 'Synced across Web & Android'}
           </span>
           <button
             type="button"
-            onClick={() => {
-              onClose();
-              onNavigateTab('settings');
-            }}
-            className="text-indigo-600 dark:text-indigo-400 font-semibold hover:underline cursor-pointer"
+            onClick={handleOpenSettings}
+            className="font-medium text-gray-700 dark:text-gray-200 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors cursor-pointer"
           >
-            Configure Channels →
+            Notification rules →
           </button>
-        </div>
-          </motion.div>
-        </motion.div>
-      )}
-    </AnimatePresence>
+        </footer>
+      </div>
+    </div>
   );
 };
