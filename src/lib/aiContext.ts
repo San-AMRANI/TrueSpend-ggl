@@ -438,12 +438,19 @@ export function buildAiContextSnapshot({
           dossierDeadlineDate: c.dossierDeadlineDate,
           daysLeftToSubmit: c.daysLeftToSubmit,
         })),
+        opticalWindowMonths: caps.opticalWindowMonths,
+        opticalCapInWindowMad: caps.opticalCapInWindowMad,
+        opticalUsedInWindowMad: caps.opticalUsedInWindowMad,
         opticalCap24MoMad: caps.opticalCap24MoMad,
         opticalUsed24MoMad: caps.opticalUsed24MoMad,
         opticalRemaining24MoMad: caps.opticalRemainingMad,
         dentalCapYearMad: caps.dentalCapYearMad,
         dentalUsedYearMad: caps.dentalUsedYearMad,
         dentalRemainingYearMad: caps.dentalRemainingMad,
+        filingDeadlineDays:
+          medicalInsuranceProfile.customFilingDeadlineDays ?? preset.filingDeadlineDays,
+        maternityForfaitMad:
+          medicalInsuranceProfile.customMaternityForfaitMad ?? preset.maternityForfaitMad,
       };
     } catch {
       return null;

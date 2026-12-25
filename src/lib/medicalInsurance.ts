@@ -8,7 +8,9 @@ export type MedicalInsurancePlanId =
   | 'amo_cnss'
   | 'amo_cnops'
   | 'amo_mutuelle_standard'
-  | 'amo_mutuelle_premium';
+  | 'amo_mutuelle_premium'
+  | 'sanlam_amc_standard'
+  | 'sanlam_amc_executive';
 
 export type MedicalCareType =
   | 'consultation_gp'
@@ -19,7 +21,21 @@ export type MedicalCareType =
   | 'dental'
   | 'optical'
   | 'hospital'
+  | 'maternity'
   | 'wellness_non_covered';
+
+export type MedicalRateKey =
+  | 'consultation_gp'
+  | 'consultation_specialist'
+  | 'pharmacy_standard'
+  | 'pharmacy_generic'
+  | 'pharmacy_ald'
+  | 'analyses_lab'
+  | 'radiology'
+  | 'dental'
+  | 'optical'
+  | 'hospital'
+  | 'maternity';
 
 export type MedicalSettlementMode = 'advance_claim' | 'tiers_payant' | 'no_claim';
 
@@ -36,12 +52,22 @@ export type MedicalClaimStatus =
 export interface MedicalInsuranceProfile {
   planId: MedicalInsurancePlanId;
   insurerName?: string;
-  /** Optional custom percentage override (0-100) applied to standard care types */
+  /** Optional custom percentage override (0-100) applied to standard care types when no per-care rate is set */
   customCoveragePct?: number | null;
-  /** Optional custom 24-month optical forfait cap in MAD */
+  /** Optional custom optical forfait cap in MAD */
   customOpticalForfaitMad?: number | null;
+  /** Optional custom optical renewal period in months (e.g. 12 for annual, 24 for biennial) */
+  customOpticalWindowMonths?: number | null;
   /** Optional custom annual dental cap in MAD */
   customDentalAnnualCapMad?: number | null;
+  /** Optional custom maternity normal-delivery forfait in MAD */
+  customMaternityForfaitMad?: number | null;
+  /** Optional custom annual global policy ceiling in MAD */
+  customAnnualGlobalCapMad?: number | null;
+  /** Optional custom dossier filing deadline in calendar days (e.g. 60 or 90) */
+  customFilingDeadlineDays?: number | null;
+  /** Optional per-care-type reimbursement rate overrides in percent (0-100) */
+  customCareRates?: Partial<Record<MedicalRateKey, number>> | null;
 }
 
 export interface MedicalClaimMetadata {
@@ -67,36 +93,202 @@ export interface MedicalInsurancePreset {
   insurerDefaultName: string;
   description: string;
   usesTnrCap: boolean;
-  /** Typical effective coverage ratios */
-  rates: {
-    consultation_gp: number;
-    consultation_specialist: number;
-    pharmacy_standard: number;
-    pharmacy_generic: number;
-    pharmacy_ald: number;
-    analyses_lab: number;
-    radiology: number;
-    dental: number;
-    optical: number;
-    hospital: number;
-  };
+  /** Typical effective coverage ratios (0..1) */
+  rates: Record<MedicalRateKey, number>;
   /** Reference TNR ceilings in MAD (used when plan is AMO-only without complementary mutuelle) */
   tnrCapsMad: {
     consultation_gp: number;
     consultation_specialist: number;
-    dentalMultiplier: number; // AMO dental TNR is typically ~45% of private clinic rates
+    dentalMultiplier: number; // AMO dental TNR is typically ~45-55% of private clinic rates
   };
-  /** 24-month optical forfait cap in MAD */
+  /** Optical forfait cap in MAD for the optical renewal window */
   opticalForfait24MoMad: number;
+  /** Optical renewal period in months (12 = annual, 24 = biennial) */
+  opticalWindowMonths: number;
   /** Annual dental reimbursement cap in MAD (null = unlimited / TNR-governed) */
   dentalAnnualCapMad: number | null;
-  /** Morocco standard dossier submission window in calendar days */
+  /** Normal-delivery maternity forfait cap in MAD (null = rate-only / N/A) */
+  maternityForfaitMad: number | null;
+  /** Global annual policy ceiling in MAD (null = unlimited / TNR-governed) */
+  annualGlobalCapMad: number | null;
+  /** Dossier submission window in calendar days (typically 60 days AMO, 60-90 days Sanlam AMC) */
   filingDeadlineDays: number;
   /** Recommended starter budget share of net income for Health & Medical */
   recommendedBudgetIncomePct: number;
+  /** Practical notes for policy conditions (e.g. entente préalable, décompte AMO, vignettes) */
+  policyHighlights: string[];
 }
 
+export const MEDICAL_RATE_KEYS: MedicalRateKey[] = [
+  'consultation_gp',
+  'consultation_specialist',
+  'pharmacy_standard',
+  'pharmacy_generic',
+  'pharmacy_ald',
+  'analyses_lab',
+  'radiology',
+  'dental',
+  'optical',
+  'hospital',
+  'maternity',
+];
+
+export const MEDICAL_GUARANTEE_ROWS: Array<{
+  rateKey: MedicalRateKey;
+  label: string;
+  frLabel: string;
+  requirements: string;
+}> = [
+  {
+    rateKey: 'consultation_gp',
+    label: 'General Doctor (GP)',
+    frLabel: 'Médecin généraliste',
+    requirements: 'Stamped feuille de soins + doctor signature & INPE.',
+  },
+  {
+    rateKey: 'consultation_specialist',
+    label: 'Specialist Doctor',
+    frLabel: 'Médecin spécialiste',
+    requirements: 'Stamped feuille de soins (AMC complements AMO TNR gap).',
+  },
+  {
+    rateKey: 'pharmacy_standard',
+    label: 'Pharmacy (Standard)',
+    frLabel: 'Médicaments prescrits',
+    requirements: 'Doctor ordonnance + cut-out PPM barcode vignettes + pharmacist stamp.',
+  },
+  {
+    rateKey: 'pharmacy_generic',
+    label: 'Pharmacy (Generic)',
+    frLabel: 'Médicaments génériques',
+    requirements: 'Higher reimbursement tier on ANAM reimbursable generic list.',
+  },
+  {
+    rateKey: 'pharmacy_ald',
+    label: 'Pharmacy (ALD Chronic)',
+    frLabel: 'Affection Longue Durée',
+    requirements: 'Approved ALD declaration on file (100% covered on reimbursable drugs).',
+  },
+  {
+    rateKey: 'analyses_lab',
+    label: 'Lab Analyses',
+    frLabel: 'Analyses biologiques',
+    requirements: 'Prescription (ordonnance) + detailed itemized lab invoice & results.',
+  },
+  {
+    rateKey: 'radiology',
+    label: 'Radiology & Imaging',
+    frLabel: 'Radio / Écho / Scanner / IRM',
+    requirements: 'Ordonnance + report; MRI / CT / PET typically require entente préalable.',
+  },
+  {
+    rateKey: 'dental',
+    label: 'Dental Care & Prostheses',
+    frLabel: 'Soins & prothèses dentaires',
+    requirements: 'Prostheses, implants & ODF require entente préalable before treatment.',
+  },
+  {
+    rateKey: 'optical',
+    label: 'Glasses & Optical',
+    frLabel: 'Optique (monture + verres)',
+    requirements: 'Ophtalmologue prescription + itemized optician invoice (frame + lenses).',
+  },
+  {
+    rateKey: 'hospital',
+    label: 'Hospital & Surgery',
+    frLabel: 'Hospitalisation / Clinique',
+    requirements: 'Supports Prise en charge (Tiers Payant); up to 100% in public/CNSS hospitals.',
+  },
+  {
+    rateKey: 'maternity',
+    label: 'Maternity & Delivery',
+    frLabel: 'Maternité / Accouchement',
+    requirements: 'Normal delivery often uses a fixed forfait; C-section covered at surgical rate.',
+  },
+];
+
 export const MOROCCAN_INSURANCE_PRESETS: Record<MedicalInsurancePlanId, MedicalInsurancePreset> = {
+  sanlam_amc_executive: {
+    id: 'sanlam_amc_executive',
+    label: 'Sanlam AMC Corporate (90% · 4,000 MAD / 12 mo Optical)',
+    shortLabel: 'Sanlam AMC (90%)',
+    insurerDefaultName: 'Sanlam Maroc (AMC)',
+    description:
+      'High-tier Sanlam corporate AMC: 90% care/labs/dental, 4,000 MAD / 12 mo optical, 6,000 MAD/yr dental prostheses, 90d filing.',
+    usesTnrCap: false,
+    rates: {
+      consultation_gp: 0.90,
+      consultation_specialist: 0.90,
+      pharmacy_standard: 0.90,
+      pharmacy_generic: 0.95,
+      pharmacy_ald: 1.0,
+      analyses_lab: 0.90,
+      radiology: 0.90,
+      dental: 0.90,
+      optical: 0.90,
+      hospital: 0.90,
+      maternity: 0.90,
+    },
+    tnrCapsMad: {
+      consultation_gp: 350,
+      consultation_specialist: 600,
+      dentalMultiplier: 1.0,
+    },
+    opticalForfait24MoMad: 4000,
+    opticalWindowMonths: 12,
+    dentalAnnualCapMad: 6000,
+    maternityForfaitMad: 4000,
+    annualGlobalCapMad: 1000000,
+    filingDeadlineDays: 90,
+    recommendedBudgetIncomePct: 0.02,
+    policyHighlights: [
+      'Complements AMO (CNSS/CNOPS) up to 90% of real medical fees; submit AMO décompte or file via Sanlam Maroc app.',
+      'Optical forfait: 4,000 MAD every 12 months (frames + corrective lenses; lenses require prescription / diopter change).',
+      'Dental: 90% up to 6,000 MAD/yr for prostheses (up to 9,000 MAD/yr for implants on select contracts); entente préalable required.',
+      'Hospitalization: 90% in private clinics (Prise en charge available), up to 100% in public / CNSS polyclinics.',
+      'Maternity: 4,000 MAD forfait for normal delivery (6,000 MAD twin); C-section reimbursed at 90%.',
+    ],
+  },
+  sanlam_amc_standard: {
+    id: 'sanlam_amc_standard',
+    label: "Sanlam AMC Classic / Assur'Santé (85%–90% · 3,000 MAD / 24 mo)",
+    shortLabel: 'Sanlam Classic',
+    insurerDefaultName: 'Sanlam Maroc (AMC)',
+    description:
+      'Standard Sanlam AMC / Assur’Santé plan: 85%–90% care, 3,000 MAD / 24 mo optical (1 frame / 2 yrs), 5,000 MAD/yr dental, 60d filing.',
+    usesTnrCap: false,
+    rates: {
+      consultation_gp: 0.85,
+      consultation_specialist: 0.85,
+      pharmacy_standard: 0.85,
+      pharmacy_generic: 0.90,
+      pharmacy_ald: 1.0,
+      analyses_lab: 0.85,
+      radiology: 0.85,
+      dental: 0.85,
+      optical: 0.90,
+      hospital: 0.90,
+      maternity: 0.90,
+    },
+    tnrCapsMad: {
+      consultation_gp: 300,
+      consultation_specialist: 500,
+      dentalMultiplier: 1.0,
+    },
+    opticalForfait24MoMad: 3000,
+    opticalWindowMonths: 24,
+    dentalAnnualCapMad: 5000,
+    maternityForfaitMad: 4000,
+    annualGlobalCapMad: 500000,
+    filingDeadlineDays: 60,
+    recommendedBudgetIncomePct: 0.025,
+    policyHighlights: [
+      'Complements AMO (CNSS/CNOPS) at 85%–90% depending on care category; file online via Espace Client Sanlam.',
+      'Optical forfait: 3,000 MAD every 24 months (typically 1 frame per 2 years; corrective lenses on diopter change).',
+      'Dental prostheses, implants & orthodontics require prior approval (entente préalable) from Sanlam.',
+      'Maternity: 4,000 MAD normal delivery forfait; surgical / C-section covered at 90%.',
+    ],
+  },
   amo_mutuelle_standard: {
     id: 'amo_mutuelle_standard',
     label: 'AMO + Mutuelle (80%–85%)',
@@ -115,6 +307,7 @@ export const MOROCCAN_INSURANCE_PRESETS: Record<MedicalInsurancePlanId, MedicalI
       dental: 0.80,
       optical: 0.85,
       hospital: 0.90,
+      maternity: 0.85,
     },
     tnrCapsMad: {
       consultation_gp: 250,
@@ -122,9 +315,16 @@ export const MOROCCAN_INSURANCE_PRESETS: Record<MedicalInsurancePlanId, MedicalI
       dentalMultiplier: 1.0,
     },
     opticalForfait24MoMad: 1500,
+    opticalWindowMonths: 24,
     dentalAnnualCapMad: 3500,
+    maternityForfaitMad: 3500,
+    annualGlobalCapMad: 500000,
     filingDeadlineDays: 60,
     recommendedBudgetIncomePct: 0.03,
+    policyHighlights: [
+      'Standard 80%–85% complementary coverage on top of CNSS/CNOPS AMO.',
+      'Optical capped at 1,500 MAD / 24 months and dental at 3,500 MAD / year by default.',
+    ],
   },
   amo_mutuelle_premium: {
     id: 'amo_mutuelle_premium',
@@ -144,6 +344,7 @@ export const MOROCCAN_INSURANCE_PRESETS: Record<MedicalInsurancePlanId, MedicalI
       dental: 0.90,
       optical: 0.90,
       hospital: 0.95,
+      maternity: 0.90,
     },
     tnrCapsMad: {
       consultation_gp: 350,
@@ -151,9 +352,16 @@ export const MOROCCAN_INSURANCE_PRESETS: Record<MedicalInsurancePlanId, MedicalI
       dentalMultiplier: 1.0,
     },
     opticalForfait24MoMad: 3000,
+    opticalWindowMonths: 24,
     dentalAnnualCapMad: 7000,
+    maternityForfaitMad: 5000,
+    annualGlobalCapMad: 1000000,
     filingDeadlineDays: 60,
     recommendedBudgetIncomePct: 0.025,
+    policyHighlights: [
+      'Executive complementary tier covering 90%–95% of real care costs.',
+      'Optical forfait 3,000 MAD / 24 months (customizable to 12 months) and dental cap 7,000 MAD / year.',
+    ],
   },
   amo_cnss: {
     id: 'amo_cnss',
@@ -173,6 +381,7 @@ export const MOROCCAN_INSURANCE_PRESETS: Record<MedicalInsurancePlanId, MedicalI
       dental: 0.70,
       optical: 0.70,
       hospital: 0.70,
+      maternity: 0.70,
     },
     tnrCapsMad: {
       consultation_gp: 150,
@@ -180,9 +389,16 @@ export const MOROCCAN_INSURANCE_PRESETS: Record<MedicalInsurancePlanId, MedicalI
       dentalMultiplier: 0.5,
     },
     opticalForfait24MoMad: 560,
+    opticalWindowMonths: 24,
     dentalAnnualCapMad: 2100,
+    maternityForfaitMad: 3000,
+    annualGlobalCapMad: null,
     filingDeadlineDays: 60,
     recommendedBudgetIncomePct: 0.04,
+    policyHighlights: [
+      'Reimburses 70% of the Tarification Nationale de Référence (TNR) — 150 MAD GP / 250 MAD specialist.',
+      '60-day statutory deadline to deposit dossiers with CNSS.',
+    ],
   },
   amo_cnops: {
     id: 'amo_cnops',
@@ -202,6 +418,7 @@ export const MOROCCAN_INSURANCE_PRESETS: Record<MedicalInsurancePlanId, MedicalI
       dental: 0.80,
       optical: 0.80,
       hospital: 0.80,
+      maternity: 0.80,
     },
     tnrCapsMad: {
       consultation_gp: 150,
@@ -209,9 +426,16 @@ export const MOROCCAN_INSURANCE_PRESETS: Record<MedicalInsurancePlanId, MedicalI
       dentalMultiplier: 0.55,
     },
     opticalForfait24MoMad: 800,
+    opticalWindowMonths: 24,
     dentalAnnualCapMad: 2500,
+    maternityForfaitMad: 3500,
+    annualGlobalCapMad: null,
     filingDeadlineDays: 60,
     recommendedBudgetIncomePct: 0.035,
+    policyHighlights: [
+      'Public-sector base coverage at 80% of TNR on consultations/labs and 70% on standard medicines.',
+      '60-day statutory deadline to deposit dossiers with CNOPS / MGPAP.',
+    ],
   },
   none: {
     id: 'none',
@@ -231,6 +455,7 @@ export const MOROCCAN_INSURANCE_PRESETS: Record<MedicalInsurancePlanId, MedicalI
       dental: 0,
       optical: 0,
       hospital: 0,
+      maternity: 0,
     },
     tnrCapsMad: {
       consultation_gp: 0,
@@ -238,17 +463,23 @@ export const MOROCCAN_INSURANCE_PRESETS: Record<MedicalInsurancePlanId, MedicalI
       dentalMultiplier: 0,
     },
     opticalForfait24MoMad: 0,
+    opticalWindowMonths: 24,
     dentalAnnualCapMad: 0,
+    maternityForfaitMad: 0,
+    annualGlobalCapMad: null,
     filingDeadlineDays: 0,
     recommendedBudgetIncomePct: 0.055,
+    policyHighlights: ['All medical expenses are counted 100% toward your Health & Medical budget.'],
   },
 };
 
 export const MOROCCAN_INSURANCE_PRESET_LIST: MedicalInsurancePreset[] = [
+  MOROCCAN_INSURANCE_PRESETS.sanlam_amc_executive,
+  MOROCCAN_INSURANCE_PRESETS.sanlam_amc_standard,
   MOROCCAN_INSURANCE_PRESETS.amo_mutuelle_standard,
+  MOROCCAN_INSURANCE_PRESETS.amo_mutuelle_premium,
   MOROCCAN_INSURANCE_PRESETS.amo_cnss,
   MOROCCAN_INSURANCE_PRESETS.amo_cnops,
-  MOROCCAN_INSURANCE_PRESETS.amo_mutuelle_premium,
   MOROCCAN_INSURANCE_PRESETS.none,
 ];
 
@@ -267,6 +498,7 @@ export const MEDICAL_CARE_TYPE_OPTIONS: Array<{
   { id: 'dental', label: 'Dentist & Dental Care', shortLabel: 'Dentist', frHint: 'Soins Dentaires' },
   { id: 'optical', label: 'Glasses & Optical', shortLabel: 'Glasses / Optical', frHint: 'Lunettes / Verres' },
   { id: 'hospital', label: 'Clinic / Hospital', shortLabel: 'Clinic / Hospital', frHint: 'Clinique / Urgences', supportsTiersPayant: true },
+  { id: 'maternity', label: 'Maternity & Delivery', shortLabel: 'Maternity', frHint: 'Maternité / Accouchement', supportsTiersPayant: true },
   { id: 'wellness_non_covered', label: 'Uncovered / Wellness', shortLabel: 'Uncovered / Gym', frHint: 'Parapharmacie / Gym' },
 ];
 
@@ -274,9 +506,118 @@ export const DEFAULT_MEDICAL_INSURANCE_PROFILE: MedicalInsuranceProfile = {
   planId: 'amo_mutuelle_standard',
 };
 
+export interface EffectiveMedicalPlan {
+  preset: MedicalInsurancePreset;
+  insurerName: string;
+  rates: Record<MedicalRateKey, number>;
+  opticalForfaitMad: number;
+  opticalWindowMonths: number;
+  dentalAnnualCapMad: number | null;
+  maternityForfaitMad: number | null;
+  annualGlobalCapMad: number | null;
+  filingDeadlineDays: number;
+  hasCustomizations: boolean;
+}
+
+/**
+ * Resolves the effective rates, caps, optical renewal window, and filing deadline
+ * by merging the user's saved overrides on top of the active Moroccan insurance preset.
+ */
+export function resolveEffectiveMedicalPlan(profile: MedicalInsuranceProfile): EffectiveMedicalPlan {
+  const preset =
+    MOROCCAN_INSURANCE_PRESETS[profile.planId] || MOROCCAN_INSURANCE_PRESETS.amo_mutuelle_standard;
+  const insurerName = profile.insurerName?.trim() || preset.insurerDefaultName;
+
+  const customGlobalRatio =
+    profile.customCoveragePct !== null && profile.customCoveragePct !== undefined
+      ? Math.max(0, Math.min(1, profile.customCoveragePct / 100))
+      : null;
+
+  const rates = {} as Record<MedicalRateKey, number>;
+  for (const key of MEDICAL_RATE_KEYS) {
+    const perCarePct = profile.customCareRates?.[key];
+    if (perCarePct !== null && perCarePct !== undefined && Number.isFinite(perCarePct)) {
+      rates[key] = Math.max(0, Math.min(1, perCarePct / 100));
+    } else if (
+      customGlobalRatio !== null &&
+      key !== 'pharmacy_generic' &&
+      key !== 'pharmacy_ald'
+    ) {
+      rates[key] = customGlobalRatio;
+    } else {
+      rates[key] = preset.rates[key];
+    }
+  }
+
+  const opticalForfaitMad =
+    profile.customOpticalForfaitMad !== null && profile.customOpticalForfaitMad !== undefined
+      ? profile.customOpticalForfaitMad
+      : preset.opticalForfait24MoMad;
+
+  const opticalWindowMonths =
+    profile.customOpticalWindowMonths !== null && profile.customOpticalWindowMonths !== undefined
+      ? Math.max(1, Math.round(profile.customOpticalWindowMonths))
+      : preset.opticalWindowMonths;
+
+  const dentalAnnualCapMad =
+    profile.customDentalAnnualCapMad !== null && profile.customDentalAnnualCapMad !== undefined
+      ? profile.customDentalAnnualCapMad
+      : preset.dentalAnnualCapMad;
+
+  const maternityForfaitMad =
+    profile.customMaternityForfaitMad !== null && profile.customMaternityForfaitMad !== undefined
+      ? profile.customMaternityForfaitMad
+      : preset.maternityForfaitMad;
+
+  const annualGlobalCapMad =
+    profile.customAnnualGlobalCapMad !== null && profile.customAnnualGlobalCapMad !== undefined
+      ? profile.customAnnualGlobalCapMad
+      : preset.annualGlobalCapMad;
+
+  const filingDeadlineDays =
+    profile.customFilingDeadlineDays !== null && profile.customFilingDeadlineDays !== undefined
+      ? Math.max(0, Math.round(profile.customFilingDeadlineDays))
+      : preset.filingDeadlineDays;
+
+  const hasCustomCareRates = Boolean(
+    profile.customCareRates && Object.keys(profile.customCareRates).length > 0
+  );
+
+  const hasCustomizations = Boolean(
+    profile.insurerName ||
+      profile.customCoveragePct != null ||
+      profile.customOpticalForfaitMad != null ||
+      profile.customOpticalWindowMonths != null ||
+      profile.customDentalAnnualCapMad != null ||
+      profile.customMaternityForfaitMad != null ||
+      profile.customAnnualGlobalCapMad != null ||
+      profile.customFilingDeadlineDays != null ||
+      hasCustomCareRates
+  );
+
+  return {
+    preset,
+    insurerName,
+    rates,
+    opticalForfaitMad,
+    opticalWindowMonths,
+    dentalAnnualCapMad,
+    maternityForfaitMad,
+    annualGlobalCapMad,
+    filingDeadlineDays,
+    hasCustomizations,
+  };
+}
+
 export function getMedicalCareTypeLabel(careType?: string | null): string {
   const match = MEDICAL_CARE_TYPE_OPTIONS.find((opt) => opt.id === careType);
   return match ? match.shortLabel : 'Medical Care';
+}
+
+export function formatOpticalWindowLabel(months: number): string {
+  if (months === 12) return '12 months';
+  if (months === 24) return '24 months';
+  return months === 1 ? '1 month' : `${months} months`;
 }
 
 export function sanitizeMedicalInsuranceProfile(raw: unknown): MedicalInsuranceProfile {
@@ -290,6 +631,8 @@ export function sanitizeMedicalInsuranceProfile(raw: unknown): MedicalInsuranceP
     'amo_cnops',
     'amo_mutuelle_standard',
     'amo_mutuelle_premium',
+    'sanlam_amc_standard',
+    'sanlam_amc_executive',
   ];
   const planId = validIds.includes(obj.planId as MedicalInsurancePlanId)
     ? (obj.planId as MedicalInsurancePlanId)
@@ -307,12 +650,41 @@ export function sanitizeMedicalInsuranceProfile(raw: unknown): MedicalInsuranceP
     return Math.max(min, Math.min(max, Math.round(n * 100) / 100));
   };
 
+  const parseOptionalInt = (val: unknown, min: number, max: number): number | null => {
+    if (val === null || val === undefined || val === '') return null;
+    const n = Number(val);
+    if (!Number.isFinite(n)) return null;
+    return Math.max(min, Math.min(max, Math.round(n)));
+  };
+
+  let customCareRates: Partial<Record<MedicalRateKey, number>> | null = null;
+  if (obj.customCareRates && typeof obj.customCareRates === 'object' && !Array.isArray(obj.customCareRates)) {
+    const rawRates = obj.customCareRates as Record<string, unknown>;
+    const cleaned: Partial<Record<MedicalRateKey, number>> = {};
+    for (const key of MEDICAL_RATE_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(rawRates, key)) {
+        const parsed = parseOptionalNum(rawRates[key], 0, 100);
+        if (parsed !== null) {
+          cleaned[key] = parsed;
+        }
+      }
+    }
+    if (Object.keys(cleaned).length > 0) {
+      customCareRates = cleaned;
+    }
+  }
+
   return {
     planId,
     ...(insurerName ? { insurerName } : {}),
     customCoveragePct: parseOptionalNum(obj.customCoveragePct, 0, 100),
     customOpticalForfaitMad: parseOptionalNum(obj.customOpticalForfaitMad, 0, 50000),
+    customOpticalWindowMonths: parseOptionalInt(obj.customOpticalWindowMonths, 1, 60),
     customDentalAnnualCapMad: parseOptionalNum(obj.customDentalAnnualCapMad, 0, 100000),
+    customMaternityForfaitMad: parseOptionalNum(obj.customMaternityForfaitMad, 0, 100000),
+    customAnnualGlobalCapMad: parseOptionalNum(obj.customAnnualGlobalCapMad, 0, 10000000),
+    customFilingDeadlineDays: parseOptionalInt(obj.customFilingDeadlineDays, 15, 365),
+    ...(customCareRates ? { customCareRates } : { customCareRates: null }),
   };
 }
 
@@ -434,15 +806,17 @@ export interface MedicalReimbursementEstimate {
   insurerName: string;
   calculationBasis: string;
   dossierDeadlineDate: string | null;
+  filingDeadlineDays: number;
   capWarning: string | null;
   defaultClaimStatus: MedicalClaimStatus;
 }
 
 /**
  * Deterministic Moroccan medical insurance reimbursement estimator.
- * Models AMO CNSS / CNOPS TNR bases, Mutuelle Complémentaire percentages,
- * medicine tiers (standard / generic 90% / ALD 100% / OTC), Tiers Payant,
- * 24-month optical forfait caps, annual dental caps, and 60-day dossier deadlines.
+ * Models AMO CNSS / CNOPS TNR bases, Sanlam & Mutuelle Complémentaire percentages,
+ * per-care-type overrides, medicine tiers (standard / generic / ALD / OTC), Tiers Payant,
+ * configurable optical forfait & renewal window (e.g. 4,000 MAD / 12 months or 3,000 MAD / 24 months),
+ * annual dental caps, maternity forfaits, and configurable dossier deadlines (60d / 90d).
  */
 export function estimateMedicalReimbursement({
   grossPaidMad,
@@ -464,8 +838,8 @@ export function estimateMedicalReimbursement({
   transactionDate?: string | null;
 }): MedicalReimbursementEstimate {
   const gross = Math.max(0, Number.isFinite(grossPaidMad) ? grossPaidMad : 0);
-  const preset = MOROCCAN_INSURANCE_PRESETS[profile.planId] || MOROCCAN_INSURANCE_PRESETS.amo_mutuelle_standard;
-  const insurerName = getInsurerDisplayName(profile);
+  const resolved = resolveEffectiveMedicalPlan(profile);
+  const { preset, insurerName, rates, filingDeadlineDays } = resolved;
 
   if (gross <= 0 || profile.planId === 'none' || careType === 'wellness_non_covered') {
     return {
@@ -479,6 +853,7 @@ export function estimateMedicalReimbursement({
           ? 'Non-reimbursable wellness / parapharmacy expense (100% out-of-pocket).'
           : 'No insurance coverage active (100% out-of-pocket).',
       dossierDeadlineDate: null,
+      filingDeadlineDays: 0,
       capWarning: null,
       defaultClaimStatus: 'uncovered',
     };
@@ -493,6 +868,7 @@ export function estimateMedicalReimbursement({
       insurerName,
       calculationBasis: `Tiers Payant (${insurerName} paid directly; amount logged is your co-pay only).`,
       dossierDeadlineDate: null,
+      filingDeadlineDays: 0,
       capWarning: null,
       defaultClaimStatus: 'tiers_payant',
     };
@@ -507,20 +883,16 @@ export function estimateMedicalReimbursement({
       insurerName,
       calculationBasis: 'Logged without filing an insurance claim (100% out-of-pocket).',
       dossierDeadlineDate: null,
+      filingDeadlineDays: 0,
       capWarning: null,
       defaultClaimStatus: 'uncovered',
     };
   }
 
-  const customRate =
-    profile.customCoveragePct !== null && profile.customCoveragePct !== undefined
-      ? Math.max(0, Math.min(1, profile.customCoveragePct / 100))
-      : null;
-
   let expected = 0;
   let basis = '';
   let capWarning: string | null = null;
-  const deadline = computeDossierDeadlineDate(transactionDate, preset.filingDeadlineDays);
+  const deadline = computeDossierDeadlineDate(transactionDate, filingDeadlineDays);
 
   if (careType === 'pharmacy') {
     if (medicineTier === 'otc') {
@@ -532,16 +904,17 @@ export function estimateMedicalReimbursement({
         insurerName,
         calculationBasis: 'OTC / non-reimbursable pharmacy item (excluded from ANAM reimbursable list).',
         dossierDeadlineDate: null,
+        filingDeadlineDays: 0,
         capWarning: null,
         defaultClaimStatus: 'uncovered',
       };
     }
     const tierRate =
       medicineTier === 'ald'
-        ? preset.rates.pharmacy_ald
+        ? rates.pharmacy_ald
         : medicineTier === 'generic'
-          ? preset.rates.pharmacy_generic
-          : customRate ?? preset.rates.pharmacy_standard;
+          ? rates.pharmacy_generic
+          : rates.pharmacy_standard;
     expected = gross * tierRate;
     const tierLabel =
       medicineTier === 'ald'
@@ -551,7 +924,7 @@ export function estimateMedicalReimbursement({
           : 'Reimbursable medicine';
     basis = `${Math.round(tierRate * 100)}% ${tierLabel} rate via ${insurerName} (keep ordonnance + box PPM vignettes).`;
   } else if (careType === 'consultation_gp' || careType === 'consultation_specialist') {
-    const baseRate = customRate ?? preset.rates[careType];
+    const baseRate = rates[careType];
     const tnrBase = preset.tnrCapsMad[careType];
     if (preset.usesTnrCap && tnrBase > 0) {
       const reimbursableBase = Math.min(gross, tnrBase);
@@ -563,20 +936,17 @@ export function estimateMedicalReimbursement({
       basis = `${Math.round(baseRate * 100)}% complementary coverage via ${insurerName} (AMO + Mutuelle).`;
     }
   } else if (careType === 'analyses_lab' || careType === 'radiology') {
-    const rate = customRate ?? preset.rates[careType];
+    const rate = rates[careType];
     expected = gross * rate;
     basis =
       careType === 'radiology'
         ? `${Math.round(rate * 100)}% imaging rate via ${insurerName} (MRI/CT may require entente préalable).`
         : `${Math.round(rate * 100)}% lab analyses rate via ${insurerName} (attach ordonnance & stamped feuille de soins).`;
   } else if (careType === 'dental') {
-    const rate = customRate ?? preset.rates.dental;
+    const rate = rates.dental;
     const effectiveDentalBase = preset.usesTnrCap ? gross * preset.tnrCapsMad.dentalMultiplier : gross;
     let rawReimb = effectiveDentalBase * rate;
-    const annualCap =
-      profile.customDentalAnnualCapMad !== null && profile.customDentalAnnualCapMad !== undefined
-        ? profile.customDentalAnnualCapMad
-        : preset.dentalAnnualCapMad;
+    const annualCap = resolved.dentalAnnualCapMad;
 
     if (annualCap !== null && annualCap > 0) {
       const remainingCap = Math.max(0, annualCap - Math.max(0, dentalUsedInYearMad));
@@ -588,24 +958,34 @@ export function estimateMedicalReimbursement({
     expected = rawReimb;
     basis = preset.usesTnrCap
       ? `${Math.round(rate * 100)}% of AMO dental TNR estimate (~${Math.round(preset.tnrCapsMad.dentalMultiplier * 100)}% of clinic tariff).`
-      : `${Math.round(rate * 100)}% dental care via ${insurerName}${annualCap ? ` (annual cap ${annualCap.toLocaleString()} MAD)` : ''}.`;
+      : `${Math.round(rate * 100)}% dental care via ${insurerName}${annualCap ? ` (annual cap ${annualCap.toLocaleString()} MAD; entente préalable for prostheses)` : ''}.`;
   } else if (careType === 'optical') {
-    const rate = customRate ?? preset.rates.optical;
-    const forfaitCap =
-      profile.customOpticalForfaitMad !== null && profile.customOpticalForfaitMad !== undefined
-        ? profile.customOpticalForfaitMad
-        : preset.opticalForfait24MoMad;
+    const rate = rates.optical;
+    const forfaitCap = resolved.opticalForfaitMad;
+    const windowMonths = resolved.opticalWindowMonths;
+    const windowLabel = formatOpticalWindowLabel(windowMonths);
     const remainingForfait = Math.max(0, forfaitCap - Math.max(0, opticalUsedInWindowMad));
     const uncapped = gross * rate;
     expected = forfaitCap > 0 ? Math.min(uncapped, remainingForfait) : uncapped;
     if (forfaitCap > 0 && uncapped > remainingForfait) {
-      capWarning = `Optical 24-month forfait (${forfaitCap.toLocaleString()} MAD) caps reimbursement at ${remainingForfait.toFixed(0)} MAD remaining.`;
+      capWarning = `Optical ${windowMonths}-month forfait (${forfaitCap.toLocaleString()} MAD) caps reimbursement at ${remainingForfait.toFixed(0)} MAD remaining.`;
     }
-    basis = `Optical forfait via ${insurerName} (max ${forfaitCap.toLocaleString()} MAD / 24 months; attach ophtalmologue prescription + optician invoice).`;
+    basis = `Optical forfait via ${insurerName} (${Math.round(rate * 100)}% up to ${forfaitCap.toLocaleString()} MAD / ${windowLabel}; attach ophtalmologue prescription + optician invoice).`;
   } else if (careType === 'hospital') {
-    const rate = customRate ?? preset.rates.hospital;
+    const rate = rates.hospital;
     expected = gross * rate;
-    basis = `${Math.round(rate * 100)}% clinic/hospital rate via ${insurerName} (switch to Tiers Payant if clinic billed insurer directly).`;
+    basis = `${Math.round(rate * 100)}% clinic/hospital rate via ${insurerName} (switch to Tiers Payant if Prise en charge was used).`;
+  } else if (careType === 'maternity') {
+    const rate = rates.maternity;
+    const forfaitCap = resolved.maternityForfaitMad;
+    const uncapped = gross * rate;
+    if (forfaitCap !== null && forfaitCap > 0 && uncapped > forfaitCap) {
+      expected = forfaitCap;
+      capWarning = `Normal delivery forfait (${forfaitCap.toLocaleString()} MAD) caps this estimate. If this was a C-section (${Math.round(rate * 100)}%), override the expected reimbursement below.`;
+    } else {
+      expected = uncapped;
+    }
+    basis = `Maternity via ${insurerName} (${Math.round(rate * 100)}% rate${forfaitCap ? `, normal delivery forfait ${forfaitCap.toLocaleString()} MAD` : ''}; C-section typically covered at surgical rate).`;
   }
 
   const clampedExpected = round2(Math.min(gross, Math.max(0, expected)));
@@ -620,12 +1000,17 @@ export function estimateMedicalReimbursement({
     insurerName,
     calculationBasis: basis,
     dossierDeadlineDate: clampedExpected > 0 ? deadline : null,
+    filingDeadlineDays,
     capWarning,
     defaultClaimStatus: clampedExpected > 0 ? 'draft' : 'uncovered',
   };
 }
 
 export interface MedicalCapUsageSummary {
+  opticalWindowMonths: number;
+  opticalUsedInWindowMad: number;
+  opticalCapInWindowMad: number;
+  /** Backward-compatible aliases reflecting the active configured optical window */
   opticalUsed24MoMad: number;
   opticalCap24MoMad: number;
   opticalRemainingMad: number;
@@ -655,18 +1040,13 @@ export function computeMedicalCapUsage({
   excludeTransactionId?: string | null;
   now?: Date;
 }): MedicalCapUsageSummary {
-  const preset = MOROCCAN_INSURANCE_PRESETS[profile.planId] || MOROCCAN_INSURANCE_PRESETS.amo_mutuelle_standard;
-  const opticalCap =
-    profile.customOpticalForfaitMad !== null && profile.customOpticalForfaitMad !== undefined
-      ? profile.customOpticalForfaitMad
-      : preset.opticalForfait24MoMad;
-  const dentalCap =
-    profile.customDentalAnnualCapMad !== null && profile.customDentalAnnualCapMad !== undefined
-      ? profile.customDentalAnnualCapMad
-      : preset.dentalAnnualCapMad;
+  const resolved = resolveEffectiveMedicalPlan(profile);
+  const opticalCap = resolved.opticalForfaitMad;
+  const opticalWindowMonths = resolved.opticalWindowMonths;
+  const dentalCap = resolved.dentalAnnualCapMad;
 
   const nowMs = now.getTime();
-  const window24MoMs = 24 * 30.4375 * 24 * 60 * 60 * 1000;
+  const opticalWindowMs = opticalWindowMonths * 30.4375 * 24 * 60 * 60 * 1000;
   const currentYear = now.getUTCFullYear();
 
   let opticalUsed = 0;
@@ -689,7 +1069,11 @@ export function computeMedicalCapUsage({
     const txDate = new Date(tx.createdAt);
     if (Number.isNaN(txDate.getTime())) continue;
 
-    if (claim.careType === 'optical' && nowMs - txDate.getTime() <= window24MoMs && txDate.getTime() <= nowMs + 86400000) {
+    if (
+      claim.careType === 'optical' &&
+      nowMs - txDate.getTime() <= opticalWindowMs &&
+      txDate.getTime() <= nowMs + 86400000
+    ) {
       opticalUsed += claimAmt;
     }
     if (claim.careType === 'dental' && txDate.getUTCFullYear() === currentYear) {
@@ -697,10 +1081,17 @@ export function computeMedicalCapUsage({
     }
   }
 
+  const roundedOpticalUsed = round2(opticalUsed);
+  const roundedOpticalCap = round2(opticalCap);
+  const roundedOpticalRemaining = round2(Math.max(0, opticalCap - opticalUsed));
+
   return {
-    opticalUsed24MoMad: round2(opticalUsed),
-    opticalCap24MoMad: round2(opticalCap),
-    opticalRemainingMad: round2(Math.max(0, opticalCap - opticalUsed)),
+    opticalWindowMonths,
+    opticalUsedInWindowMad: roundedOpticalUsed,
+    opticalCapInWindowMad: roundedOpticalCap,
+    opticalUsed24MoMad: roundedOpticalUsed,
+    opticalCap24MoMad: roundedOpticalCap,
+    opticalRemainingMad: roundedOpticalRemaining,
     dentalUsedYearMad: round2(dentalUsed),
     dentalCapYearMad: dentalCap !== null ? round2(dentalCap) : null,
     dentalRemainingMad: dentalCap !== null ? round2(Math.max(0, dentalCap - dentalUsed)) : null,
@@ -746,7 +1137,7 @@ export interface MedicalPeriodSummary {
 
 /**
  * Aggregates Health & Medical spending and insurance claims for a target financial period,
- * plus surfaces all open/pending medical insurance dossiers across all periods so no 60-day
+ * plus surfaces all open/pending medical insurance dossiers across all periods so no
  * Moroccan filing deadline is ever missed.
  */
 export function summarizeMedicalPeriod({
@@ -817,7 +1208,7 @@ export function summarizeMedicalPeriod({
       byCareMap.set(ct, entry);
     }
 
-    // Surface any open medical insurance claim across all periods (so 60-day deadlines are tracked!)
+    // Surface any open medical insurance claim across all periods (so filing deadlines are tracked!)
     if (!isSettled && pendingForTx > 0 && (claim || recSplit)) {
       const deadlineStr =
         claim?.dossierDeadlineDate ||

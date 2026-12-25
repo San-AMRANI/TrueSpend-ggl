@@ -396,3 +396,107 @@ test('computeSmartPatternBudget & buildAiContextSnapshot calibrate Health & Medi
   assert.equal(snapshot.medicalInsurance.pendingClaimsCount, 1);
   assert.equal(snapshot.medicalInsurance.pendingDossiers[0].remainingReimbursementMad, 800);
 });
+
+test('Sanlam AMC Executive preset models 4,000 MAD / 12 months optical, 90% care, 6,000 MAD dental, maternity & 90d filing', () => {
+  const sanlamExec: MedicalInsuranceProfile = { planId: 'sanlam_amc_executive' };
+
+  // Optical purchase of 4,500 MAD -> 90% = 4,050, capped at 4,000 MAD / 12 months
+  const optical = estimateMedicalReimbursement({
+    grossPaidMad: 4500,
+    careType: 'optical',
+    profile: sanlamExec,
+    transactionDate: '2026-05-01',
+  });
+  assert.equal(optical.expectedReimbursementMad, 4000);
+  assert.equal(optical.estimatedNetOutOfPocketMad, 500);
+  assert.equal(optical.filingDeadlineDays, 90);
+  assert.equal(optical.dossierDeadlineDate, '2026-07-30');
+  assert.ok(optical.calculationBasis.includes('4,000 MAD / 12 months'));
+  assert.ok(optical.capWarning && optical.capWarning.includes('12-month forfait'));
+
+  // Maternity normal delivery of 8,000 MAD -> capped at 4,000 MAD normal delivery forfait
+  const maternity = estimateMedicalReimbursement({
+    grossPaidMad: 8000,
+    careType: 'maternity',
+    profile: sanlamExec,
+    transactionDate: '2026-05-01',
+  });
+  assert.equal(maternity.expectedReimbursementMad, 4000);
+  assert.ok(maternity.capWarning && maternity.capWarning.includes('Normal delivery forfait'));
+
+  // 14-month-old optical claim falls OUTSIDE a 12-month window, but INSIDE a 24-month window
+  const now = new Date('2026-06-01T12:00:00Z');
+  const oldOpticalTx: Transaction = {
+    id: 'tx-opt-14m-ago',
+    userId: 'u-1',
+    amount: '3500',
+    type: 'Expense',
+    category: '🩺 Health & Medical',
+    notes: 'Glasses last year',
+    createdAt: '2025-03-15T10:00:00Z', // ~14.5 months prior
+    medicalClaim: {
+      careType: 'optical',
+      settlementMode: 'advance_claim',
+      planId: 'sanlam_amc_executive',
+      insurerName: 'Sanlam Maroc (AMC)',
+      expectedReimbursementMad: 3150,
+      actualReimbursedMad: 3150,
+      estimatedRatePct: 90,
+      calculationBasis: 'Optical forfait 12 months',
+      dossierDeadlineDate: '2025-06-13',
+      claimStatus: 'reimbursed',
+    },
+  };
+
+  const caps12m = computeMedicalCapUsage({
+    transactions: [oldOpticalTx],
+    profile: sanlamExec,
+    now,
+  });
+  assert.equal(caps12m.opticalWindowMonths, 12);
+  assert.equal(caps12m.opticalUsedInWindowMad, 0);
+  assert.equal(caps12m.opticalRemainingMad, 4000);
+
+  const caps24m = computeMedicalCapUsage({
+    transactions: [oldOpticalTx],
+    profile: { planId: 'sanlam_amc_standard' },
+    now,
+  });
+  assert.equal(caps24m.opticalWindowMonths, 24);
+  assert.equal(caps24m.opticalUsedInWindowMad, 3150);
+  assert.equal(caps24m.opticalRemainingMad, 0);
+});
+
+test('Custom per-care rates, optical window months, and sanitizer bounds work safely', () => {
+  const sanitized = sanitizeMedicalInsuranceProfile({
+    planId: 'amo_mutuelle_premium',
+    insurerName: 'Sanlam Custom',
+    customOpticalForfaitMad: 4000,
+    customOpticalWindowMonths: 12,
+    customFilingDeadlineDays: 90,
+    customCareRates: {
+      optical: 100,
+      dental: 85,
+      __proto__: 999,
+      unknownKey: 50,
+    } as any,
+  });
+
+  assert.equal(sanitized.customOpticalForfaitMad, 4000);
+  assert.equal(sanitized.customOpticalWindowMonths, 12);
+  assert.equal(sanitized.customFilingDeadlineDays, 90);
+  assert.equal(sanitized.customCareRates?.optical, 100);
+  assert.equal(sanitized.customCareRates?.dental, 85);
+  assert.equal((sanitized.customCareRates as any)?.unknownKey, undefined);
+
+  const optical100 = estimateMedicalReimbursement({
+    grossPaidMad: 3800,
+    careType: 'optical',
+    profile: sanitized,
+    transactionDate: '2026-05-01',
+  });
+  assert.equal(optical100.expectedReimbursementMad, 3800); // 100% up to 4,000 MAD / 12m
+  assert.equal(optical100.estimatedNetOutOfPocketMad, 0);
+  assert.ok(optical100.calculationBasis.includes('100% up to 4,000 MAD / 12 months'));
+});
+
