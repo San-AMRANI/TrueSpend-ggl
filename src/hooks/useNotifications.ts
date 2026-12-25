@@ -1,86 +1,88 @@
-/**
- * useNotifications — TrueSpend Pulse Cross-Device Notification Engine (Web + Android)
- *
- * Replaces the legacy random-fact notification stream with a persistent, server-backed,
- * actionable Signal Inbox synchronized across Web and Android, paired with:
- * - Android 3-channel native LocalNotifications + deterministic 7-day offline schedule + tap deep-links
- * - Web Push VAPID subscriptions + Service Worker deep-link routing
- * - Canonical apiClient integration (auto-handles Android API base URL & token refresh)
- *
- * Strictly separate from the Android Bank Notification Auto-Logger (untouched).
- */
-
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { LocalNotifications } from '@capacitor/local-notifications';
-import { apiClient, getApiAccessToken } from '../services/api/apiClient';
+import { apiClient } from '../services/api/apiClient';
 import {
   ANDROID_NOTIFICATION_CHANNELS,
   DEFAULT_PULSE_PREFERENCES,
   buildAndroidNotificationSchedule,
-  buildPulseBriefingSummary,
-  deterministicNotificationId,
+  buildMultiDaySlotPreview,
   normalizeSmartRules,
-  resolveAndroidChannelId,
+  type DaySlotPreview,
   type NotificationActionTab,
-  type NotificationDeliveryMode,
-  type NotificationPillar,
   type NotificationSmartRules,
-  type PulseBriefingSummary,
-  type PulseNotificationItem,
   type PulsePreferences,
   type PulseSnapshotInput,
 } from '../features/notifications/domain/notificationEngine';
 
-export type {
-  NotificationActionTab,
-  NotificationDeliveryMode,
-  NotificationPillar,
-  NotificationPriority,
-  NotificationSmartRules,
-  NotificationStatus,
-  PulseBriefingSummary,
-  PulseNotificationItem,
-  PulsePreferences,
-  PulseSnapshotInput,
-} from '../features/notifications/domain/notificationEngine';
-
-export type SnoozePreset = '2h' | 'tomorrow' | 'next_week';
-export type InboxFilterTab = 'unread' | 'all' | 'snoozed' | 'archived';
-
-export interface InboxCounts {
-  unread: number;
-  urgentUnread: number;
-  snoozed: number;
-  archived: number;
-  active: number;
+export interface NotificationPreferences extends PulsePreferences {
+  id?: string;
+  userId?: string;
+  subscribedDeviceCount?: number;
 }
 
-export interface PulseHookPreferences extends PulsePreferences {
-  subscribedDeviceCount: number;
+export type PermissionStateType = 'default' | 'granted' | 'denied' | 'unsupported';
+
+const RECENT_TOPICS_STORAGE_KEY = 'truespend_notif_recent_topics_v2';
+const MAX_RECENT_TOPIC_ENTRIES = 28;
+
+interface RecentTopicEntry {
+  topicKey: string;
+  dateKey: string;
 }
 
-export type PartialSmartRulesUpdate = Omit<Partial<NotificationSmartRules>, 'pillars'> & {
-  pillars?: Partial<NotificationSmartRules['pillars']>;
-};
-
-const PULSE_ANDROID_ID_MIN = 200000;
-const PULSE_ANDROID_ID_MAX = 299999;
-
-const EMPTY_COUNTS: InboxCounts = {
-  unread: 0,
-  urgentUnread: 0,
-  snoozed: 0,
-  archived: 0,
-  active: 0,
-};
-
-function getBrowserTimezone(): string {
+function loadRecentTopicEntries(): RecentTopicEntry[] {
+  if (typeof window === 'undefined') return [];
   try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Africa/Casablanca';
+    const raw = window.localStorage.getItem(RECENT_TOPICS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (entry): entry is RecentTopicEntry =>
+        entry &&
+        typeof entry.topicKey === 'string' &&
+        typeof entry.dateKey === 'string'
+    );
   } catch {
-    return 'Africa/Casablanca';
+    return [];
   }
+}
+
+function saveRecentTopicEntries(entries: RecentTopicEntry[]) {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      RECENT_TOPICS_STORAGE_KEY,
+      JSON.stringify(entries.slice(-MAX_RECENT_TOPIC_ENTRIES))
+    );
+  } catch {
+    // Ignore storage quota / private mode failures
+  }
+}
+
+function getRecentTopicKeysForRotation(todayKey: string): string[] {
+  // Only count entries from previous days (or already-passed slots) so re-syncing
+  // on the same day produces stable previews while still rotating across days.
+  const entries = loadRecentTopicEntries();
+  return entries
+    .filter((entry) => entry.dateKey < todayKey)
+    .map((entry) => entry.topicKey);
+}
+
+function recordDeliveredOrPastTopicKeys(entriesToAdd: RecentTopicEntry[]) {
+  if (entriesToAdd.length === 0) return;
+  const existing = loadRecentTopicEntries();
+  const seen = new Set(existing.map((e) => `${e.dateKey}|${e.topicKey}`));
+  const merged = [...existing];
+  for (const item of entriesToAdd) {
+    const sig = `${item.dateKey}|${item.topicKey}`;
+    if (!seen.has(sig)) {
+      seen.add(sig);
+      merged.push(item);
+    }
+  }
+  saveRecentTopicEntries(merged);
 }
 
 function urlBase64ToUint8Array(base64String: string): Uint8Array {
@@ -88,73 +90,71 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
   const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
   const rawData = window.atob(base64);
   const outputArray = new Uint8Array(rawData.length);
-  for (let i = 0; i < rawData.length; i += 1) {
+  for (let i = 0; i < rawData.length; ++i) {
     outputArray[i] = rawData.charCodeAt(i);
   }
   return outputArray;
 }
 
-function isPulseAndroidId(id: number): boolean {
-  return Number.isInteger(id) && id >= PULSE_ANDROID_ID_MIN && id <= PULSE_ANDROID_ID_MAX;
+function getBrowserTimeZone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Africa/Casablanca';
+  } catch {
+    return 'Africa/Casablanca';
+  }
 }
 
-export function useNotifications() {
-  const isNative = Capacitor.isNativePlatform();
-  const webNotificationSupported =
-    !isNative && typeof window !== 'undefined' && 'Notification' in window;
-  const webPushSupported =
-    !isNative &&
-    typeof window !== 'undefined' &&
-    'serviceWorker' in navigator &&
-    'PushManager' in window;
-  const supported = isNative || webNotificationSupported;
-
-  const [permission, setPermission] = useState<NotificationPermission>(() => {
-    if (isNative) return 'default';
-    if (typeof window !== 'undefined' && 'Notification' in window) {
-      return window.Notification.permission;
+/**
+ * Purges ALL pending Capacitor LocalNotifications on Android (including any legacy
+ * pre-refactor repeating schedules such as the old "Subscription Spotlight #1: Rent / Loyer"
+ * alarm). NOTE: This only touches Capacitor LocalNotifications — it NEVER touches the
+ * native Kotlin Bank Notification Auto-Logger (`NotificationListenerService`).
+ */
+async function purgeAllPendingAndroidLocalNotifications(): Promise<void> {
+  if (!Capacitor.isNativePlatform()) return;
+  try {
+    const pending = await LocalNotifications.getPending();
+    if (pending.notifications.length > 0) {
+      await LocalNotifications.cancel({
+        notifications: pending.notifications.map((n) => ({ id: n.id })),
+      });
     }
-    return 'default';
-  });
+  } catch {
+    // Ignore when native plugin is unavailable
+  }
+}
 
-  const [preferences, setPreferences] = useState<PulseHookPreferences>(() => ({
+export function useNotifications(token?: string | null) {
+  const isNative = Capacitor.isNativePlatform();
+
+  const [preferences, setPreferences] = useState<NotificationPreferences>(() => ({
     ...DEFAULT_PULSE_PREFERENCES,
-    timezone: getBrowserTimezone(),
-    smartRules: {
-      ...DEFAULT_PULSE_PREFERENCES.smartRules,
-      pillars: { ...DEFAULT_PULSE_PREFERENCES.smartRules.pillars },
-    },
-    subscribedDeviceCount: 0,
+    timezone: getBrowserTimeZone(),
   }));
+  const [isSubscribed, setIsSubscribed] = useState(false);
+  const [permissionState, setPermissionState] = useState<PermissionStateType>('default');
+  const [loading, setLoading] = useState(false);
+  const [isSendingTest, setIsSendingTest] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [lastNativeSyncCount, setLastNativeSyncCount] = useState(0);
+  const [latestSnapshot, setLatestSnapshot] = useState<PulseSnapshotInput | null>(null);
 
-  const [items, setItems] = useState<PulseNotificationItem[]>([]);
-  const [counts, setCounts] = useState<InboxCounts>(EMPTY_COUNTS);
-  const [briefing, setBriefing] = useState<PulseBriefingSummary | null>(null);
-  const [activeStatusTab, setActiveStatusTab] = useState<InboxFilterTab>('all');
-  const [activePillar, setActivePillar] = useState<NotificationPillar | 'all'>('all');
-  const [loadingInbox, setLoadingInbox] = useState<boolean>(false);
-  const [evaluating, setEvaluating] = useState<boolean>(false);
-  const [savingPreferences, setSavingPreferences] = useState<boolean>(false);
-  const [pushSubscribed, setPushSubscribed] = useState<boolean>(false);
-  const [androidScheduledCount, setAndroidScheduledCount] = useState<number>(0);
+  const lastSnapshotRef = useRef<PulseSnapshotInput | null>(null);
+  const lastAndroidSyncHashRef = useRef<string>('');
+  const channelsCreatedRef = useRef(false);
 
-  const latestSnapshotRef = useRef<PulseSnapshotInput | null>(null);
-  const lastEvalStampRef = useRef<number>(0);
-  const channelsReadyRef = useRef<boolean>(false);
-  const activeStatusRef = useRef<InboxFilterTab>('all');
-  const activePillarRef = useRef<NotificationPillar | 'all'>('all');
+  const isSupported = useMemo(() => {
+    if (isNative) return true;
+    return (
+      typeof window !== 'undefined' &&
+      'serviceWorker' in navigator &&
+      'PushManager' in window &&
+      'Notification' in window
+    );
+  }, [isNative]);
 
-  useEffect(() => {
-    activeStatusRef.current = activeStatusTab;
-  }, [activeStatusTab]);
-
-  useEffect(() => {
-    activePillarRef.current = activePillar;
-  }, [activePillar]);
-
-  // ── 1. Platform Permission & Android Channel Bootstrap ──────────────────
   const ensureAndroidChannels = useCallback(async () => {
-    if (!isNative || channelsReadyRef.current) return;
+    if (!isNative || channelsCreatedRef.current) return;
     try {
       for (const ch of ANDROID_NOTIFICATION_CHANNELS) {
         await LocalNotifications.createChannel({
@@ -163,718 +163,535 @@ export function useNotifications() {
           description: ch.description,
           importance: ch.importance,
           visibility: 1,
-          vibration: ch.importance >= 3,
-        });
+          vibration: true,
+        }).catch(() => undefined);
       }
-      channelsReadyRef.current = true;
-    } catch (err) {
-      console.warn('[Pulse] Android channel setup notice:', err);
+      channelsCreatedRef.current = true;
+    } catch {
+      // Ignore if running in browser shim
     }
   }, [isNative]);
 
+  // Listen for notification taps on Android and Web Service Worker to deep-link straight to the relevant tab
   useEffect(() => {
-    if (isNative) {
-      void ensureAndroidChannels();
-      LocalNotifications.checkPermissions()
-        .then((res) => {
-          setPermission(
-            res.display === 'granted' ? 'granted' : res.display === 'denied' ? 'denied' : 'default'
-          );
-        })
-        .catch(() => {});
-    } else if (webPushSupported) {
-      navigator.serviceWorker
-        .getRegistration('/sw.js')
-        .then((reg) => reg?.pushManager.getSubscription())
-        .then((sub) => setPushSubscribed(Boolean(sub)))
-        .catch(() => {});
-    }
-  }, [isNative, webPushSupported, ensureAndroidChannels]);
+    if (!token) return;
 
-  // ── 2. Load Server Preferences & Inbox ──────────────────────────────────
-  const fetchPreferences = useCallback(async () => {
-    if (!getApiAccessToken()) return null;
-    try {
-      const data = await apiClient.get<any>('/api/notifications/preferences');
-      const hydrated: PulseHookPreferences = {
-        ...DEFAULT_PULSE_PREFERENCES,
-        ...data,
-        smartRules: normalizeSmartRules(data.smartRules ?? data.smartRulesJson, data),
-        subscribedDeviceCount: Number(data.subscribedDeviceCount ?? 0),
-      };
-      setPreferences(hydrated);
-      return hydrated;
-    } catch (err) {
-      console.warn('[Pulse] Failed to load notification preferences:', err);
-      return null;
-    }
-  }, []);
-
-  const fetchInbox = useCallback(
-    async (options?: {
-      status?: InboxFilterTab;
-      pillar?: NotificationPillar | 'all';
-      evaluate?: boolean;
-    }) => {
-      if (!getApiAccessToken()) return;
-      const status = options?.status ?? activeStatusRef.current;
-      const pillar = options?.pillar ?? activePillarRef.current;
-      const shouldEval = Boolean(options?.evaluate);
-
-      if (shouldEval) {
-        setEvaluating(true);
-      } else {
-        setLoadingInbox(true);
+    const handleServiceWorkerMessage = (event: MessageEvent) => {
+      const data = event.data;
+      if (data?.type !== 'TRUESPEND_NOTIFICATION_CLICK') return;
+      const tab = data.actionTab as NotificationActionTab | undefined;
+      if (tab) {
+        window.dispatchEvent(new CustomEvent('truespend:setTab', { detail: tab }));
       }
-
-      try {
-        const params = new URLSearchParams({
-          status,
-          pillar,
-        });
-        if (shouldEval) params.set('evaluate', 'true');
-
-        const data = await apiClient.get<any>(`/api/notifications/inbox?${params.toString()}`);
-        setItems(Array.isArray(data.items) ? data.items : []);
-        if (data.counts) {
-          setCounts({
-            unread: Number(data.counts.unread ?? 0),
-            urgentUnread: Number(data.counts.urgentUnread ?? 0),
-            snoozed: Number(data.counts.snoozed ?? 0),
-            archived: Number(data.counts.archived ?? 0),
-            active: Number(data.counts.active ?? 0),
-          });
-        }
-        if (data.briefing) {
-          setBriefing(data.briefing);
-        }
-      } catch (err) {
-        console.warn('[Pulse] Failed to fetch inbox:', err);
-      } finally {
-        setLoadingInbox(false);
-        setEvaluating(false);
-      }
-    },
-    []
-  );
-
-  // Initial hydrate on mount & whenever auth refreshes
-  useEffect(() => {
-    const hydrate = () => {
-      if (!getApiAccessToken()) return;
-      void fetchPreferences();
-      void fetchInbox({ status: activeStatusRef.current, pillar: activePillarRef.current, evaluate: true });
     };
-    hydrate();
-    window.addEventListener('auth:refreshed', hydrate);
-    return () => window.removeEventListener('auth:refreshed', hydrate);
-  }, [fetchPreferences, fetchInbox]);
 
-  const setStatusFilter = useCallback(
-    (next: InboxFilterTab) => {
-      setActiveStatusTab(next);
-      activeStatusRef.current = next;
-      void fetchInbox({ status: next, pillar: activePillarRef.current });
-    },
-    [fetchInbox]
-  );
+    if (!isNative && typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', handleServiceWorkerMessage);
+    }
 
-  const setPillarFilter = useCallback(
-    (next: NotificationPillar | 'all') => {
-      setActivePillar(next);
-      activePillarRef.current = next;
-      void fetchInbox({ status: activeStatusRef.current, pillar: next });
-    },
-    [fetchInbox]
-  );
+    let nativeListenerHandle: { remove: () => Promise<void> } | null = null;
+    if (isNative) {
+      void LocalNotifications.addListener('localNotificationActionPerformed', (action) => {
+        const extra = action.notification?.extra as Record<string, any> | undefined;
+        const tab = extra?.actionTab as NotificationActionTab | undefined;
+        const topicKey = typeof extra?.topicKey === 'string' ? extra.topicKey : null;
+        const dateKey = typeof extra?.dateKey === 'string' ? extra.dateKey : new Date().toISOString().slice(0, 10);
+        if (topicKey) {
+          recordDeliveredOrPastTopicKeys([{ topicKey, dateKey }]);
+        }
+        if (tab) {
+          window.dispatchEvent(new CustomEvent('truespend:setTab', { detail: tab }));
+        }
+      })
+        .then((handle) => {
+          nativeListenerHandle = handle;
+        })
+        .catch(() => undefined);
+    }
 
-  // ── 3. Android 7-Day Deterministic Native Scheduler ─────────────────────
-  const syncAndroidNativeSchedule = useCallback(
-    async (snapshot: PulseSnapshotInput, prefs: PulsePreferences) => {
+    return () => {
+      if (!isNative && typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+        navigator.serviceWorker.removeEventListener('message', handleServiceWorkerMessage);
+      }
+      if (nativeListenerHandle) {
+        void nativeListenerHandle.remove().catch(() => undefined);
+      }
+    };
+  }, [token, isNative]);
+
+  // Initialize OS permission & Web Push / Android channel state
+  useEffect(() => {
+    let active = true;
+
+    async function checkState() {
+      if (!isSupported) {
+        if (active) setPermissionState('unsupported');
+        return;
+      }
+
+      if (isNative) {
+        await ensureAndroidChannels();
+        try {
+          const perm = await LocalNotifications.checkPermissions();
+          if (!active) return;
+          const mapped: PermissionStateType =
+            perm.display === 'granted'
+              ? 'granted'
+              : perm.display === 'denied'
+              ? 'denied'
+              : 'default';
+          setPermissionState(mapped);
+          setIsSubscribed(mapped === 'granted');
+        } catch {
+          if (active) setPermissionState('default');
+        }
+        return;
+      }
+
+      if (active) {
+        setPermissionState(Notification.permission as PermissionStateType);
+      }
+      try {
+        const reg = await navigator.serviceWorker.getRegistration('/sw.js');
+        if (reg) {
+          const sub = await reg.pushManager.getSubscription();
+          if (active) setIsSubscribed(Boolean(sub));
+        }
+      } catch {
+        // Ignore registration check failure
+      }
+    }
+
+    void checkState();
+    return () => {
+      active = false;
+    };
+  }, [isSupported, isNative, ensureAndroidChannels]);
+
+  const fetchPreferences = useCallback(async () => {
+    if (!token) return;
+    try {
+      const data = await apiClient.get<any>('/api/notifications/preferences', token);
+      if (data) {
+        const smartRules = normalizeSmartRules(data.smartRules ?? data.smartRulesJson, {
+          dailyInsightEnabled: data.dailyInsightEnabled,
+          budgetWarningEnabled: data.budgetWarningEnabled,
+          forecastWarningEnabled: data.forecastWarningEnabled,
+          debtReminderEnabled: data.debtReminderEnabled,
+          goalEnabled: data.goalEnabled,
+          deliveryTime: data.deliveryTime,
+          eveningWrapEnabled: data.eveningWrapEnabled,
+          eveningWrapTime: data.eveningWrapTime,
+        });
+        setPreferences({
+          ...DEFAULT_PULSE_PREFERENCES,
+          ...data,
+          smartRules,
+          deliveryTime: smartRules.slots.morning.time,
+          eveningWrapEnabled: smartRules.slots.afternoon.enabled,
+          eveningWrapTime: smartRules.slots.afternoon.time,
+          timezone: data.timezone || getBrowserTimeZone(),
+        });
+      }
+    } catch {
+      // Non-critical offline fallback
+    }
+  }, [token]);
+
+  useEffect(() => {
+    if (!token) return;
+    void fetchPreferences();
+  }, [token, fetchPreferences]);
+
+  const syncAndroidSchedule = useCallback(
+    async (snapshot: PulseSnapshotInput, prefs: NotificationPreferences, force = false) => {
       if (!isNative) return;
       try {
-        await ensureAndroidChannels();
         const perm = await LocalNotifications.checkPermissions();
         if (perm.display !== 'granted') return;
 
-        // Cancel ONLY previous Pulse-owned IDs (never touches Bank Auto-Logger!)
-        const pending = await LocalNotifications.getPending();
-        const pulsePendingIds = (pending.notifications || [])
-          .filter((n) => isPulseAndroidId(n.id))
-          .map((n) => ({ id: n.id }));
+        await ensureAndroidChannels();
 
-        if (pulsePendingIds.length > 0) {
-          await LocalNotifications.cancel({ notifications: pulsePendingIds });
-        }
-
+        // Always purge ALL pending Capacitor LocalNotifications (kills stale legacy repeating alarms like Rent #1!)
         if (!prefs.enabled) {
-          setAndroidScheduledCount(0);
+          await purgeAllPendingAndroidLocalNotifications();
+          lastAndroidSyncHashRef.current = 'disabled';
+          setLastNativeSyncCount(0);
           return;
         }
 
-        const specs = buildAndroidNotificationSchedule(snapshot, prefs);
-        if (specs.length === 0) {
-          setAndroidScheduledCount(0);
+        const todayKey = snapshot.dateKey ?? (snapshot.now ?? new Date()).toISOString().slice(0, 10);
+        const recentTopicKeys = getRecentTopicKeysForRotation(todayKey);
+        const specs = buildAndroidNotificationSchedule(snapshot, prefs, recentTopicKeys);
+        const syncHash = JSON.stringify(
+          specs.map((s) => `${s.id}|${s.atIso}|${s.topicKey}|${s.title}`)
+        );
+
+        if (!force && syncHash === lastAndroidSyncHashRef.current) {
           return;
         }
 
-        await LocalNotifications.schedule({
-          notifications: specs.map((spec) => ({
-            id: spec.id,
-            title: spec.title,
-            body: spec.body,
-            channelId: spec.channelId,
-            schedule: { at: new Date(spec.scheduleAtIso), allowWhileIdle: true },
-            extra: {
-              actionTab: spec.actionTab,
-              dedupeKey: spec.dedupeKey,
-            },
-          })),
-        });
-        setAndroidScheduledCount(specs.length);
+        await purgeAllPendingAndroidLocalNotifications();
+
+        if (specs.length > 0) {
+          await LocalNotifications.schedule({
+            notifications: specs.map((spec) => ({
+              id: spec.id,
+              title: spec.title,
+              body: spec.body,
+              channelId: spec.channelId,
+              schedule: { at: new Date(spec.atIso), allowWhileIdle: true },
+              smallIcon: 'ic_stat_truespend',
+              extra: {
+                actionTab: spec.actionTab,
+                slot: spec.slot,
+                topicKey: spec.topicKey,
+                dateKey: spec.dateKey,
+                pillar: spec.pillar,
+                priority: spec.priority,
+              },
+            })),
+          });
+        }
+
+        // Remember today's scheduled topics so tomorrow's re-sync avoids repeating them
+        const todayScheduled = specs
+          .filter((s) => s.dateKey === todayKey)
+          .map((s) => ({ topicKey: s.topicKey, dateKey: s.dateKey }));
+        recordDeliveredOrPastTopicKeys(todayScheduled);
+
+        lastAndroidSyncHashRef.current = syncHash;
+        setLastNativeSyncCount(specs.length);
       } catch (err) {
-        console.warn('[Pulse] Android native schedule sync skipped:', err);
+        console.warn('[useNotifications] Native Android schedule sync skipped:', err);
       }
     },
     [isNative, ensureAndroidChannels]
   );
 
+  /** Called by Dashboard when financial KPIs/budgets/subscriptions/goals refresh. */
   const syncFinancialSnapshot = useCallback(
     (snapshot: PulseSnapshotInput) => {
-      latestSnapshotRef.current = snapshot;
-      setBriefing((prev) =>
-        buildPulseBriefingSummary(snapshot, counts.urgentUnread || prev?.urgentCount || 0)
-      );
-
+      lastSnapshotRef.current = snapshot;
+      setLatestSnapshot(snapshot);
       if (isNative) {
-        void syncAndroidNativeSchedule(snapshot, preferences);
-      }
-
-      const nowMs = Date.now();
-      if (getApiAccessToken() && nowMs - lastEvalStampRef.current >= 45_000) {
-        lastEvalStampRef.current = nowMs;
-        void fetchInbox({
-          status: activeStatusRef.current,
-          pillar: activePillarRef.current,
-          evaluate: true,
-        });
+        void syncAndroidSchedule(snapshot, preferences);
       }
     },
-    [counts.urgentUnread, fetchInbox, isNative, preferences, syncAndroidNativeSchedule]
+    [isNative, preferences, syncAndroidSchedule]
   );
 
-  // ── 4. Permission + Web Push Subscription Management ────────────────────
-  const connectWebPush = useCallback(async (): Promise<boolean> => {
-    if (!webPushSupported || !getApiAccessToken()) return false;
-
-    try {
-      const reg = await navigator.serviceWorker.register('/sw.js');
-      await navigator.serviceWorker.ready;
-
-      const keyData = await apiClient.get<{ publicKey?: string }>('/api/notifications/vapid-public-key');
-      if (!keyData?.publicKey) return false;
-
-      let sub = await reg.pushManager.getSubscription();
-      if (!sub) {
-        sub = await reg.pushManager.subscribe({
-          userVisibleOnly: true,
-          applicationServerKey: urlBase64ToUint8Array(keyData.publicKey) as BufferSource,
-        });
-      }
-
-      const saveData = await apiClient.post<{ subscribedDeviceCount?: number }>(
-        '/api/notifications/subscribe',
-        { subscription: sub.toJSON() }
-      );
-      setPushSubscribed(true);
-      setPreferences((prev) => ({
-        ...prev,
-        subscribedDeviceCount: Number(saveData?.subscribedDeviceCount ?? prev.subscribedDeviceCount),
-      }));
-      return true;
-    } catch (err) {
-      console.warn('[Pulse] Web Push subscription skipped:', err);
-      return false;
+  // Re-sync native Android schedule whenever preferences change
+  useEffect(() => {
+    if (isNative && lastSnapshotRef.current) {
+      void syncAndroidSchedule(lastSnapshotRef.current, preferences, true);
     }
-  }, [webPushSupported]);
+  }, [isNative, preferences, syncAndroidSchedule]);
 
-  const disconnectWebPush = useCallback(async () => {
-    if (!webPushSupported) return;
-    try {
-      const reg = await navigator.serviceWorker.getRegistration('/sw.js');
-      const sub = await reg?.pushManager.getSubscription();
-      if (sub) {
-        const endpoint = sub.endpoint;
-        await sub.unsubscribe().catch(() => {});
-        if (getApiAccessToken()) {
-          const data = await apiClient.post<{ subscribedDeviceCount?: number }>(
-            '/api/notifications/unsubscribe',
-            { endpoint }
-          );
-          setPreferences((prev) => ({
-            ...prev,
-            subscribedDeviceCount: Number(data?.subscribedDeviceCount ?? 0),
-          }));
-        }
-      }
-      setPushSubscribed(false);
-    } catch (err) {
-      console.warn('[Pulse] Failed to unsubscribe Web Push:', err);
+  // Purge legacy repeating Android alarms immediately on app open when native & notifications disabled
+  useEffect(() => {
+    if (!isNative || !token) return;
+    if (!preferences.enabled) {
+      void purgeAllPendingAndroidLocalNotifications();
     }
-  }, [webPushSupported]);
+  }, [isNative, token, preferences.enabled]);
 
-  const requestPermission = useCallback(async (): Promise<boolean> => {
-    if (isNative) {
-      try {
-        await ensureAndroidChannels();
-        const res = await LocalNotifications.requestPermissions();
-        const granted = res.display === 'granted';
-        setPermission(granted ? 'granted' : 'denied');
-        return granted;
-      } catch {
-        return false;
-      }
-    }
+  /** Read-only 3-day preview of Morning / Midday / Afternoon rotating notifications for Settings UI. */
+  const schedulePreview: DaySlotPreview[] = useMemo(() => {
+    const snap: PulseSnapshotInput = latestSnapshot ?? {
+      now: new Date(),
+      dateKey: new Date().toISOString().slice(0, 10),
+    };
+    const todayKey = snap.dateKey ?? new Date().toISOString().slice(0, 10);
+    const recentTopicKeys = getRecentTopicKeysForRotation(todayKey);
+    return buildMultiDaySlotPreview(snap, preferences, recentTopicKeys, 3);
+  }, [latestSnapshot, preferences]);
 
-    if (!webNotificationSupported) return false;
-    try {
-      const result = await window.Notification.requestPermission();
-      setPermission(result);
-      if (result === 'granted') {
-        await connectWebPush();
-      }
-      return result === 'granted';
-    } catch {
-      return false;
-    }
-  }, [isNative, webNotificationSupported, ensureAndroidChannels, connectWebPush]);
-
-  // ── 5. Preference Updates (Unified Server + Android Sync) ───────────────
   const updatePreferences = useCallback(
     async (
-      patch: Partial<{
-        enabled: boolean;
-        deliveryMode: NotificationDeliveryMode;
-        deliveryTime: string;
-        eveningWrapEnabled: boolean;
-        eveningWrapTime: string;
-        timezone: string;
-        quietHoursStart: string;
-        quietHoursEnd: string;
-        smartRules: NotificationSmartRules;
-      }>
-    ): Promise<PulseHookPreferences | null> => {
-      const optimistic: PulseHookPreferences = {
+      updates: Partial<NotificationPreferences> & {
+        smartRules?: Partial<NotificationSmartRules>;
+      }
+    ) => {
+      if (!token) return;
+      setError(null);
+
+      const mergedSmartRules = updates.smartRules
+        ? normalizeSmartRules({
+            ...preferences.smartRules,
+            ...updates.smartRules,
+            slots: {
+              morning: {
+                ...preferences.smartRules.slots.morning,
+                ...(updates.smartRules.slots?.morning || {}),
+              },
+              midday: {
+                ...preferences.smartRules.slots.midday,
+                ...(updates.smartRules.slots?.midday || {}),
+              },
+              afternoon: {
+                ...preferences.smartRules.slots.afternoon,
+                ...(updates.smartRules.slots?.afternoon || {}),
+              },
+            },
+            topics: {
+              ...preferences.smartRules.topics,
+              ...(updates.smartRules.topics || {}),
+            },
+          })
+        : preferences.smartRules;
+
+      const optimistic: NotificationPreferences = {
         ...preferences,
-        ...patch,
-        smartRules: patch.smartRules
-          ? normalizeSmartRules(patch.smartRules)
-          : preferences.smartRules,
+        ...updates,
+        smartRules: mergedSmartRules,
+        deliveryTime: mergedSmartRules.slots.morning.time,
+        eveningWrapEnabled: mergedSmartRules.slots.afternoon.enabled,
+        eveningWrapTime: mergedSmartRules.slots.afternoon.time,
       };
       setPreferences(optimistic);
 
-      if (!getApiAccessToken()) return optimistic;
-      setSavingPreferences(true);
       try {
-        const data = await apiClient.put<any>('/api/notifications/preferences', patch);
-        const updated: PulseHookPreferences = {
-          ...DEFAULT_PULSE_PREFERENCES,
-          ...data,
-          smartRules: normalizeSmartRules(data.smartRules ?? data.smartRulesJson, data),
-          subscribedDeviceCount: Number(data.subscribedDeviceCount ?? optimistic.subscribedDeviceCount),
+        const saved = await apiClient.put<any>(
+          '/api/notifications/preferences',
+          {
+            ...updates,
+            smartRules: mergedSmartRules,
+            deliveryTime: mergedSmartRules.slots.morning.time,
+            eveningWrapEnabled: mergedSmartRules.slots.afternoon.enabled,
+            eveningWrapTime: mergedSmartRules.slots.afternoon.time,
+            timezone: updates.timezone || optimistic.timezone || getBrowserTimeZone(),
+          },
+          token
+        );
+        const normalizedSaved: NotificationPreferences = {
+          ...optimistic,
+          ...saved,
+          smartRules: normalizeSmartRules(saved.smartRules ?? saved.smartRulesJson, {
+            deliveryTime: saved.deliveryTime,
+            eveningWrapEnabled: saved.eveningWrapEnabled,
+            eveningWrapTime: saved.eveningWrapTime,
+          }),
         };
-        setPreferences(updated);
-
-        if (isNative && latestSnapshotRef.current) {
-          void syncAndroidNativeSchedule(latestSnapshotRef.current, updated);
-        }
-        return updated;
-      } catch (err) {
-        console.warn('[Pulse] Failed to save preferences:', err);
-        return optimistic;
-      } finally {
-        setSavingPreferences(false);
+        setPreferences(normalizedSaved);
+      } catch (err: any) {
+        setError(err?.message || 'Failed to save preferences');
+        void fetchPreferences();
       }
     },
-    [isNative, preferences, syncAndroidNativeSchedule]
+    [token, preferences, fetchPreferences]
   );
 
-  const updateSmartRules = useCallback(
-    async (partial: PartialSmartRulesUpdate) => {
-      const merged: NotificationSmartRules = normalizeSmartRules({
-        ...preferences.smartRules,
-        ...partial,
-        pillars: {
-          ...preferences.smartRules.pillars,
-          ...(partial.pillars || {}),
-        },
-      });
-      const updated = await updatePreferences({ smartRules: merged });
-      void fetchInbox({
-        status: activeStatusRef.current,
-        pillar: activePillarRef.current,
-        evaluate: true,
-      });
-      return updated;
-    },
-    [fetchInbox, preferences.smartRules, updatePreferences]
-  );
+  const subscribeToPush = useCallback(async () => {
+    if (!token) return false;
+    setLoading(true);
+    setError(null);
 
-  const toggleMasterEnabled = useCallback(async (): Promise<{
-    enabled: boolean;
-    message: string;
-  }> => {
-    const nextEnabled = !preferences.enabled;
-    if (nextEnabled) {
-      if (supported && permission !== 'granted') {
-        const granted = await requestPermission();
-        if (!granted) {
-          return {
-            enabled: false,
-            message: isNative
-              ? 'Notification permission denied. Enable TrueSpend notifications in Android Settings.'
-              : 'Browser notification permission denied. Allow notifications in site settings.',
-          };
+    try {
+      if (isNative) {
+        await ensureAndroidChannels();
+        let perm = await LocalNotifications.checkPermissions();
+        if (perm.display !== 'granted') {
+          perm = await LocalNotifications.requestPermissions();
         }
-      } else if (!isNative && permission === 'granted' && !pushSubscribed) {
-        await connectWebPush();
-      }
-      await updatePreferences({
-        enabled: true,
-        timezone: preferences.timezone || getBrowserTimezone(),
-      });
-      return {
-        enabled: true,
-        message: isNative
-          ? 'Pulse notifications enabled with Android channels & 7-day schedule.'
-          : 'Pulse notifications enabled.',
-      };
-    }
-
-    await updatePreferences({ enabled: false });
-    if (!isNative && pushSubscribed) {
-      await disconnectWebPush();
-    }
-    return {
-      enabled: false,
-      message: 'Pulse notifications paused.',
-    };
-  }, [
-    connectWebPush,
-    disconnectWebPush,
-    isNative,
-    permission,
-    preferences.enabled,
-    preferences.timezone,
-    pushSubscribed,
-    requestPermission,
-    supported,
-    updatePreferences,
-  ]);
-
-  // ── 6. Inbox Item Actions (Persisted Cross-Device) ──────────────────────
-  const performItemAction = useCallback(
-    async (
-      notificationId: string,
-      action: 'mark_read' | 'mark_unread' | 'snooze' | 'unsnooze' | 'archive' | 'restore',
-      snoozePreset: SnoozePreset = 'tomorrow'
-    ) => {
-      if (!getApiAccessToken()) return false;
-
-      setItems((prev) =>
-        prev
-          .map((item) => {
-            if (item.id !== notificationId) return item;
-            if (action === 'mark_read')
-              return { ...item, status: 'read' as const, readAt: new Date().toISOString() };
-            if (action === 'mark_unread')
-              return { ...item, status: 'unread' as const, readAt: null };
-            if (action === 'snooze') return { ...item, status: 'snoozed' as const };
-            if (action === 'archive') return { ...item, status: 'archived' as const };
-            return { ...item, status: 'unread' as const, snoozedUntil: null };
-          })
-          .filter((item) => {
-            const tab = activeStatusRef.current;
-            if (tab === 'unread') return item.status === 'unread';
-            if (tab === 'snoozed') return item.status === 'snoozed';
-            if (tab === 'archived') return item.status === 'archived';
-            return item.status === 'unread' || item.status === 'read';
-          })
-      );
-
-      try {
-        await apiClient.patch(`/api/notifications/${encodeURIComponent(notificationId)}`, {
-          action,
-          snoozePreset,
+        if (perm.display !== 'granted') {
+          setPermissionState('denied');
+          setError('Notification permission denied. Allow TrueSpend alerts in Android Settings.');
+          return false;
+        }
+        setPermissionState('granted');
+        setIsSubscribed(true);
+        await updatePreferences({
+          enabled: true,
+          timezone: getBrowserTimeZone(),
         });
-        void fetchInbox({ status: activeStatusRef.current, pillar: activePillarRef.current });
         return true;
-      } catch {
+      }
+
+      if (!isSupported) {
+        setError('Web Push notifications are not supported by this browser.');
         return false;
       }
-    },
-    [fetchInbox]
-  );
 
-  const markRead = useCallback((id: string) => performItemAction(id, 'mark_read'), [performItemAction]);
-  const markUnread = useCallback(
-    (id: string) => performItemAction(id, 'mark_unread'),
-    [performItemAction]
-  );
-  const snoozeItem = useCallback(
-    (id: string, preset: SnoozePreset = 'tomorrow') => performItemAction(id, 'snooze', preset),
-    [performItemAction]
-  );
-  const unsnoozeItem = useCallback(
-    (id: string) => performItemAction(id, 'unsnooze'),
-    [performItemAction]
-  );
-  const archiveItem = useCallback(
-    (id: string) => performItemAction(id, 'archive'),
-    [performItemAction]
-  );
-  const restoreItem = useCallback(
-    (id: string) => performItemAction(id, 'restore'),
-    [performItemAction]
-  );
+      const permission = await Notification.requestPermission();
+      setPermissionState(permission as PermissionStateType);
 
-  const markAllRead = useCallback(async () => {
-    if (!getApiAccessToken()) return;
-    setItems((prev) =>
-      activeStatusRef.current === 'unread'
-        ? []
-        : prev.map((it) => (it.status === 'unread' ? { ...it, status: 'read' } : it))
-    );
-    setCounts((prev) => ({ ...prev, unread: 0, urgentUnread: 0 }));
+      if (permission !== 'granted') {
+        setError('Browser notification permission was blocked.');
+        return false;
+      }
+
+      const registration = await navigator.serviceWorker.register('/sw.js');
+      await navigator.serviceWorker.ready;
+
+      const keyData = await apiClient
+        .get<{ publicKey?: string }>('/api/notifications/vapid-public-key', token)
+        .catch(() => ({ publicKey: '' }));
+
+      if (keyData.publicKey) {
+        let subscription = await registration.pushManager.getSubscription();
+        if (!subscription) {
+          subscription = await registration.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey: urlBase64ToUint8Array(keyData.publicKey) as unknown as BufferSource,
+          });
+        }
+
+        await apiClient.post('/api/notifications/subscribe', { subscription }, token);
+        setIsSubscribed(true);
+      }
+
+      await updatePreferences({
+        enabled: true,
+        timezone: getBrowserTimeZone(),
+      });
+      return true;
+    } catch (err: any) {
+      setError(err?.message || 'Failed to enable notifications.');
+      return false;
+    } finally {
+      setLoading(false);
+    }
+  }, [token, isNative, isSupported, ensureAndroidChannels, updatePreferences]);
+
+  const unsubscribeFromPush = useCallback(async () => {
+    if (!token) return false;
+    setLoading(true);
+    setError(null);
 
     try {
-      await apiClient.post('/api/notifications/mark-all-read');
-      void fetchInbox({ status: activeStatusRef.current, pillar: activePillarRef.current });
-    } catch {
-      // Non-fatal
-    }
-  }, [fetchInbox]);
+      if (isNative) {
+        await purgeAllPendingAndroidLocalNotifications();
+        setLastNativeSyncCount(0);
+        setIsSubscribed(false);
+        await updatePreferences({ enabled: false });
+        return true;
+      }
 
-  const clearArchived = useCallback(async () => {
-    if (!getApiAccessToken()) return;
-    if (activeStatusRef.current === 'archived') setItems([]);
-    setCounts((prev) => ({ ...prev, archived: 0 }));
+      if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+        const reg = await navigator.serviceWorker.getRegistration('/sw.js');
+        if (reg) {
+          const sub = await reg.pushManager.getSubscription();
+          if (sub) {
+            await apiClient.post(
+              '/api/notifications/unsubscribe',
+              { endpoint: sub.endpoint },
+              token
+            );
+            await sub.unsubscribe();
+          }
+        }
+      }
+
+      setIsSubscribed(false);
+      await updatePreferences({ enabled: false });
+      return true;
+    } catch (err: any) {
+      setError(err?.message || 'Failed to turn off notifications.');
+      return false;
+    } finally {
+      setLoading(false);
+    }
+  }, [token, isNative, updatePreferences]);
+
+  const sendTestNotification = useCallback(async () => {
+    if (!token) return { ok: false, message: 'Sign in required' };
+    setIsSendingTest(true);
+    setError(null);
     try {
-      await apiClient.delete('/api/notifications/archived');
-      void fetchInbox({ status: activeStatusRef.current, pillar: activePillarRef.current });
-    } catch {
-      // Non-fatal
-    }
-  }, [fetchInbox]);
-
-  const evaluateNow = useCallback(async () => {
-    lastEvalStampRef.current = Date.now();
-    await fetchInbox({
-      status: activeStatusRef.current,
-      pillar: activePillarRef.current,
-      evaluate: true,
-    });
-  }, [fetchInbox]);
-
-  // ── 7. Single Verified Test Delivery (Web Push / Browser SW / Android) ──
-  const sendTestAlert = useCallback(async (): Promise<{
-    ok: boolean;
-    message: string;
-  }> => {
-    if (!getApiAccessToken()) {
-      return { ok: false, message: 'Sign in first to test notifications.' };
-    }
-
-    if (supported && permission !== 'granted') {
-      await requestPermission();
-    }
-
-    try {
-      const data = await apiClient.post<{
-        notification?: PulseNotificationItem;
-        pushSentCount?: number;
-      }>('/api/notifications/test');
-      const notif = data?.notification;
+      // Pick today's current slot preview so the test feels authentic and useful
+      const todayPreview = schedulePreview[0]?.items.find((item) => item.notification)?.notification;
+      const testTitle = todayPreview?.title || 'TrueSpend Daily Alerts Active';
+      const testBody =
+        todayPreview?.body ||
+        'Morning state, midday facts, and afternoon wrap-ups will rotate fresh every day.';
 
       if (isNative) {
         await ensureAndroidChannels();
-        const perm = await LocalNotifications.checkPermissions();
+        let perm = await LocalNotifications.checkPermissions();
+        if (perm.display !== 'granted') {
+          perm = await LocalNotifications.requestPermissions();
+        }
         if (perm.display === 'granted') {
           await LocalNotifications.schedule({
             notifications: [
               {
-                id: deterministicNotificationId(`test:${Date.now()}`),
-                title: notif?.title || 'TrueSpend Pulse Connected',
-                body:
-                  notif?.body ||
-                  'Your Android Pulse channels and 7-day cashflow schedule are working.',
-                channelId: resolveAndroidChannelId('briefings', 'win'),
-                schedule: { at: new Date(Date.now() + 800) },
-                extra: {
-                  actionTab: notif?.actionTab || 'overview',
-                  notificationId: notif?.id || null,
-                },
+                id: Math.floor(390000 + (Date.now() % 9000)),
+                title: testTitle,
+                body: testBody,
+                channelId: 'truespend_morning',
+                schedule: { at: new Date(Date.now() + 1500), allowWhileIdle: true },
+                smallIcon: 'ic_stat_truespend',
+                extra: { actionTab: todayPreview?.actionTab || 'overview' },
               },
             ],
           });
+          return { ok: true, message: 'Test notification scheduled on this phone (arrives in ~2s).' };
         }
-      } else if (
-        webNotificationSupported &&
-        window.Notification.permission === 'granted' &&
-        Number(data?.pushSentCount ?? 0) === 0
-      ) {
-        try {
-          const reg = await navigator.serviceWorker?.getRegistration('/sw.js');
-          if (reg) {
-            await reg.showNotification(notif?.title || 'TrueSpend Pulse Connected', {
-              body: notif?.body || 'Real-time Pulse alerts are active.',
-              icon: '/icon-192.png',
-              tag: 'truespend-pulse-test',
-              data: {
-                actionTab: notif?.actionTab || 'overview',
-                notificationId: notif?.id || null,
-                url: '/?tab=overview',
-              },
-            });
-          } else {
-            new window.Notification(notif?.title || 'TrueSpend Pulse Connected', {
-              body: notif?.body || 'Real-time Pulse alerts are active.',
-              icon: '/icon-192.png',
-            });
-          }
-        } catch {
-          // Non-fatal in restricted frames
-        }
+        return { ok: false, message: 'Android notification permission is blocked.' };
       }
 
-      await fetchInbox({ status: activeStatusRef.current, pillar: activePillarRef.current });
+      const data = await apiClient.post<{ pushSentCount?: number }>(
+        '/api/notifications/test',
+        {},
+        token
+      );
+
+      // Also display a local browser notification immediately if permission is granted and no server VAPID push was sent
+      if (
+        typeof window !== 'undefined' &&
+        'Notification' in window &&
+        Notification.permission === 'granted' &&
+        (data.pushSentCount ?? 0) === 0
+      ) {
+        const reg = await navigator.serviceWorker.getRegistration('/sw.js').catch(() => null);
+        if (reg && 'showNotification' in reg) {
+          await reg.showNotification(testTitle, {
+            body: testBody,
+            icon: '/icon-192.png',
+            badge: '/icon-192.png',
+            tag: 'truespend-test',
+            data: { actionTab: todayPreview?.actionTab || 'overview', url: '/?tab=overview' },
+          });
+        } else {
+          new Notification(testTitle, { body: testBody, icon: '/icon-192.png' });
+        }
+        return { ok: true, message: 'Test notification delivered to your browser.' };
+      }
 
       return {
         ok: true,
-        message: isNative
-          ? 'Test alert delivered to Android & added to your Pulse Inbox.'
-          : Number(data?.pushSentCount ?? 0) > 0
-          ? `Test Web Push delivered to ${data.pushSentCount} device(s) & added to Pulse Inbox.`
-          : 'Test alert added to your Pulse Inbox.',
+        message:
+          (data.pushSentCount ?? 0) > 0
+            ? `Test push delivered to ${data.pushSentCount} device(s).`
+            : 'Enable browser notifications above to receive live OS banners.',
       };
-    } catch {
-      return { ok: false, message: 'Could not send test alert right now.' };
+    } catch (err: any) {
+      const msg = err?.message || 'Could not send test notification.';
+      setError(msg);
+      return { ok: false, message: msg };
+    } finally {
+      setIsSendingTest(false);
     }
-  }, [
-    ensureAndroidChannels,
-    fetchInbox,
-    isNative,
-    permission,
-    requestPermission,
-    supported,
-    webNotificationSupported,
-  ]);
-
-  // ── 8. Tap Deep-Link Listeners (Android Capacitor + Web Service Worker) ─
-  useEffect(() => {
-    const navigateFromNotification = (
-      actionTab?: string | null,
-      notificationId?: string | null
-    ) => {
-      if (notificationId) {
-        void markRead(notificationId);
-      }
-      if (actionTab) {
-        window.dispatchEvent(new CustomEvent('truespend:setTab', { detail: actionTab }));
-      }
-    };
-
-    if (typeof window !== 'undefined') {
-      try {
-        const url = new URL(window.location.href);
-        const tabParam = url.searchParams.get('tab');
-        const notifIdParam = url.searchParams.get('notifId');
-        if (notifIdParam) {
-          navigateFromNotification(tabParam, notifIdParam);
-          url.searchParams.delete('notifId');
-          window.history.replaceState({}, '', url.pathname + (url.search ? url.search : ''));
-        }
-      } catch {
-        // Ignore invalid URL contexts
-      }
-    }
-
-    const handleSwMessage = (event: MessageEvent) => {
-      if (event.data?.type === 'TRUESPEND_NOTIFICATION_CLICK') {
-        navigateFromNotification(event.data.actionTab, event.data.notificationId);
-      }
-    };
-    if (!isNative && typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
-      navigator.serviceWorker.addEventListener('message', handleSwMessage);
-    }
-
-    let nativeHandle: { remove: () => Promise<void> } | null = null;
-    if (isNative) {
-      LocalNotifications.addListener('localNotificationActionPerformed', (event) => {
-        const extra = event.notification?.extra || {};
-        navigateFromNotification(extra.actionTab, extra.notificationId);
-      })
-        .then((handle) => {
-          nativeHandle = handle;
-        })
-        .catch(() => {});
-    }
-
-    return () => {
-      if (!isNative && typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
-        navigator.serviceWorker.removeEventListener('message', handleSwMessage);
-      }
-      if (nativeHandle) {
-        void nativeHandle.remove();
-      }
-    };
-  }, [isNative, markRead]);
-
-  const unreadCount = useMemo(() => counts.unread, [counts.unread]);
+  }, [token, isNative, ensureAndroidChannels, schedulePreview]);
 
   return {
-    supported,
     isNative,
-    webPushSupported,
-    permission,
-    pushSubscribed,
-    androidScheduledCount,
-
-    items,
-    counts,
-    unreadCount,
-    briefing,
-    activeStatusTab,
-    activePillar,
-    loadingInbox,
-    evaluating,
-
+    isSupported,
+    isSubscribed,
+    permissionState,
     preferences,
-    savingPreferences,
-
-    setStatusFilter,
-    setPillarFilter,
-    evaluateNow,
-    refreshInbox: () =>
-      fetchInbox({ status: activeStatusRef.current, pillar: activePillarRef.current }),
-    syncFinancialSnapshot,
-
-    markRead,
-    markUnread,
-    snoozeItem,
-    unsnoozeItem,
-    archiveItem,
-    restoreItem,
-    markAllRead,
-    clearArchived,
-
-    requestPermission,
-    toggleMasterEnabled,
+    schedulePreview,
+    loading,
+    isSendingTest,
+    error,
+    lastNativeSyncCount,
+    fetchPreferences,
     updatePreferences,
-    updateSmartRules,
-    connectWebPush,
-    disconnectWebPush,
-    sendTestAlert,
+    subscribeToPush,
+    unsubscribeFromPush,
+    sendTestNotification,
+    syncFinancialSnapshot,
   };
 }
 

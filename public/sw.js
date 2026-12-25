@@ -1,10 +1,9 @@
 /**
- * TrueSpend Pulse Service Worker (Web Push + Deep-Link Routing)
+ * TrueSpend Service Worker (Web Push + Deep-Link Routing)
  *
  * Responsibilities:
- * 1. Render rich TrueSpend Pulse Web Push notifications with category/priority metadata
- * 2. Deep-link notification taps directly into the active SPA tab via postMessage or URL params
- * 3. Keep the SW ready for foreground showNotification() calls
+ * 1. Render TrueSpend Morning / Midday / Afternoon rotating Web Push notifications
+ * 2. Deep-link notification taps directly into the active TrueSpend tab
  */
 
 self.addEventListener('install', function () {
@@ -19,15 +18,15 @@ self.addEventListener('push', function (event) {
   if (!event.data) return;
 
   let payload = {
-    title: 'TrueSpend Pulse',
+    title: 'TrueSpend',
     body: '',
     icon: '/icon-192.png',
     url: '/',
     actionTab: 'overview',
-    notificationId: null,
+    slot: null,
     pillar: 'system',
     priority: 'info',
-    tag: 'truespend-pulse',
+    tag: 'truespend-daily',
   };
 
   try {
@@ -41,19 +40,19 @@ self.addEventListener('push', function (event) {
     body: payload.body || '',
     icon: payload.icon || '/icon-192.png',
     badge: '/icon-192.png',
-    tag: payload.tag || 'truespend-pulse',
+    tag: payload.tag || 'truespend-daily',
     renotify: payload.priority === 'urgent',
     requireInteraction: payload.priority === 'urgent',
     data: {
       url: payload.url || '/',
       actionTab: payload.actionTab || 'overview',
-      notificationId: payload.notificationId || null,
+      slot: payload.slot || null,
       pillar: payload.pillar || 'system',
       priority: payload.priority || 'info',
     },
   };
 
-  event.waitUntil(self.registration.showNotification(payload.title || 'TrueSpend Pulse', options));
+  event.waitUntil(self.registration.showNotification(payload.title || 'TrueSpend', options));
 });
 
 self.addEventListener('notificationclick', function (event) {
@@ -61,11 +60,10 @@ self.addEventListener('notificationclick', function (event) {
 
   const data = event.notification.data || {};
   const actionTab = typeof data.actionTab === 'string' && data.actionTab ? data.actionTab : 'overview';
-  const notificationId = typeof data.notificationId === 'string' ? data.notificationId : null;
   const fallbackUrl =
     typeof data.url === 'string' && data.url.startsWith('/')
       ? data.url
-      : `/?tab=${encodeURIComponent(actionTab)}${notificationId ? `&notifId=${encodeURIComponent(notificationId)}` : ''}`;
+      : `/?tab=${encodeURIComponent(actionTab)}`;
 
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(function (clientList) {
@@ -74,7 +72,6 @@ self.addEventListener('notificationclick', function (event) {
           client.postMessage({
             type: 'TRUESPEND_NOTIFICATION_CLICK',
             actionTab,
-            notificationId,
           });
           return client.focus();
         }

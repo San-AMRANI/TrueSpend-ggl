@@ -6,7 +6,6 @@ import {
   notificationDeliveries,
   notificationPreferences,
   pushSubscriptions,
-  userNotifications,
 } from '../../src/db/schema.js';
 import {
   DEFAULT_PULSE_PREFERENCES,
@@ -18,8 +17,6 @@ import {
   type NotificationPillar,
   type NotificationPriority,
   type NotificationSmartRules,
-  type NotificationSource,
-  type PulseNotificationItem,
   type PulsePreferences,
 } from '../../src/features/notifications/domain/notificationEngine.js';
 
@@ -71,11 +68,14 @@ export interface PushNotificationPayload {
   tag?: string;
   actionTab?: NotificationActionTab;
   actionLabel?: string;
-  notificationId?: string;
+  topicKey?: string;
+  slot?: string;
   pillar?: NotificationPillar;
   priority?: NotificationPriority;
   metricLabel?: string | null;
+  /** Retained for backward compatibility with callers; no inbox storage is used. */
   recordInInbox?: boolean;
+  notificationId?: string;
 }
 
 export interface HydratedNotificationPreferences extends PulsePreferences {
@@ -128,16 +128,20 @@ export class PushService {
     if (isValidDeliveryMode(payload.deliveryMode)) {
       safe.deliveryMode = payload.deliveryMode;
     }
+
     if (payload.smartRules && typeof payload.smartRules === 'object') {
       const normalized = normalizeSmartRules(payload.smartRules);
       safe.smartRulesJson = JSON.stringify(normalized);
-      // Keep legacy columns synchronized so SQL exports and older callers remain consistent
-      safe.dailyInsightEnabled = normalized.pillars.briefings;
-      safe.budgetWarningEnabled = normalized.pillars.guardrails;
-      safe.forecastWarningEnabled = normalized.pillars.guardrails;
-      safe.debtReminderEnabled = normalized.pillars.commitments;
-      safe.anomalyEnabled = normalized.pillars.guardrails;
-      safe.goalEnabled = normalized.pillars.wealth;
+      // Keep legacy DB columns aligned with the 3-slot configuration
+      safe.deliveryTime = normalized.slots.morning.time;
+      safe.eveningWrapEnabled = normalized.slots.afternoon.enabled;
+      safe.eveningWrapTime = normalized.slots.afternoon.time;
+      safe.dailyInsightEnabled = normalized.slots.morning.enabled;
+      safe.budgetWarningEnabled = normalized.topics.budgets;
+      safe.forecastWarningEnabled = normalized.topics.spendingState;
+      safe.debtReminderEnabled = normalized.topics.billsAndDebts;
+      safe.anomalyEnabled = normalized.topics.budgets;
+      safe.goalEnabled = normalized.topics.wealthAndGoals;
     }
 
     return safe;
@@ -148,14 +152,12 @@ export class PushService {
     row?: typeof notificationPreferences.$inferSelect | null
   ): HydratedNotificationPreferences {
     if (!row) {
+      const defaultRules = normalizeSmartRules(DEFAULT_PULSE_PREFERENCES.smartRules);
       return {
         userId,
         ...DEFAULT_PULSE_PREFERENCES,
-        smartRules: {
-          ...DEFAULT_PULSE_PREFERENCES.smartRules,
-          pillars: { ...DEFAULT_PULSE_PREFERENCES.smartRules.pillars },
-        },
-        smartRulesJson: JSON.stringify(DEFAULT_PULSE_PREFERENCES.smartRules),
+        smartRules: defaultRules,
+        smartRulesJson: JSON.stringify(defaultRules),
       };
     }
 
@@ -165,6 +167,9 @@ export class PushService {
       forecastWarningEnabled: row.forecastWarningEnabled,
       debtReminderEnabled: row.debtReminderEnabled,
       goalEnabled: row.goalEnabled,
+      deliveryTime: row.deliveryTime,
+      eveningWrapEnabled: row.eveningWrapEnabled,
+      eveningWrapTime: row.eveningWrapTime,
     });
 
     const deliveryMode: NotificationDeliveryMode = isValidDeliveryMode(row.deliveryMode)
@@ -176,20 +181,20 @@ export class PushService {
       userId: row.userId,
       enabled: Boolean(row.enabled),
       deliveryMode,
-      deliveryTime: isValidTimeString(row.deliveryTime) ? row.deliveryTime : '09:00',
-      eveningWrapEnabled: Boolean(row.eveningWrapEnabled),
-      eveningWrapTime: isValidTimeString(row.eveningWrapTime) ? row.eveningWrapTime : '20:30',
+      deliveryTime: smartRules.slots.morning.time,
+      eveningWrapEnabled: smartRules.slots.afternoon.enabled,
+      eveningWrapTime: smartRules.slots.afternoon.time,
       timezone: isValidTimeZone(row.timezone) ? row.timezone : 'Africa/Casablanca',
       quietHoursStart: isValidTimeString(row.quietHoursStart) ? row.quietHoursStart : '22:00',
       quietHoursEnd: isValidTimeString(row.quietHoursEnd) ? row.quietHoursEnd : '07:00',
       smartRules,
       smartRulesJson: JSON.stringify(smartRules),
-      dailyInsightEnabled: Boolean(row.dailyInsightEnabled),
-      budgetWarningEnabled: Boolean(row.budgetWarningEnabled),
-      forecastWarningEnabled: Boolean(row.forecastWarningEnabled),
-      debtReminderEnabled: Boolean(row.debtReminderEnabled),
-      anomalyEnabled: Boolean(row.anomalyEnabled),
-      goalEnabled: Boolean(row.goalEnabled),
+      dailyInsightEnabled: smartRules.slots.morning.enabled,
+      budgetWarningEnabled: smartRules.topics.budgets,
+      forecastWarningEnabled: smartRules.topics.spendingState,
+      debtReminderEnabled: smartRules.topics.billsAndDebts,
+      anomalyEnabled: smartRules.topics.budgets,
+      goalEnabled: smartRules.topics.wealthAndGoals,
     };
   }
 
@@ -296,6 +301,38 @@ export class PushService {
       return existing;
     }
 
+    // If caller updated top-level deliveryTime / eveningWrap fields without passing smartRules,
+    // keep smartRulesJson synchronized so hydrated preferences reflect the update accurately.
+    if (
+      !safeUpdate.smartRulesJson &&
+      (safeUpdate.deliveryTime !== undefined ||
+        safeUpdate.eveningWrapTime !== undefined ||
+        safeUpdate.eveningWrapEnabled !== undefined ||
+        safeUpdate.dailyInsightEnabled !== undefined)
+    ) {
+      const mergedRules = normalizeSmartRules({
+        ...existing.smartRules,
+        slots: {
+          morning: {
+            enabled:
+              safeUpdate.dailyInsightEnabled !== undefined
+                ? safeUpdate.dailyInsightEnabled
+                : existing.smartRules.slots.morning.enabled,
+            time: safeUpdate.deliveryTime ?? existing.smartRules.slots.morning.time,
+          },
+          midday: existing.smartRules.slots.midday,
+          afternoon: {
+            enabled:
+              safeUpdate.eveningWrapEnabled !== undefined
+                ? safeUpdate.eveningWrapEnabled
+                : existing.smartRules.slots.afternoon.enabled,
+            time: safeUpdate.eveningWrapTime ?? existing.smartRules.slots.afternoon.time,
+          },
+        },
+      });
+      safeUpdate.smartRulesJson = JSON.stringify(mergedRules);
+    }
+
     const [updated] = await db
       .update(notificationPreferences)
       .set(safeUpdate)
@@ -307,80 +344,9 @@ export class PushService {
     return hydrated;
   }
 
-  private async recordToInbox(
-    userId: string,
-    input: {
-      dedupeKey: string;
-      pillar: NotificationPillar;
-      priority: NotificationPriority;
-      title: string;
-      body: string;
-      metricLabel?: string | null;
-      actionTab: NotificationActionTab;
-      actionLabel: string;
-      source: NotificationSource;
-    }
-  ): Promise<PulseNotificationItem> {
-    const now = new Date();
-    const [inserted] = await db
-      .insert(userNotifications)
-      .values({
-        userId,
-        dedupeKey: input.dedupeKey,
-        pillar: input.pillar,
-        priority: input.priority,
-        title: input.title.slice(0, 140),
-        body: input.body.slice(0, 500),
-        metricLabel: input.metricLabel ? input.metricLabel.slice(0, 64) : null,
-        actionTab: input.actionTab,
-        actionLabel: input.actionLabel.slice(0, 48),
-        status: 'unread',
-        source: input.source,
-        occurredAt: now,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .onConflictDoUpdate({
-        target: [userNotifications.userId, userNotifications.dedupeKey],
-        set: {
-          title: input.title.slice(0, 140),
-          body: input.body.slice(0, 500),
-          metricLabel: input.metricLabel ? input.metricLabel.slice(0, 64) : null,
-          status: 'unread',
-          readAt: null,
-          snoozedUntil: null,
-          occurredAt: now,
-          updatedAt: now,
-        },
-      })
-      .returning();
-
-    const toIso = (val: Date | string | null | undefined) =>
-      val instanceof Date ? val.toISOString() : val ? String(val) : null;
-
-    return {
-      id: inserted.id,
-      dedupeKey: inserted.dedupeKey,
-      pillar: inserted.pillar as NotificationPillar,
-      priority: inserted.priority as NotificationPriority,
-      title: inserted.title,
-      body: inserted.body,
-      metricLabel: inserted.metricLabel ?? null,
-      actionTab: inserted.actionTab as NotificationActionTab,
-      actionLabel: inserted.actionLabel,
-      status: inserted.status as PulseNotificationItem['status'],
-      snoozedUntil: toIso(inserted.snoozedUntil),
-      source: inserted.source as NotificationSource,
-      occurredAt: toIso(inserted.occurredAt) || now.toISOString(),
-      readAt: toIso(inserted.readAt),
-      createdAt: toIso(inserted.createdAt) || now.toISOString(),
-      updatedAt: toIso(inserted.updatedAt) || now.toISOString(),
-    };
-  }
-
   /**
    * Sends a Web Push notification to all subscribed devices for `userId` with idempotent delivery logging.
-   * Also persists automation/system alerts into `user_notifications` so they show up in the cross-device Pulse Inbox.
+   * Pure OS notification delivery — no in-app inbox / read-unread records are created.
    */
   async sendNotification(
     userId: string,
@@ -388,28 +354,7 @@ export class PushService {
     scheduledFor: string,
     payload: PushNotificationPayload
   ): Promise<boolean> {
-    // 1. Persist into cross-device inbox when triggered by automation/closeout/rules
-    let recordedNotificationId = payload.notificationId;
-    if (payload.recordInInbox !== false && !recordedNotificationId) {
-      try {
-        const recorded = await this.recordToInbox(userId, {
-          dedupeKey: `push:${type}:${scheduledFor}`,
-          pillar: payload.pillar ?? 'system',
-          priority: payload.priority ?? 'info',
-          title: payload.title,
-          body: payload.body,
-          metricLabel: payload.metricLabel ?? null,
-          actionTab: payload.actionTab ?? 'overview',
-          actionLabel: payload.actionLabel ?? 'Open',
-          source: 'automation',
-        });
-        recordedNotificationId = recorded.id;
-      } catch (inboxErr) {
-        console.warn('[PushService] Could not mirror push alert to inbox:', inboxErr);
-      }
-    }
-
-    // 2. Check idempotent delivery log
+    // 1. Check idempotent delivery log
     const existingDelivery = await db
       .select()
       .from(notificationDeliveries)
@@ -426,7 +371,7 @@ export class PushService {
       return false;
     }
 
-    // 3. Deliver Web Push to subscribed endpoints (when VAPID keys are configured)
+    // 2. Deliver Web Push to subscribed endpoints (when VAPID keys are configured)
     const subs = await db
       .select()
       .from(pushSubscriptions)
@@ -437,9 +382,7 @@ export class PushService {
     }
 
     const actionTab = payload.actionTab ?? 'overview';
-    const deepLinkUrl =
-      payload.url ||
-      `/?tab=${encodeURIComponent(actionTab)}${recordedNotificationId ? `&notifId=${encodeURIComponent(recordedNotificationId)}` : ''}`;
+    const deepLinkUrl = payload.url || `/?tab=${encodeURIComponent(actionTab)}`;
 
     const pushPayload = JSON.stringify({
       title: payload.title,
@@ -447,7 +390,7 @@ export class PushService {
       icon: payload.icon || '/icon-192.png',
       url: deepLinkUrl,
       actionTab,
-      notificationId: recordedNotificationId || null,
+      slot: payload.slot || null,
       pillar: payload.pillar ?? 'system',
       priority: payload.priority ?? 'info',
       tag: payload.tag || `truespend-${type}`,
@@ -482,7 +425,12 @@ export class PushService {
           type,
           scheduledFor,
           status: 'sent',
-          metadata: JSON.stringify({ title: payload.title, sentCount }),
+          metadata: JSON.stringify({
+            title: payload.title,
+            topicKey: payload.topicKey || null,
+            slot: payload.slot || null,
+            sentCount,
+          }),
         })
         .onConflictDoNothing();
       return true;
@@ -491,25 +439,12 @@ export class PushService {
     return false;
   }
 
-  /** Creates a test Pulse alert in the inbox and delivers a live Web Push if subscribed. */
+  /** Sends a live direct Web Push test notification without writing to any in-app inbox. */
   async sendTestNotification(userId: string) {
-    const stamp = new Date().toISOString();
     const token = crypto.randomBytes(4).toString('hex');
-    const title = 'TrueSpend Pulse Connected';
+    const title = 'TrueSpend Daily Alerts Active';
     const body =
-      'Your real-time cashflow guardrails, upcoming bill alerts, and calm daily briefings are active across devices.';
-
-    const notification = await this.recordToInbox(userId, {
-      dedupeKey: `test:pulse:${stamp.slice(0, 16)}:${token}`,
-      pillar: 'system',
-      priority: 'win',
-      title,
-      body,
-      metricLabel: 'Verified',
-      actionTab: 'overview',
-      actionLabel: 'Open Overview',
-      source: 'test',
-    });
+      'Morning state, midday facts, and afternoon wrap-ups will rotate fresh every day with zero repeats.';
 
     const subs = await db
       .select()
@@ -522,9 +457,8 @@ export class PushService {
         title,
         body,
         icon: '/icon-192.png',
-        url: `/?tab=overview&notifId=${encodeURIComponent(notification.id)}`,
+        url: '/?tab=overview',
         actionTab: 'overview',
-        notificationId: notification.id,
         pillar: 'system',
         priority: 'win',
         tag: `truespend-test-${token}`,
@@ -546,7 +480,8 @@ export class PushService {
     }
 
     return {
-      notification,
+      title,
+      body,
       pushSentCount,
       subscribedDeviceCount: subs.length,
     };

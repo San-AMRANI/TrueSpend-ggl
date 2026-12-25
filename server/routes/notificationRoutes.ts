@@ -11,16 +11,10 @@ router.get('/vapid-public-key', notificationController.getPublicKey);
 router.post('/subscribe', requireAuth, notificationController.subscribe);
 router.post('/unsubscribe', requireAuth, notificationController.unsubscribe);
 
-// Authenticated Pulse preferences
+// Authenticated Daily Notification Slot preferences & schedule preview
 router.get('/preferences', requireAuth, notificationController.getPreferences);
 router.put('/preferences', requireAuth, notificationController.updatePreferences);
-
-// Authenticated Cross-Device Pulse Inbox
-router.get('/inbox', requireAuth, notificationController.getInbox);
-router.post('/evaluate', requireAuth, notificationController.evaluateInbox);
-router.post('/mark-all-read', requireAuth, notificationController.markAllRead);
-router.delete('/archived', requireAuth, notificationController.clearArchived);
+router.get('/preview', requireAuth, notificationController.getSchedulePreview);
 router.post('/test', requireAuth, notificationController.sendTest);
-router.patch('/:id', requireAuth, notificationController.updateItem);
 
 export default router;

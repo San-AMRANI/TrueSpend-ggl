@@ -45,7 +45,6 @@ export const AppShell: React.FC<AppShellProps> = ({ appIconSrc }) => {
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [isThemeMenuOpen, setIsThemeMenuOpen] = useState(false);
   const [isQuickMenuOpen, setIsQuickMenuOpen] = useState(false);
-  const [unreadNotifCount, setUnreadNotifCount] = useState(0);
   const [pendingReviewCount, setPendingReviewCount] = useState(0);
   const [outboxCount, setOutboxCount] = useState(() => {
     try {
@@ -98,10 +97,6 @@ export const AppShell: React.FC<AppShellProps> = ({ appIconSrc }) => {
   useEffect(() => {
     const cleanup = initGoogleAuth();
     const handleOpen = () => setIsSidebarOpen(true);
-    const handleUnreadCount = (e: Event) => {
-      const detail = (e as CustomEvent).detail;
-      if (typeof detail === 'number') setUnreadNotifCount(detail);
-    };
     const handlePendingReviewCount = (e: Event) => {
       const detail = (e as CustomEvent).detail;
       if (typeof detail === 'number') setPendingReviewCount(detail);
@@ -131,7 +126,6 @@ export const AppShell: React.FC<AppShellProps> = ({ appIconSrc }) => {
     };
 
     window.addEventListener('truespend:openSidebar', handleOpen);
-    window.addEventListener('truespend:unreadNotificationsCount', handleUnreadCount);
     window.addEventListener('truespend:pendingReviewCount', handlePendingReviewCount);
     window.addEventListener('truespend:outbox-updated', handleOutboxUpdated);
     document.addEventListener('mousedown', handleClickOutside);
@@ -139,7 +133,6 @@ export const AppShell: React.FC<AppShellProps> = ({ appIconSrc }) => {
     return () => {
       if (cleanup) cleanup();
       window.removeEventListener('truespend:openSidebar', handleOpen);
-      window.removeEventListener('truespend:unreadNotificationsCount', handleUnreadCount);
       window.removeEventListener('truespend:pendingReviewCount', handlePendingReviewCount);
       window.removeEventListener('truespend:outbox-updated', handleOutboxUpdated);
       document.removeEventListener('mousedown', handleClickOutside);
@@ -250,7 +243,6 @@ export const AppShell: React.FC<AppShellProps> = ({ appIconSrc }) => {
               resolvedTheme={resolvedTheme}
               activePreset={activePreset}
               outboxCount={outboxCount}
-              unreadNotifCount={unreadNotifCount}
               pendingReviewCount={pendingReviewCount}
               onTogglePrivacy={togglePrivacyMode}
               onSwitchExperienceTier={switchExperienceTier}
