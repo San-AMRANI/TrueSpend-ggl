@@ -33,6 +33,12 @@ import { SettingsNotificationsSection } from './settings/SettingsNotificationsSe
 import { SettingsSecuritySection } from './settings/SettingsSecuritySection';
 import { SettingsDataMobileSection } from './settings/SettingsDataMobileSection';
 import { FinancialMemoryAndRulesPanel } from './FinancialMemoryAndRulesPanel';
+import {
+  DEFAULT_MEDICAL_INSURANCE_PROFILE,
+  getInsurerDisplayName,
+  sanitizeMedicalInsuranceProfile,
+  type MedicalInsuranceProfile,
+} from '../../lib/medicalInsurance';
 import type { UseNotificationsReturn } from '../../hooks/useNotifications';
 import type {
   Wallet,
@@ -199,6 +205,41 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   const showToast = (msg: string) => {
     setToastMsg(msg);
     setTimeout(() => setToastMsg(null), 3500);
+  };
+
+  const [medicalProfile, setMedicalProfile] = useState<MedicalInsuranceProfile>(() =>
+    sanitizeMedicalInsuranceProfile(userSettings?.medicalInsurance || DEFAULT_MEDICAL_INSURANCE_PROFILE)
+  );
+  const [savingMedicalProfile, setSavingMedicalProfile] = useState(false);
+
+  useEffect(() => {
+    if (userSettings?.medicalInsurance) {
+      setMedicalProfile(sanitizeMedicalInsuranceProfile(userSettings.medicalInsurance));
+    }
+  }, [userSettings?.medicalInsurance]);
+
+  useEffect(() => {
+    const onInsuranceChanged = (e: Event) => {
+      const next = (e as CustomEvent<MedicalInsuranceProfile>).detail;
+      if (next) setMedicalProfile(sanitizeMedicalInsuranceProfile(next));
+    };
+    window.addEventListener('medical-insurance:changed', onInsuranceChanged);
+    return () => window.removeEventListener('medical-insurance:changed', onInsuranceChanged);
+  }, []);
+
+  const handleSaveMedicalInsurance = async (next: MedicalInsuranceProfile) => {
+    const clean = sanitizeMedicalInsuranceProfile(next);
+    setMedicalProfile(clean);
+    window.dispatchEvent(new CustomEvent('medical-insurance:changed', { detail: clean }));
+    setSavingMedicalProfile(true);
+    try {
+      await handleSaveSettings({ medicalInsurance: clean }, false);
+      showToast(`Medical plan updated to ${getInsurerDisplayName(clean)}.`);
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to save medical insurance plan.');
+    } finally {
+      setSavingMedicalProfile(false);
+    }
   };
 
   useEffect(() => {
@@ -855,6 +896,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   setActiveTab={setActiveTab}
                   onDataChange={onDataChange}
                   onOpenVoiceSettings={() => jumpToSection('notifications')}
+                  medicalInsurance={medicalProfile}
+                  savingMedicalInsurance={savingMedicalProfile}
+                  onSaveMedicalInsurance={handleSaveMedicalInsurance}
                 />
               )}
 

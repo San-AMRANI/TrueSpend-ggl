@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Input } from './ui/Input';
 import {
   MEDICAL_CARE_TYPE_OPTIONS,
@@ -6,15 +6,26 @@ import {
   MOROCCAN_INSURANCE_PRESET_LIST,
   computeMedicalCapUsage,
   estimateMedicalReimbursement,
+  formatOpticalWindowLabel,
   getInsurerDisplayName,
+  resolveEffectiveMedicalPlan,
   type MedicalCareType,
   type MedicalInsurancePlanId,
   type MedicalInsuranceProfile,
   type MedicalMedicineTier,
   type MedicalSettlementMode,
 } from '../lib/medicalInsurance';
+import { MedicalPlanConfigModal } from './MedicalPlanConfigModal';
 import type { Transaction } from '../types';
-import { AlertTriangle, CalendarClock, ChevronDown, ChevronUp, RotateCcw, ShieldCheck } from 'lucide-react';
+import {
+  AlertTriangle,
+  CalendarClock,
+  ChevronDown,
+  ChevronUp,
+  RotateCcw,
+  ShieldCheck,
+  SlidersHorizontal,
+} from 'lucide-react';
 
 interface MedicalClaimSectionProps {
   amountPaid: number;
@@ -57,6 +68,7 @@ export function MedicalClaimSection({
 }: MedicalClaimSectionProps) {
   const [showPlanPicker, setShowPlanPicker] = useState(!hasSavedPlan);
   const [showCustomRates, setShowCustomRates] = useState(false);
+  const [configModalOpen, setConfigModalOpen] = useState(false);
 
   const [customInsurerInput, setCustomInsurerInput] = useState(profile.insurerName || '');
   const [customRateInput, setCustomRateInput] = useState(
@@ -65,12 +77,35 @@ export function MedicalClaimSection({
   const [customOpticalInput, setCustomOpticalInput] = useState(
     profile.customOpticalForfaitMad != null ? String(profile.customOpticalForfaitMad) : ''
   );
+  const [customOpticalWindowInput, setCustomOpticalWindowInput] = useState(
+    profile.customOpticalWindowMonths != null ? String(profile.customOpticalWindowMonths) : ''
+  );
   const [customDentalInput, setCustomDentalInput] = useState(
     profile.customDentalAnnualCapMad != null ? String(profile.customDentalAnnualCapMad) : ''
   );
+  const [customFilingDaysInput, setCustomFilingDaysInput] = useState(
+    profile.customFilingDeadlineDays != null ? String(profile.customFilingDeadlineDays) : ''
+  );
 
-  const activePreset =
-    MOROCCAN_INSURANCE_PRESETS[profile.planId] || MOROCCAN_INSURANCE_PRESETS.amo_mutuelle_standard;
+  useEffect(() => {
+    setCustomInsurerInput(profile.insurerName || '');
+    setCustomRateInput(profile.customCoveragePct != null ? String(profile.customCoveragePct) : '');
+    setCustomOpticalInput(
+      profile.customOpticalForfaitMad != null ? String(profile.customOpticalForfaitMad) : ''
+    );
+    setCustomOpticalWindowInput(
+      profile.customOpticalWindowMonths != null ? String(profile.customOpticalWindowMonths) : ''
+    );
+    setCustomDentalInput(
+      profile.customDentalAnnualCapMad != null ? String(profile.customDentalAnnualCapMad) : ''
+    );
+    setCustomFilingDaysInput(
+      profile.customFilingDeadlineDays != null ? String(profile.customFilingDeadlineDays) : ''
+    );
+  }, [profile]);
+
+  const effectivePlan = useMemo(() => resolveEffectiveMedicalPlan(profile), [profile]);
+  const activePreset = effectivePlan.preset;
   const insurerName = getInsurerDisplayName(profile);
 
   const capUsage = useMemo(
@@ -91,7 +126,7 @@ export function MedicalClaimSection({
         profile,
         settlementMode,
         medicineTier,
-        opticalUsedInWindowMad: capUsage.opticalUsed24MoMad,
+        opticalUsedInWindowMad: capUsage.opticalUsedInWindowMad,
         dentalUsedInYearMad: capUsage.dentalUsedYearMad,
         transactionDate,
       }),
@@ -101,7 +136,7 @@ export function MedicalClaimSection({
       profile,
       settlementMode,
       medicineTier,
-      capUsage.opticalUsed24MoMad,
+      capUsage.opticalUsedInWindowMad,
       capUsage.dentalUsedYearMad,
       transactionDate,
     ]
@@ -130,12 +165,13 @@ export function MedicalClaimSection({
       insurerName: undefined,
       customCoveragePct: null,
       customOpticalForfaitMad: null,
+      customOpticalWindowMonths: null,
       customDentalAnnualCapMad: null,
+      customMaternityForfaitMad: null,
+      customAnnualGlobalCapMad: null,
+      customFilingDeadlineDays: null,
+      customCareRates: null,
     };
-    setCustomInsurerInput('');
-    setCustomRateInput('');
-    setCustomOpticalInput('');
-    setCustomDentalInput('');
     onChangeReimbursementOverride(null);
     await onChangeProfile(next);
     setShowPlanPicker(false);
@@ -143,11 +179,16 @@ export function MedicalClaimSection({
 
   const handleSaveCustomOverrides = async () => {
     const next: MedicalInsuranceProfile = {
+      ...profile,
       planId: profile.planId,
       insurerName: customInsurerInput.trim() || undefined,
       customCoveragePct: customRateInput.trim() !== '' ? Number(customRateInput) : null,
       customOpticalForfaitMad: customOpticalInput.trim() !== '' ? Number(customOpticalInput) : null,
+      customOpticalWindowMonths:
+        customOpticalWindowInput.trim() !== '' ? Number(customOpticalWindowInput) : null,
       customDentalAnnualCapMad: customDentalInput.trim() !== '' ? Number(customDentalInput) : null,
+      customFilingDeadlineDays:
+        customFilingDaysInput.trim() !== '' ? Number(customFilingDaysInput) : null,
     };
     onChangeReimbursementOverride(null);
     await onChangeProfile(next);
@@ -171,20 +212,34 @@ export function MedicalClaimSection({
             <span className="text-xs text-gray-600 dark:text-gray-400 block truncate">
               {activePreset.shortLabel}
               {profile.insurerName ? ` · ${profile.insurerName}` : ''}
-              {profile.customCoveragePct != null ? ` · ${profile.customCoveragePct}% custom` : ''}
+              {profile.planId !== 'none'
+                ? ` · Optical ${effectivePlan.opticalForfaitMad.toLocaleString()} MAD / ${formatOpticalWindowLabel(effectivePlan.opticalWindowMonths)}`
+                : ''}
             </span>
           </div>
         </div>
-        <button
-          type="button"
-          disabled={disabled || savingProfile}
-          data-testid="medical-change-plan-btn"
-          onClick={() => setShowPlanPicker((v) => !v)}
-          className="inline-flex items-center gap-1 text-xs font-semibold text-rose-700 dark:text-rose-300 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          {showPlanPicker ? 'Hide plans' : 'Change plan'}
-          {showPlanPicker ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-        </button>
+        <div className="flex items-center gap-2.5 shrink-0">
+          <button
+            type="button"
+            disabled={disabled || savingProfile}
+            data-testid="medical-open-full-config-btn"
+            onClick={() => setConfigModalOpen(true)}
+            className="inline-flex items-center gap-1 text-xs font-semibold text-gray-700 dark:text-gray-300 hover:text-rose-700 dark:hover:text-rose-300 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" />
+            Configure plan
+          </button>
+          <button
+            type="button"
+            disabled={disabled || savingProfile}
+            data-testid="medical-change-plan-btn"
+            onClick={() => setShowPlanPicker((v) => !v)}
+            className="inline-flex items-center gap-1 text-xs font-semibold text-rose-700 dark:text-rose-300 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            {showPlanPicker ? 'Hide plans' : 'Switch preset'}
+            {showPlanPicker ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+          </button>
+        </div>
       </div>
 
       {/* Simple 1-Tap Moroccan Insurance Plan Selector */}
@@ -229,17 +284,25 @@ export function MedicalClaimSection({
           </div>
 
           {profile.planId !== 'none' && (
-            <div className="pt-1">
+            <div className="pt-1 flex flex-wrap items-center justify-between gap-2">
               <button
                 type="button"
                 disabled={disabled}
                 onClick={() => setShowCustomRates((v) => !v)}
                 className="text-[11px] font-medium text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-200 underline cursor-pointer"
               >
-                {showCustomRates ? 'Hide optional customization' : 'Optional: set insurer name or custom caps'}
+                {showCustomRates ? 'Hide quick overrides' : 'Quick edit: insurer name, optical cap & renewal months'}
+              </button>
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={() => setConfigModalOpen(true)}
+                className="text-[11px] font-semibold text-rose-700 dark:text-rose-300 hover:underline cursor-pointer"
+              >
+                Open full Tableau des garanties →
               </button>
               {showCustomRates && (
-                <div className="mt-2 grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2 border-t border-rose-200/50 dark:border-rose-900/40">
+                <div className="w-full mt-2 grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2 border-t border-rose-200/50 dark:border-rose-900/40">
                   <div className="space-y-1">
                     <label className="text-[11px] font-medium text-gray-600 dark:text-gray-400">
                       Insurer / Mutuelle Name
@@ -248,7 +311,7 @@ export function MedicalClaimSection({
                       disabled={disabled}
                       value={customInsurerInput}
                       onChange={(e) => setCustomInsurerInput(e.target.value)}
-                      placeholder="e.g. AXA, Wafa, Sanlam, CMIM"
+                      placeholder={activePreset.insurerDefaultName}
                       className="h-8 text-xs"
                     />
                   </div>
@@ -269,7 +332,7 @@ export function MedicalClaimSection({
                   </div>
                   <div className="space-y-1">
                     <label className="text-[11px] font-medium text-gray-600 dark:text-gray-400">
-                      Optical 24-Mo Forfait (MAD)
+                      Optical Forfait Cap (MAD)
                     </label>
                     <Input
                       type="number"
@@ -283,6 +346,39 @@ export function MedicalClaimSection({
                   </div>
                   <div className="space-y-1">
                     <label className="text-[11px] font-medium text-gray-600 dark:text-gray-400">
+                      Optical Renewal (Months)
+                    </label>
+                    <div className="flex items-center gap-1">
+                      <Input
+                        type="number"
+                        min="1"
+                        max="60"
+                        disabled={disabled}
+                        value={customOpticalWindowInput}
+                        onChange={(e) => setCustomOpticalWindowInput(e.target.value)}
+                        placeholder={`${activePreset.opticalWindowMonths} mo`}
+                        className="h-8 text-xs font-mono tabular-nums flex-1"
+                      />
+                      <button
+                        type="button"
+                        disabled={disabled}
+                        onClick={() => setCustomOpticalWindowInput('12')}
+                        className="h-8 px-2 rounded-md border border-gray-200 dark:border-gray-700 text-[11px] font-medium text-gray-700 dark:text-gray-300 hover:border-rose-400 cursor-pointer"
+                      >
+                        12m
+                      </button>
+                      <button
+                        type="button"
+                        disabled={disabled}
+                        onClick={() => setCustomOpticalWindowInput('24')}
+                        className="h-8 px-2 rounded-md border border-gray-200 dark:border-gray-700 text-[11px] font-medium text-gray-700 dark:text-gray-300 hover:border-rose-400 cursor-pointer"
+                      >
+                        24m
+                      </button>
+                    </div>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-gray-600 dark:text-gray-400">
                       Dental Annual Cap (MAD)
                     </label>
                     <Input
@@ -292,6 +388,21 @@ export function MedicalClaimSection({
                       value={customDentalInput}
                       onChange={(e) => setCustomDentalInput(e.target.value)}
                       placeholder={activePreset.dentalAnnualCapMad ? `${activePreset.dentalAnnualCapMad} MAD` : 'No cap'}
+                      className="h-8 text-xs font-mono tabular-nums"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-gray-600 dark:text-gray-400">
+                      Filing Deadline (Days)
+                    </label>
+                    <Input
+                      type="number"
+                      min="15"
+                      max="365"
+                      disabled={disabled}
+                      value={customFilingDaysInput}
+                      onChange={(e) => setCustomFilingDaysInput(e.target.value)}
+                      placeholder={`${activePreset.filingDeadlineDays} days`}
                       className="h-8 text-xs font-mono tabular-nums"
                     />
                   </div>
@@ -521,7 +632,7 @@ export function MedicalClaimSection({
           <div className="flex items-center gap-1.5 text-[11px] text-gray-600 dark:text-gray-400">
             <CalendarClock className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400 shrink-0" />
             <span>
-              Morocco 60-day dossier deadline:{' '}
+              Morocco {estimate.filingDeadlineDays}-day dossier deadline:{' '}
               <strong className="font-mono tabular-nums text-gray-800 dark:text-gray-200">
                 {estimate.dossierDeadlineDate}
               </strong>{' '}
@@ -530,6 +641,19 @@ export function MedicalClaimSection({
           </div>
         )}
       </div>
+
+      <MedicalPlanConfigModal
+        open={configModalOpen}
+        onClose={() => setConfigModalOpen(false)}
+        profile={profile}
+        saving={savingProfile}
+        onSave={async (next) => {
+          onChangeReimbursementOverride(null);
+          await onChangeProfile(next);
+          setShowPlanPicker(false);
+          setShowCustomRates(false);
+        }}
+      />
     </div>
   );
 }

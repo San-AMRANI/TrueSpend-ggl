@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronUp,
   Cpu,
+  HeartPulse,
   Landmark,
   Layers,
   LayoutGrid,
@@ -13,6 +14,7 @@ import {
   RefreshCw,
   RotateCcw,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
 } from 'lucide-react';
 import {
@@ -36,6 +38,14 @@ import {
   savePreferredAiModel,
   AI_MODEL_CHANGED_EVENT,
 } from '../../../lib/aiModels';
+import {
+  DEFAULT_MEDICAL_INSURANCE_PROFILE,
+  formatOpticalWindowLabel,
+  resolveEffectiveMedicalPlan,
+  sanitizeMedicalInsuranceProfile,
+  type MedicalInsuranceProfile,
+} from '../../../lib/medicalInsurance';
+import { MedicalPlanConfigModal } from '../../MedicalPlanConfigModal';
 import type { DashboardTab, ExperienceTier, Wallet } from '../../../types';
 
 interface PreservedSummary {
@@ -72,6 +82,9 @@ export interface SettingsGeneralSectionProps {
   setActiveTab?: (tab: DashboardTab) => void;
   onDataChange?: () => Promise<void> | void;
   onOpenVoiceSettings?: () => void;
+  medicalInsurance?: MedicalInsuranceProfile | null;
+  savingMedicalInsurance?: boolean;
+  onSaveMedicalInsurance?: (next: MedicalInsuranceProfile) => Promise<void> | void;
 }
 
 export const SettingsGeneralSection: React.FC<SettingsGeneralSectionProps> = ({
@@ -101,11 +114,19 @@ export const SettingsGeneralSection: React.FC<SettingsGeneralSectionProps> = ({
   setActiveTab,
   onDataChange,
   onOpenVoiceSettings,
+  medicalInsurance,
+  savingMedicalInsurance = false,
+  onSaveMedicalInsurance,
 }) => {
   const [templatesOpen, setTemplatesOpen] = useState(false);
+  const [medicalConfigOpen, setMedicalConfigOpen] = useState(false);
   const [selectedAiModel, setSelectedAiModel] = useState<string>(() => getSavedPreferredAiModel());
   const { voiceSettings } = useVoiceSettings();
   const activeVoice = getMesmVoiceById(voiceSettings.voiceId);
+  const resolvedMedicalProfile = sanitizeMedicalInsuranceProfile(
+    medicalInsurance || DEFAULT_MEDICAL_INSURANCE_PROFILE
+  );
+  const effectiveMedicalPlan = resolveEffectiveMedicalPlan(resolvedMedicalProfile);
 
   React.useEffect(() => {
     const syncModel = () => setSelectedAiModel(getSavedPreferredAiModel());
@@ -541,6 +562,61 @@ export const SettingsGeneralSection: React.FC<SettingsGeneralSectionProps> = ({
           )}
         </div>
 
+        {/* Medical Insurance & Reimbursements Row */}
+        {onSaveMedicalInsurance && (
+          <div className="p-4 sm:px-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <HeartPulse className="h-4 w-4 text-rose-600 dark:text-rose-400 mt-0.5 shrink-0" />
+              <div>
+                <h4 className="text-sm font-medium text-gray-900 dark:text-white">
+                  Medical Insurance &amp; Reimbursements
+                </h4>
+                <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+                  {effectiveMedicalPlan.insurerName}
+                  {resolvedMedicalProfile.planId !== 'none' ? (
+                    <>
+                      {' '}
+                      · Optical{' '}
+                      <span className="font-mono tabular-nums">
+                        {effectiveMedicalPlan.opticalForfaitMad.toLocaleString()} MAD /{' '}
+                        {formatOpticalWindowLabel(effectiveMedicalPlan.opticalWindowMonths)}
+                      </span>
+                      {effectiveMedicalPlan.dentalAnnualCapMad ? (
+                        <>
+                          {' '}
+                          · Dental{' '}
+                          <span className="font-mono tabular-nums">
+                            {effectiveMedicalPlan.dentalAnnualCapMad.toLocaleString()} MAD/yr
+                          </span>
+                        </>
+                      ) : null}
+                      {' '}
+                      ·{' '}
+                      <span className="font-mono tabular-nums">
+                        {effectiveMedicalPlan.filingDeadlineDays}d
+                      </span>{' '}
+                      filing
+                    </>
+                  ) : (
+                    ' · Out-of-pocket (no insurance claims tracked)'
+                  )}
+                </p>
+              </div>
+            </div>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="settings-configure-medical-plan-btn"
+              onClick={() => setMedicalConfigOpen(true)}
+              className="shrink-0 whitespace-nowrap gap-1.5 text-xs self-start sm:self-auto"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400" />
+              Configure Plan
+            </Button>
+          </div>
+        )}
+
         {canManageUsers && (
           <div className="p-4 sm:px-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="flex items-start gap-3">
@@ -616,6 +692,16 @@ export const SettingsGeneralSection: React.FC<SettingsGeneralSectionProps> = ({
           )}
         </div>
       </section>
+
+      {onSaveMedicalInsurance && (
+        <MedicalPlanConfigModal
+          open={medicalConfigOpen}
+          onClose={() => setMedicalConfigOpen(false)}
+          profile={resolvedMedicalProfile}
+          saving={savingMedicalInsurance}
+          onSave={onSaveMedicalInsurance}
+        />
+      )}
     </div>
   );
 };

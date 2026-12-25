@@ -799,7 +799,7 @@ export default function TransactionForm({
           profile: medicalProfile,
           settlementMode: medicalSettlementMode,
           medicineTier: medicalMedicineTier,
-          opticalUsedInWindowMad: capUsage.opticalUsed24MoMad,
+          opticalUsedInWindowMad: capUsage.opticalUsedInWindowMad,
           dentalUsedInYearMad: capUsage.dentalUsedYearMad,
           transactionDate: formData.transaction_date,
         });

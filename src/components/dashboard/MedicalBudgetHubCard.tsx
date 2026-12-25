@@ -6,11 +6,14 @@ import {
   MOROCCAN_INSURANCE_PRESETS,
   MOROCCAN_INSURANCE_PRESET_LIST,
   computeMedicalCapUsage,
+  formatOpticalWindowLabel,
   getInsurerDisplayName,
+  resolveEffectiveMedicalPlan,
   summarizeMedicalPeriod,
   type MedicalInsurancePlanId,
   type MedicalInsuranceProfile,
 } from '../../lib/medicalInsurance';
+import { MedicalPlanConfigModal } from '../MedicalPlanConfigModal';
 import type { Payroll, Transaction } from '../../types';
 import {
   AlertTriangle,
@@ -21,6 +24,7 @@ import {
   HeartPulse,
   Send,
   ShieldCheck,
+  SlidersHorizontal,
   XCircle,
 } from 'lucide-react';
 
@@ -67,14 +71,15 @@ export function MedicalBudgetHubCard({
   const [busyTxId, setBusyTxId] = useState<string | null>(null);
   const [reimbursingTxId, setReimbursingTxId] = useState<string | null>(null);
   const [actualAmountInput, setActualAmountInput] = useState('');
+  const [configModalOpen, setConfigModalOpen] = useState(false);
   const [targetWalletId, setTargetWalletId] = useState<string>(() => {
     const main = wallets.find((w) => w.isMain) || wallets.find((w) => w.type === 'Bank') || wallets[0];
     return main?.id || '';
   });
   const [savingBudget, setSavingBudget] = useState(false);
 
-  const preset =
-    MOROCCAN_INSURANCE_PRESETS[profile.planId] || MOROCCAN_INSURANCE_PRESETS.amo_mutuelle_standard;
+  const effectivePlan = useMemo(() => resolveEffectiveMedicalPlan(profile), [profile]);
+  const preset = effectivePlan.preset;
   const insurerName = getInsurerDisplayName(profile);
 
   const summary = useMemo(
@@ -99,7 +104,12 @@ export function MedicalBudgetHubCard({
       insurerName: undefined,
       customCoveragePct: null,
       customOpticalForfaitMad: null,
+      customOpticalWindowMonths: null,
       customDentalAnnualCapMad: null,
+      customMaternityForfaitMad: null,
+      customAnnualGlobalCapMad: null,
+      customFilingDeadlineDays: null,
+      customCareRates: null,
     });
   };
 
@@ -140,8 +150,8 @@ export function MedicalBudgetHubCard({
   };
 
   const opticalPct =
-    capUsage.opticalCap24MoMad > 0
-      ? Math.min(100, (capUsage.opticalUsed24MoMad / capUsage.opticalCap24MoMad) * 100)
+    capUsage.opticalCapInWindowMad > 0
+      ? Math.min(100, (capUsage.opticalUsedInWindowMad / capUsage.opticalCapInWindowMad) * 100)
       : 0;
   const dentalPct =
     capUsage.dentalCapYearMad && capUsage.dentalCapYearMad > 0
@@ -154,7 +164,7 @@ export function MedicalBudgetHubCard({
       className="rounded-xl border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 p-4 flex flex-col justify-between gap-3.5"
     >
       <div className="space-y-3">
-        {/* Header + 1-Tap Plan Switcher */}
+        {/* Header + 1-Tap Plan Switcher & Full Configurator */}
         <div className="flex flex-wrap sm:flex-nowrap items-start justify-between gap-2.5">
           <div className="min-w-0 flex-1">
             <h4 className="text-sm font-semibold text-gray-900 dark:text-gray-100 flex items-center gap-1.5">
@@ -162,10 +172,13 @@ export function MedicalBudgetHubCard({
               Medical Insurance &amp; Claims
             </h4>
             <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
-              Budgets count your net out-of-pocket share after {insurerName} reimbursements.
+              {insurerName}
+              {profile.planId !== 'none'
+                ? ` · ${Math.round(effectivePlan.rates.consultation_specialist * 100)}% care · ${effectivePlan.filingDeadlineDays}d filing`
+                : ' · Budgets count 100% out-of-pocket'}
             </p>
           </div>
-          <div className="shrink-0 w-full sm:w-auto">
+          <div className="shrink-0 w-full sm:w-auto flex items-center gap-1.5">
             <label htmlFor="budgets-medical-plan-select" className="sr-only">
               Moroccan Medical Insurance Plan
             </label>
@@ -175,7 +188,7 @@ export function MedicalBudgetHubCard({
               disabled={savingProfile}
               value={profile.planId}
               onChange={(e) => handlePlanChange(e.target.value as MedicalInsurancePlanId)}
-              className="h-8 text-xs sm:w-[158px]"
+              className="h-8 text-xs flex-1 sm:w-[152px]"
             >
               {MOROCCAN_INSURANCE_PRESET_LIST.map((p) => (
                 <option key={p.id} value={p.id}>
@@ -183,6 +196,19 @@ export function MedicalBudgetHubCard({
                 </option>
               ))}
             </Select>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={savingProfile}
+              data-testid="budgets-configure-medical-plan-btn"
+              onClick={() => setConfigModalOpen(true)}
+              title="Customize optical forfait, renewal months, dental caps, and per-care rates"
+              className="h-8 px-2.5 text-xs whitespace-nowrap shrink-0 gap-1"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400" />
+              <span>Configure</span>
+            </Button>
           </div>
         </div>
 
@@ -233,15 +259,17 @@ export function MedicalBudgetHubCard({
           </div>
         </div>
 
-        {/* Annual Dental Cap & 24-Month Optical Forfait Bars (when plan is active) */}
-        {profile.planId !== 'none' && (capUsage.opticalCap24MoMad > 0 || capUsage.dentalCapYearMad) && (
+        {/* Annual Dental Cap & Dynamic Optical Forfait Bars (when plan is active) */}
+        {profile.planId !== 'none' && (capUsage.opticalCapInWindowMad > 0 || capUsage.dentalCapYearMad) && (
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2.5 border-t border-gray-100 dark:border-gray-800 text-[11px]">
-            {capUsage.opticalCap24MoMad > 0 && (
+            {capUsage.opticalCapInWindowMad > 0 && (
               <div className="space-y-1">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-gray-600 dark:text-gray-400 font-medium">Optical (24 mo)</span>
+                  <span className="text-gray-600 dark:text-gray-400 font-medium">
+                    Optical ({formatOpticalWindowLabel(capUsage.opticalWindowMonths)})
+                  </span>
                   <span className="font-mono tabular-nums text-gray-800 dark:text-gray-200">
-                    {capUsage.opticalUsed24MoMad.toFixed(0)} / {capUsage.opticalCap24MoMad.toFixed(0)} MAD
+                    {capUsage.opticalUsedInWindowMad.toFixed(0)} / {capUsage.opticalCapInWindowMad.toFixed(0)} MAD
                   </span>
                 </div>
                 <div className="h-1.5 rounded-full bg-gray-100 dark:bg-gray-800 overflow-hidden">
@@ -317,7 +345,7 @@ export function MedicalBudgetHubCard({
                           {claim.daysLeftToSubmit !== null && claim.claimStatus === 'draft' && (
                             <span className={isUrgent ? ' text-amber-600 dark:text-amber-400 font-semibold' : ''}>
                               {' '}
-                              · {claim.daysLeftToSubmit > 0 ? `${claim.daysLeftToSubmit}d left to file` : '60d deadline passed'}
+                              · {claim.daysLeftToSubmit > 0 ? `${claim.daysLeftToSubmit}d left to file` : `${effectivePlan.filingDeadlineDays}d deadline passed`}
                             </span>
                           )}
                         </p>
@@ -469,6 +497,14 @@ export function MedicalBudgetHubCard({
           </Button>
         )}
       </div>
+
+      <MedicalPlanConfigModal
+        open={configModalOpen}
+        onClose={() => setConfigModalOpen(false)}
+        profile={profile}
+        saving={savingProfile}
+        onSave={onChangeProfile}
+      />
     </div>
   );
 }
