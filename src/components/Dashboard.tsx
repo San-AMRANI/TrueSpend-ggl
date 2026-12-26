@@ -29,9 +29,6 @@ const TransactionForm = lazy(() => import('./TransactionForm'));
 const CommandPalette = lazy(() =>
   import('./CommandPalette').then((m) => ({ default: m.CommandPalette }))
 );
-const SmartNotificationCenter = lazy(() =>
-  import('./dashboard/SmartNotificationCenter').then((m) => ({ default: m.SmartNotificationCenter }))
-);
 const OnboardingFlow = lazy(() =>
   import('./onboarding/OnboardingFlow').then((m) => ({ default: m.OnboardingFlow }))
 );
@@ -210,7 +207,6 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
   } = useDashboardData(token, tier);
 
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
-  const [isNotificationCenterOpen, setIsNotificationCenterOpen] = useState(false);
   const [quickTxModalType, setQuickTxModalType] = useState<'Expense' | 'Income' | 'Transfer' | null>(null);
   const [quickTxTemplate, setQuickTxTemplate] = useState<TransactionTemplateRecord | null>(null);
   const [isTemplatesManagerOpen, setIsTemplatesManagerOpen] = useState(false);
@@ -263,14 +259,6 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
   }, [loading, kpis, isPetReady]);
 
   useEffect(() => {
-    window.dispatchEvent(
-      new CustomEvent('truespend:unreadNotificationsCount', {
-        detail: notifications.unreadCount,
-      })
-    );
-  }, [notifications.unreadCount]);
-
-  useEffect(() => {
     const pendingCount = Array.isArray(operationalRadar?.pendingReviews)
       ? operationalRadar.pendingReviews.length
       : 0;
@@ -294,9 +282,6 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
     };
     const handleOpenCommandPalette = () => {
       setIsCommandPaletteOpen(true);
-    };
-    const handleOpenNotifications = () => {
-      setIsNotificationCenterOpen((prev) => !prev);
     };
     const handleOpenQuickTransaction = (e: any) => {
       delete (window as any).__truespendPendingWidgetAction;
@@ -330,7 +315,6 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
         setQuickTxTemplate(null);
         setIsTemplatesManagerOpen(false);
         setIsSmartCalcModalOpen(false);
-        setIsNotificationCenterOpen(false);
         setIsWalletsModalOpen(false);
         return;
       }
@@ -359,7 +343,6 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
     window.addEventListener('truespend:setTab', handleSetTab);
     window.addEventListener('truespend:openAccountsSection', handleOpenAccountsSection);
     window.addEventListener('truespend:openCommandPalette', handleOpenCommandPalette);
-    window.addEventListener('truespend:openNotifications', handleOpenNotifications);
     window.addEventListener('truespend:openQuickTransaction', handleOpenQuickTransaction);
     window.addEventListener('truespend:openTemplatesManager', handleOpenTemplatesManager);
     window.addEventListener('truespend:openSmartCalculator', handleOpenSmartCalculator);
@@ -378,7 +361,6 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
       window.removeEventListener('truespend:setTab', handleSetTab);
       window.removeEventListener('truespend:openAccountsSection', handleOpenAccountsSection);
       window.removeEventListener('truespend:openCommandPalette', handleOpenCommandPalette);
-      window.removeEventListener('truespend:openNotifications', handleOpenNotifications);
       window.removeEventListener('truespend:openQuickTransaction', handleOpenQuickTransaction);
       window.removeEventListener('truespend:openTemplatesManager', handleOpenTemplatesManager);
       window.removeEventListener('truespend:openSmartCalculator', handleOpenSmartCalculator);
@@ -1029,21 +1011,6 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
             onUpdateWallet={handleUpdateWallet}
             onDeleteWallet={handleDeleteWallet}
             onRefresh={fetchData}
-          />
-        </Suspense>
-      )}
-
-      {/* Smart Multi-Domain Notification & Insights Center Drawer */}
-      {isNotificationCenterOpen && (
-        <Suspense fallback={null}>
-          <SmartNotificationCenter
-            isOpen={isNotificationCenterOpen}
-            onClose={() => setIsNotificationCenterOpen(false)}
-            notifications={notifications}
-            onNavigateTab={(tab) => {
-              setIsNotificationCenterOpen(false);
-              setActiveTab(tab);
-            }}
           />
         </Suspense>
       )}

@@ -79,7 +79,7 @@ export function useDashboardData(token: string | null, experienceTier?: Experien
   const investmentsPromiseRef = useRef<Promise<void> | null>(null);
   const radarPromiseRef = useRef<Promise<void> | null>(null);
 
-  const notifications = useNotifications();
+  const notifications = useNotifications(token);
   const isAdvancedTier = experienceTier === 'advanced';
 
   const ensureHistoryLoaded = useCallback(

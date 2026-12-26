@@ -1,644 +1,652 @@
-/**
- * SettingsNotificationsSection — TrueSpend Pulse Notification Settings Tab
- *
- * Completely rebuilt from scratch for the TrueSpend Pulse system:
- * - Delivery Mode (Instant + Briefings / Briefings Only / Urgent Only)
- * - Morning Briefing & Optional Evening Wrap-Up schedules + Quiet Hours
- * - 4 Smart Alert Pillars with user-customizable thresholds
- * - Android 3-channel native delivery status & Web Push device controls
- * - Single verified test delivery trigger
- *
- * Preserves SettingsVoiceSection and the Bank Notification Auto-Logging Listener shortcut card untouched.
- */
-
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
+  ArrowRight,
   Bell,
+  BellOff,
   CalendarClock,
-  ChevronRight,
-  Inbox,
+  CheckCircle2,
+  Clock,
+  Compass,
+  Moon,
   Send,
   ShieldAlert,
   Smartphone,
-  Sparkles,
+  Sun,
+  Sunset,
   TrendingUp,
+  Wallet,
 } from 'lucide-react';
-import { ANDROID_NOTIFICATION_CHANNELS } from '../../../features/notifications/domain/notificationEngine';
-import type {
-  NotificationDeliveryMode,
-  UseNotificationsReturn,
-} from '../../../hooks/useNotifications';
 import { SettingsVoiceSection } from './SettingsVoiceSection';
+import type { UseNotificationsReturn } from '../../../hooks/useNotifications';
+import {
+  ANDROID_NOTIFICATION_CHANNELS,
+  DAILY_SLOTS,
+  SLOT_META,
+  isWithinQuietHours,
+  type DailySlot,
+  type NotificationTopicGroup,
+} from '../../../features/notifications/domain/notificationEngine';
 
-export interface SettingsNotificationsSectionProps {
+interface SettingsNotificationsSectionProps {
   notifications: UseNotificationsReturn;
-  showToast: (msg: string) => void;
-  onOpenNotificationListener?: () => void;
+  onOpenBankAutoLogging?: () => void;
 }
 
-const DELIVERY_MODES: ReadonlyArray<{
-  id: NotificationDeliveryMode;
-  label: string;
+const SLOT_ICONS: Record<DailySlot, React.ComponentType<{ className?: string }>> = {
+  morning: Sun,
+  midday: Compass,
+  afternoon: Sunset,
+};
+
+const SLOT_ICON_COLORS: Record<DailySlot, string> = {
+  morning: 'text-amber-600 dark:text-amber-400',
+  midday: 'text-indigo-600 dark:text-indigo-400',
+  afternoon: 'text-emerald-600 dark:text-emerald-400',
+};
+
+const TOPIC_ROWS: ReadonlyArray<{
+  key: NotificationTopicGroup;
+  title: string;
   description: string;
+  icon: React.ComponentType<{ className?: string }>;
 }> = [
   {
-    id: 'instant_and_briefing',
-    label: 'Instant + Briefings',
-    description: 'Immediate cash guardrails, timely bill reminders, and calm scheduled digests.',
+    key: 'spendingState',
+    title: 'Spending State & Daily Pace',
+    description: 'Safe-to-Spend allowance, liquid cash cushion, burn pace, and daily wrap-ups.',
+    icon: Wallet,
   },
   {
-    id: 'briefing_only',
-    label: 'Briefings Only',
-    description: 'Quiet daytime — delivers your scheduled briefing plus critical guardrails only.',
+    key: 'budgets',
+    title: 'Budgets & Top Drivers',
+    description: 'Rotating category budget checks, headroom per day, and budget wins.',
+    icon: ShieldAlert,
   },
   {
-    id: 'urgent_only',
-    label: 'Urgent Only',
-    description: 'Silent unless daily safe-to-spend, budget limits, or low cash floors are breached.',
+    key: 'billsAndDebts',
+    title: 'Bills, Subscriptions & Receivables',
+    description: 'Rotating recurring bill facts (never repeating the same bill), upcoming charges, and open debts.',
+    icon: CalendarClock,
+  },
+  {
+    key: 'wealthAndGoals',
+    title: 'Goals & Portfolio Perspective',
+    description: 'Savings goal milestones, deadline pace, and notable portfolio moves.',
+    icon: TrendingUp,
   },
 ];
 
 export const SettingsNotificationsSection: React.FC<SettingsNotificationsSectionProps> = ({
   notifications,
-  showToast,
-  onOpenNotificationListener,
+  onOpenBankAutoLogging,
 }) => {
-  const [sendingTest, setSendingTest] = useState(false);
-  const [togglingPush, setTogglingPush] = useState(false);
-
   const {
-    supported,
     isNative,
-    webPushSupported,
-    permission,
-    pushSubscribed,
-    androidScheduledCount,
+    isSupported,
+    isSubscribed,
+    permissionState,
     preferences,
-    savingPreferences,
-    unreadCount,
-    toggleMasterEnabled,
+    schedulePreview,
+    loading,
+    isSendingTest,
+    error,
+    lastNativeSyncCount,
     updatePreferences,
-    updateSmartRules,
-    connectWebPush,
-    disconnectWebPush,
-    requestPermission,
-    sendTestAlert,
+    subscribeToPush,
+    unsubscribeFromPush,
+    sendTestNotification,
   } = notifications;
+
+  const [testBanner, setTestBanner] = useState<{ ok: boolean; message: string } | null>(null);
+  const [selectedPreviewDay, setSelectedPreviewDay] = useState<number>(0);
 
   const rules = preferences.smartRules;
 
   const handleToggleMaster = async () => {
-    const result = await toggleMasterEnabled();
-    showToast(result.message);
-  };
-
-  const handleTest = async () => {
-    setSendingTest(true);
-    try {
-      const result = await sendTestAlert();
-      showToast(result.message);
-    } finally {
-      setSendingTest(false);
+    setTestBanner(null);
+    if (preferences.enabled) {
+      await unsubscribeFromPush();
+    } else {
+      await subscribeToPush();
     }
   };
 
-  const handleToggleWebPush = async () => {
-    setTogglingPush(true);
-    try {
-      if (pushSubscribed) {
-        await disconnectWebPush();
-        showToast('Browser push disconnected on this device.');
-      } else {
-        if (permission !== 'granted') {
-          const granted = await requestPermission();
-          if (!granted) {
-            showToast('Browser notification permission was denied.');
-            return;
-          }
-        }
-        const ok = await connectWebPush();
-        showToast(
-          ok
-            ? 'Browser push connected on this device.'
-            : 'Browser notifications enabled (server VAPID push optional).'
-        );
-      }
-    } finally {
-      setTogglingPush(false);
-    }
+  const handleSendTest = async () => {
+    setTestBanner(null);
+    const result = await sendTestNotification();
+    setTestBanner(result);
   };
 
-  const deviceStatusText = isNative
-    ? permission === 'granted'
-      ? `Android native channels active · ${androidScheduledCount} scheduled over next 7d`
-      : 'Android notification permission needed'
-    : !supported
-    ? 'Browser notifications unavailable in this environment'
-    : permission === 'denied'
-    ? 'Blocked in browser site settings'
-    : pushSubscribed
-    ? `Web Push connected · ${preferences.subscribedDeviceCount || 1} device(s)`
-    : permission === 'granted'
-    ? 'Browser alerts allowed · Inbox synced across devices'
-    : 'Inbox active · Enable browser permission for background push';
+  const updateSlot = (slot: DailySlot, patch: { enabled?: boolean; time?: string }) => {
+    void updatePreferences({
+      smartRules: {
+        ...rules,
+        slots: {
+          ...rules.slots,
+          [slot]: {
+            ...rules.slots[slot],
+            ...patch,
+          },
+        },
+      },
+    });
+  };
+
+  const updateTopic = (key: NotificationTopicGroup, next: boolean) => {
+    void updatePreferences({
+      smartRules: {
+        ...rules,
+        topics: {
+          ...rules.topics,
+          [key]: next,
+        },
+      },
+    });
+  };
+
+  const updateThreshold = (
+    field: 'budgetWarningPct' | 'lowCashFloorMad' | 'billLeadDays' | 'debtFollowUpDays' | 'stockMovePct',
+    value: number
+  ) => {
+    void updatePreferences({
+      smartRules: {
+        ...rules,
+        [field]: value,
+      },
+    });
+  };
+
+  const enabledSlotsCount = useMemo(
+    () => DAILY_SLOTS.filter((slot) => rules.slots[slot].enabled).length,
+    [rules.slots]
+  );
+
+  const activeDayPreview = schedulePreview[selectedPreviewDay] ?? schedulePreview[0] ?? null;
+
+  const statusText = useMemo(() => {
+    if (!preferences.enabled) return 'Paused';
+    if (permissionState === 'denied') return 'Blocked by OS';
+    if (isNative) {
+      return lastNativeSyncCount > 0
+        ? `${lastNativeSyncCount} alerts queued (7d)`
+        : 'Android Ready';
+    }
+    if (isSubscribed) return 'Browser Connected';
+    return 'Active';
+  }, [preferences.enabled, permissionState, isNative, isSubscribed, lastNativeSyncCount]);
 
   return (
     <div className="space-y-6">
-      {/* Preserved Voice Settings Section */}
-      <SettingsVoiceSection showToast={showToast} />
-
-      {/* 1. Pulse Delivery & Schedule */}
-      <section className="rounded-xl border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 overflow-hidden">
-        <div className="px-5 py-4 border-b border-gray-200 dark:border-gray-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <Bell className="h-4 w-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
-              <h3 className="text-base font-semibold text-gray-900 dark:text-gray-50">
-                TrueSpend Pulse Notifications
-              </h3>
-              {savingPreferences && (
-                <span className="text-xs text-gray-400 dark:text-gray-500">Saving…</span>
-              )}
+      {/* 1. Master Control & Delivery Status */}
+      <section className="bg-white dark:bg-gray-900 rounded-xl border border-gray-200 dark:border-gray-800 p-5 sm:p-6">
+        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+          <div className="flex items-start gap-3.5 min-w-0">
+            <div className="w-10 h-10 rounded-lg bg-indigo-50 dark:bg-indigo-950/50 text-indigo-600 dark:text-indigo-400 flex items-center justify-center shrink-0">
+              {preferences.enabled ? <Bell className="w-5 h-5" /> : <BellOff className="w-5 h-5" />}
             </div>
-            <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">{deviceStatusText}</p>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                <h2 className="text-base font-semibold text-gray-900 dark:text-white tracking-tight">
+                  Daily Financial Notifications
+                </h2>
+                <span className="text-xs font-medium text-gray-500 dark:text-gray-400">
+                  · {statusText}
+                </span>
+              </div>
+              <p className="text-sm text-gray-600 dark:text-gray-400 mt-1">
+                Direct OS notifications up to {enabledSlotsCount}x per day—classified for Morning,
+                Midday, and Afternoon—rotating fresh insights from your real numbers without
+                repeating the same item.
+              </p>
+            </div>
           </div>
 
-          <button
-            type="button"
-            role="switch"
-            aria-checked={preferences.enabled}
-            aria-label="Toggle Pulse notifications"
-            onClick={() => void handleToggleMaster()}
-            className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
-              preferences.enabled
-                ? 'bg-indigo-600 dark:bg-indigo-500'
-                : 'bg-gray-200 dark:bg-gray-700'
+          <div className="flex items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={handleSendTest}
+              disabled={isSendingTest}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-700 transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <Send className="w-3.5 h-3.5" />
+              {isSendingTest ? 'Sending…' : 'Send Test'}
+            </button>
+
+            <button
+              type="button"
+              role="switch"
+              aria-checked={preferences.enabled}
+              aria-label="Enable Daily Financial Notifications"
+              onClick={handleToggleMaster}
+              disabled={loading || (!isSupported && !isNative)}
+              className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer disabled:opacity-50 ${
+                preferences.enabled ? 'bg-indigo-600' : 'bg-gray-300 dark:bg-gray-700'
+              }`}
+            >
+              <span
+                className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-sm transition-transform ${
+                  preferences.enabled ? 'translate-x-6' : 'translate-x-1'
+                }`}
+              />
+            </button>
+          </div>
+        </div>
+
+        {/* Permission / Error / Test Feedback */}
+        {permissionState === 'denied' && (
+          <div className="mt-4 flex items-start gap-2.5 p-3 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 text-xs text-amber-800 dark:text-amber-300">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>
+              {isNative
+                ? 'Android notification permission is currently blocked. Enable TrueSpend notifications in Android Settings → Apps → TrueSpend.'
+                : 'Browser notifications are blocked for this site. Allow notifications in your browser site settings and toggle back on.'}
+            </span>
+          </div>
+        )}
+
+        {error && (
+          <div className="mt-4 flex items-start gap-2.5 p-3 rounded-lg bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-800/60 text-xs text-red-700 dark:text-red-300">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>{error}</span>
+          </div>
+        )}
+
+        {testBanner && (
+          <div
+            className={`mt-4 flex items-start gap-2.5 p-3 rounded-lg border text-xs ${
+              testBanner.ok
+                ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800/60 text-emerald-800 dark:text-emerald-300'
+                : 'bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800/60 text-amber-800 dark:text-amber-300'
             }`}
           >
-            <span
-              className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
-                preferences.enabled ? 'translate-x-6' : 'translate-x-1'
-              }`}
-            />
-          </button>
-        </div>
-
-        {/* Delivery Mode Selector */}
-        <div className="px-5 py-4 border-b border-gray-100 dark:border-gray-800/80">
-          <label className="block text-xs font-medium text-gray-700 dark:text-gray-300 mb-2.5">
-            Delivery style
-          </label>
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-            {DELIVERY_MODES.map((mode) => {
-              const selected = preferences.deliveryMode === mode.id;
-              return (
-                <button
-                  key={mode.id}
-                  type="button"
-                  onClick={() => void updatePreferences({ deliveryMode: mode.id })}
-                  className={`text-left p-3 rounded-lg border transition-colors cursor-pointer ${
-                    selected
-                      ? 'border-indigo-600 dark:border-indigo-500 bg-indigo-50/60 dark:bg-indigo-950/30'
-                      : 'border-gray-200 dark:border-gray-800 hover:border-gray-300 dark:hover:border-gray-700 bg-transparent'
-                  }`}
-                >
-                  <div
-                    className={`text-xs font-semibold ${
-                      selected
-                        ? 'text-indigo-700 dark:text-indigo-300'
-                        : 'text-gray-900 dark:text-gray-100'
-                    }`}
-                  >
-                    {mode.label}
-                  </div>
-                  <p className="text-[11px] text-gray-500 dark:text-gray-400 mt-1 leading-relaxed">
-                    {mode.description}
-                  </p>
-                </button>
-              );
-            })}
+            {testBanner.ok ? (
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+            ) : (
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            )}
+            <span>{testBanner.message}</span>
           </div>
-        </div>
-
-        {/* Schedule & Quiet Hours */}
-        <div className="px-5 py-4 grid grid-cols-1 md:grid-cols-2 gap-5">
-          {/* Briefings Schedule */}
-          <div className="space-y-3">
-            <div className="text-xs font-medium text-gray-700 dark:text-gray-300">
-              Calm briefing schedule
-            </div>
-            <div className="flex items-center justify-between gap-3">
-              <div>
-                <div className="text-sm font-medium text-gray-900 dark:text-gray-100">
-                  Morning briefing
-                </div>
-                <div className="text-xs text-gray-500 dark:text-gray-400">
-                  Safe-to-Spend pace, payday countdown & bills due
-                </div>
-              </div>
-              <input
-                type="time"
-                aria-label="Morning briefing time"
-                value={preferences.deliveryTime}
-                onChange={(e) => void updatePreferences({ deliveryTime: e.target.value })}
-                className="px-2.5 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-950 text-sm font-mono tabular-nums text-gray-900 dark:text-gray-100"
-              />
-            </div>
-
-            <div className="flex items-center justify-between gap-3 pt-1">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <input
-                  id="pulse-evening-wrap"
-                  type="checkbox"
-                  checked={preferences.eveningWrapEnabled}
-                  onChange={(e) =>
-                    void updatePreferences({ eveningWrapEnabled: e.target.checked })
-                  }
-                  className="h-4 w-4 rounded border-gray-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
-                />
-                <label
-                  htmlFor="pulse-evening-wrap"
-                  className="min-w-0 cursor-pointer"
-                >
-                  <div className="text-sm font-medium text-gray-900 dark:text-gray-100">
-                    Evening wrap-up
-                  </div>
-                  <div className="text-xs text-gray-500 dark:text-gray-400">
-                    Quick check-in on today&apos;s spend vs allowance
-                  </div>
-                </label>
-              </div>
-              <input
-                type="time"
-                aria-label="Evening wrap-up time"
-                disabled={!preferences.eveningWrapEnabled}
-                value={preferences.eveningWrapTime}
-                onChange={(e) => void updatePreferences({ eveningWrapTime: e.target.value })}
-                className="px-2.5 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-950 text-sm font-mono tabular-nums text-gray-900 dark:text-gray-100 disabled:opacity-40"
-              />
-            </div>
-          </div>
-
-          {/* Quiet Hours */}
-          <div className="space-y-3 md:border-l md:border-gray-100 md:dark:border-gray-800 md:pl-5">
-            <div className="text-xs font-medium text-gray-700 dark:text-gray-300">
-              Quiet hours ({preferences.timezone})
-            </div>
-            <p className="text-xs text-gray-500 dark:text-gray-400 leading-relaxed">
-              Suppresses external push alerts overnight while still recording signals in your Pulse Inbox.
-            </p>
-            <div className="flex items-center gap-3 pt-1">
-              <div className="flex-1">
-                <label
-                  htmlFor="pulse-quiet-start"
-                  className="block text-[11px] text-gray-500 dark:text-gray-400 mb-1"
-                >
-                  From
-                </label>
-                <input
-                  id="pulse-quiet-start"
-                  type="time"
-                  value={preferences.quietHoursStart}
-                  onChange={(e) => void updatePreferences({ quietHoursStart: e.target.value })}
-                  className="w-full px-2.5 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-950 text-sm font-mono tabular-nums text-gray-900 dark:text-gray-100"
-                />
-              </div>
-              <div className="flex-1">
-                <label
-                  htmlFor="pulse-quiet-end"
-                  className="block text-[11px] text-gray-500 dark:text-gray-400 mb-1"
-                >
-                  Until
-                </label>
-                <input
-                  id="pulse-quiet-end"
-                  type="time"
-                  value={preferences.quietHoursEnd}
-                  onChange={(e) => void updatePreferences({ quietHoursEnd: e.target.value })}
-                  className="w-full px-2.5 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-950 text-sm font-mono tabular-nums text-gray-900 dark:text-gray-100"
-                />
-              </div>
-            </div>
-          </div>
-        </div>
+        )}
       </section>
 
-      {/* 2. Smart Alert Pillars & Custom Thresholds */}
-      <section className="rounded-xl border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 overflow-hidden">
-        <div className="px-5 py-4 border-b border-gray-200 dark:border-gray-800">
-          <h3 className="text-sm font-semibold text-gray-900 dark:text-gray-50">
-            Smart alert rules & thresholds
-          </h3>
-          <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
-            Only real financial triggers fire alerts — customize the exact thresholds that matter to you.
-          </p>
+      {/* 2. Daily 3-Slot Rhythm (Morning · Midday · Afternoon) + Quiet Hours */}
+      <section className="bg-white dark:bg-gray-900 rounded-xl border border-gray-200 dark:border-gray-800 overflow-hidden">
+        <div className="px-5 sm:px-6 py-4 border-b border-gray-100 dark:border-gray-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-semibold text-gray-900 dark:text-white flex items-center gap-2">
+              <Clock className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+              Daily 3-Slot Schedule
+            </h3>
+            <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+              Each time of day delivers a different class of insight and rotates across your data
+              for 7 days before repeating.
+            </p>
+          </div>
+          <span className="text-xs font-mono text-gray-500 dark:text-gray-400 shrink-0">
+            {preferences.timezone}
+          </span>
         </div>
 
-        <div className="divide-y divide-gray-100 dark:divide-gray-800/80">
-          {/* Pillar 1: Cash & Budget Guardrails */}
-          <div className="px-5 py-4 space-y-3">
-            <div className="flex items-start justify-between gap-4">
-              <div className="flex items-start gap-3">
-                <ShieldAlert className="h-4 w-4 text-rose-500 mt-0.5 shrink-0" />
-                <div>
-                  <div className="text-sm font-medium text-gray-900 dark:text-gray-100">
-                    Cash & Budget Guardrails
+        <div className="divide-y divide-gray-100 dark:divide-gray-800">
+          {DAILY_SLOTS.map((slot) => {
+            const meta = SLOT_META[slot];
+            const cfg = rules.slots[slot];
+            const Icon = SLOT_ICONS[slot];
+            const inQuietHours =
+              cfg.enabled &&
+              isWithinQuietHours(cfg.time, preferences.quietHoursStart, preferences.quietHoursEnd);
+
+            return (
+              <div
+                key={slot}
+                className="px-5 sm:px-6 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+              >
+                <div className="flex items-start gap-3 min-w-0">
+                  <Icon className={`w-4 h-4 mt-0.5 shrink-0 ${SLOT_ICON_COLORS[slot]}`} />
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="text-sm font-medium text-gray-900 dark:text-white">
+                        {meta.label}
+                      </span>
+                      {inQuietHours && (
+                        <span className="text-[11px] font-medium text-amber-600 dark:text-amber-400">
+                          Inside quiet hours
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+                      {meta.description}
+                    </p>
                   </div>
-                  <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
-                    Daily Safe-to-Spend overruns, category budget warnings, and low liquid cash floors.
-                  </p>
+                </div>
+
+                <div className="flex items-center gap-3 shrink-0 self-end sm:self-center">
+                  <input
+                    type="time"
+                    aria-label={`${meta.label} notification time`}
+                    value={cfg.time}
+                    disabled={!cfg.enabled}
+                    onChange={(e) => {
+                      if (e.target.value) updateSlot(slot, { time: e.target.value });
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 text-xs font-mono tabular-nums text-gray-900 dark:text-white disabled:opacity-40 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={cfg.enabled}
+                    aria-label={`Enable ${meta.label} notification`}
+                    onClick={() => updateSlot(slot, { enabled: !cfg.enabled })}
+                    className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+                      cfg.enabled ? 'bg-indigo-600' : 'bg-gray-300 dark:bg-gray-700'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-sm transition-transform ${
+                        cfg.enabled ? 'translate-x-4.5' : 'translate-x-0.5'
+                      }`}
+                    />
+                  </button>
                 </div>
               </div>
-              <input
-                type="checkbox"
-                aria-label="Enable Cash and Budget Guardrails"
-                checked={rules.pillars.guardrails}
-                onChange={(e) =>
-                  void updateSmartRules({ pillars: { guardrails: e.target.checked } })
-                }
-                className="h-4 w-4 mt-1 rounded border-gray-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
-              />
-            </div>
+            );
+          })}
 
-            {rules.pillars.guardrails && (
-              <div className="pl-7 grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                <label className="flex items-center justify-between gap-2 text-xs text-gray-600 dark:text-gray-300 bg-gray-50 dark:bg-gray-950/60 px-3 py-2 rounded-lg border border-gray-200/80 dark:border-gray-800">
-                  <span>Budget warning at</span>
-                  <div className="flex items-center gap-1">
-                    <input
-                      type="number"
-                      min={50}
-                      max={100}
-                      step={5}
-                      value={rules.budgetWarningPct}
-                      onChange={(e) =>
-                        void updateSmartRules({ budgetWarningPct: Number(e.target.value) })
-                      }
-                      className="w-16 text-right px-2 py-1 rounded border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 font-mono tabular-nums text-xs text-gray-900 dark:text-gray-100"
-                    />
-                    <span className="font-mono text-gray-400">%</span>
-                  </div>
-                </label>
-
-                <label className="flex items-center justify-between gap-2 text-xs text-gray-600 dark:text-gray-300 bg-gray-50 dark:bg-gray-950/60 px-3 py-2 rounded-lg border border-gray-200/80 dark:border-gray-800">
-                  <span>Low cash floor</span>
-                  <div className="flex items-center gap-1">
-                    <input
-                      type="number"
-                      min={0}
-                      max={500000}
-                      step={100}
-                      value={rules.lowBalanceThresholdMad}
-                      onChange={(e) =>
-                        void updateSmartRules({ lowBalanceThresholdMad: Number(e.target.value) })
-                      }
-                      className="w-20 text-right px-2 py-1 rounded border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 font-mono tabular-nums text-xs text-gray-900 dark:text-gray-100"
-                    />
-                    <span className="font-mono text-gray-400">MAD</span>
-                  </div>
-                </label>
-              </div>
-            )}
-          </div>
-
-          {/* Pillar 2: Bills, Payday & Debts */}
-          <div className="px-5 py-4 space-y-3">
-            <div className="flex items-start justify-between gap-4">
-              <div className="flex items-start gap-3">
-                <CalendarClock className="h-4 w-4 text-amber-500 mt-0.5 shrink-0" />
-                <div>
-                  <div className="text-sm font-medium text-gray-900 dark:text-gray-100">
-                    Bills, Payday & Debts
-                  </div>
-                  <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
-                    Upcoming subscription renewals, scheduled payroll arrivals, and aging open balances.
-                  </p>
-                </div>
-              </div>
-              <input
-                type="checkbox"
-                aria-label="Enable Bills, Payday and Debts reminders"
-                checked={rules.pillars.commitments}
-                onChange={(e) =>
-                  void updateSmartRules({ pillars: { commitments: e.target.checked } })
-                }
-                className="h-4 w-4 mt-1 rounded border-gray-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
-              />
-            </div>
-
-            {rules.pillars.commitments && (
-              <div className="pl-7 grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                <label className="flex items-center justify-between gap-2 text-xs text-gray-600 dark:text-gray-300 bg-gray-50 dark:bg-gray-950/60 px-3 py-2 rounded-lg border border-gray-200/80 dark:border-gray-800">
-                  <span>Bill reminder lead</span>
-                  <div className="flex items-center gap-1">
-                    <input
-                      type="number"
-                      min={1}
-                      max={14}
-                      value={rules.billLeadDays}
-                      onChange={(e) =>
-                        void updateSmartRules({ billLeadDays: Number(e.target.value) })
-                      }
-                      className="w-16 text-right px-2 py-1 rounded border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 font-mono tabular-nums text-xs text-gray-900 dark:text-gray-100"
-                    />
-                    <span className="font-mono text-gray-400">days</span>
-                  </div>
-                </label>
-
-                <label className="flex items-center justify-between gap-2 text-xs text-gray-600 dark:text-gray-300 bg-gray-50 dark:bg-gray-950/60 px-3 py-2 rounded-lg border border-gray-200/80 dark:border-gray-800">
-                  <span>Debt follow-up after</span>
-                  <div className="flex items-center gap-1">
-                    <input
-                      type="number"
-                      min={3}
-                      max={60}
-                      value={rules.debtReminderDays}
-                      onChange={(e) =>
-                        void updateSmartRules({ debtReminderDays: Number(e.target.value) })
-                      }
-                      className="w-16 text-right px-2 py-1 rounded border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 font-mono tabular-nums text-xs text-gray-900 dark:text-gray-100"
-                    />
-                    <span className="font-mono text-gray-400">days</span>
-                  </div>
-                </label>
-              </div>
-            )}
-          </div>
-
-          {/* Pillar 3: Portfolio & Wealth Milestones */}
-          <div className="px-5 py-4 space-y-3">
-            <div className="flex items-start justify-between gap-4">
-              <div className="flex items-start gap-3">
-                <TrendingUp className="h-4 w-4 text-emerald-500 mt-0.5 shrink-0" />
-                <div>
-                  <div className="text-sm font-medium text-gray-900 dark:text-gray-100">
-                    Portfolio & Wealth Milestones
-                  </div>
-                  <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
-                    Savings goal milestones (25%, 50%, 75%, 100%) and notable stock or crypto moves.
-                  </p>
-                </div>
-              </div>
-              <input
-                type="checkbox"
-                aria-label="Enable Portfolio and Wealth Milestones"
-                checked={rules.pillars.wealth}
-                onChange={(e) =>
-                  void updateSmartRules({ pillars: { wealth: e.target.checked } })
-                }
-                className="h-4 w-4 mt-1 rounded border-gray-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
-              />
-            </div>
-
-            {rules.pillars.wealth && (
-              <div className="pl-7 grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                <label className="flex items-center justify-between gap-2 text-xs text-gray-600 dark:text-gray-300 bg-gray-50 dark:bg-gray-950/60 px-3 py-2 rounded-lg border border-gray-200/80 dark:border-gray-800">
-                  <span>Position move alert</span>
-                  <div className="flex items-center gap-1">
-                    <span className="font-mono text-gray-400">±</span>
-                    <input
-                      type="number"
-                      min={2}
-                      max={30}
-                      value={rules.marketMovePct}
-                      onChange={(e) =>
-                        void updateSmartRules({ marketMovePct: Number(e.target.value) })
-                      }
-                      className="w-16 text-right px-2 py-1 rounded border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 font-mono tabular-nums text-xs text-gray-900 dark:text-gray-100"
-                    />
-                    <span className="font-mono text-gray-400">%</span>
-                  </div>
-                </label>
-              </div>
-            )}
-          </div>
-
-          {/* Pillar 4: Calm Scheduled Briefings */}
-          <div className="px-5 py-4 flex items-start justify-between gap-4">
+          {/* Quiet Hours Row */}
+          <div className="px-5 sm:px-6 py-4 bg-gray-50/60 dark:bg-gray-800/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="flex items-start gap-3">
-              <Sparkles className="h-4 w-4 text-indigo-500 mt-0.5 shrink-0" />
+              <Moon className="w-4 h-4 mt-0.5 text-gray-500 dark:text-gray-400 shrink-0" />
               <div>
-                <div className="text-sm font-medium text-gray-900 dark:text-gray-100">
-                  Calm Scheduled Briefings
-                </div>
+                <span className="text-sm font-medium text-gray-900 dark:text-white">
+                  Quiet Hours
+                </span>
                 <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
-                  One concise morning cashflow summary instead of scattered trivia notifications.
+                  Suppress all OS notifications during your rest window.
                 </p>
               </div>
             </div>
-            <input
-              type="checkbox"
-              aria-label="Enable Calm Scheduled Briefings"
-              checked={rules.pillars.briefings}
-              onChange={(e) =>
-                void updateSmartRules({ pillars: { briefings: e.target.checked } })
-              }
-              className="h-4 w-4 mt-1 rounded border-gray-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
-            />
+            <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+              <input
+                type="time"
+                aria-label="Quiet hours start"
+                value={preferences.quietHoursStart}
+                onChange={(e) => {
+                  if (e.target.value) void updatePreferences({ quietHoursStart: e.target.value });
+                }}
+                className="px-2.5 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-xs font-mono tabular-nums text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+              <span className="text-xs text-gray-400">to</span>
+              <input
+                type="time"
+                aria-label="Quiet hours end"
+                value={preferences.quietHoursEnd}
+                onChange={(e) => {
+                  if (e.target.value) void updatePreferences({ quietHoursEnd: e.target.value });
+                }}
+                className="px-2.5 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-xs font-mono tabular-nums text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
           </div>
         </div>
       </section>
 
-      {/* 3. Device Delivery Channels & Test Verification */}
-      <section className="rounded-xl border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 overflow-hidden">
-        <div className="px-5 py-4 border-b border-gray-200 dark:border-gray-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div>
-            <h3 className="text-sm font-semibold text-gray-900 dark:text-gray-50">
-              {isNative ? 'Android notification channels & test' : 'Device push & test delivery'}
-            </h3>
-            <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
-              {isNative
-                ? 'Customize sound and vibration per channel anytime in Android App Info → Notifications.'
-                : 'Verify end-to-end delivery to your Pulse Inbox and connected browser push endpoints.'}
-            </p>
+      {/* 3. Live 3-Day Rotation Preview (Proves every slot & day is distinct — NOT an inbox) */}
+      {activeDayPreview && (
+        <section className="bg-white dark:bg-gray-900 rounded-xl border border-gray-200 dark:border-gray-800 overflow-hidden">
+          <div className="px-5 sm:px-6 py-4 border-b border-gray-100 dark:border-gray-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-semibold text-gray-900 dark:text-white">
+                Upcoming Rotation Preview
+              </h3>
+              <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+                Sample of how your Morning, Midday, and Afternoon alerts rotate fresh facts from
+                your live numbers.
+              </p>
+            </div>
+            <div className="inline-flex rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 p-0.5 self-start sm:self-auto">
+              {schedulePreview.map((day, idx) => (
+                <button
+                  key={day.dateKey}
+                  type="button"
+                  onClick={() => setSelectedPreviewDay(idx)}
+                  className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+                    selectedPreviewDay === idx
+                      ? 'bg-white dark:bg-gray-900 text-gray-900 dark:text-white shadow-xs'
+                      : 'text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200'
+                  }`}
+                >
+                  {day.dayLabel}
+                </button>
+              ))}
+            </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => window.dispatchEvent(new CustomEvent('truespend:openNotifications'))}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 text-xs font-medium text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors cursor-pointer"
-            >
-              <Inbox className="h-3.5 w-3.5" />
-              <span>Open Inbox{unreadCount > 0 ? ` (${unreadCount})` : ''}</span>
-            </button>
-            <button
-              type="button"
-              disabled={sendingTest}
-              onClick={() => void handleTest()}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium transition-colors cursor-pointer disabled:opacity-60"
-            >
-              <Send className="h-3.5 w-3.5" />
-              <span>{sendingTest ? 'Sending…' : 'Send Test Alert'}</span>
-            </button>
-          </div>
-        </div>
-
-        {isNative ? (
-          <div className="divide-y divide-gray-100 dark:divide-gray-800/80">
-            {ANDROID_NOTIFICATION_CHANNELS.map((ch) => (
-              <div key={ch.id} className="px-5 py-3 flex items-center justify-between gap-4">
-                <div>
-                  <div className="text-xs font-medium text-gray-900 dark:text-gray-100">
-                    {ch.name}
+          <div className="divide-y divide-gray-100 dark:divide-gray-800">
+            {activeDayPreview.items.map((item) => {
+              const Icon = SLOT_ICONS[item.slot];
+              const meta = SLOT_META[item.slot];
+              return (
+                <div key={item.slot} className="px-5 sm:px-6 py-3.5 flex items-start gap-3.5">
+                  <div className="w-16 shrink-0 pt-0.5">
+                    <div className="flex items-center gap-1.5">
+                      <Icon className={`w-3.5 h-3.5 ${SLOT_ICON_COLORS[item.slot]}`} />
+                      <span className="text-xs font-mono tabular-nums font-medium text-gray-700 dark:text-gray-300">
+                        {item.time}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-gray-400 dark:text-gray-500 mt-0.5">
+                      {meta.shortLabel}
+                    </p>
                   </div>
-                  <div className="text-[11px] text-gray-500 dark:text-gray-400 mt-0.5">
-                    {ch.description}
+
+                  <div className="min-w-0 flex-1">
+                    {!item.enabled ? (
+                      <p className="text-xs text-gray-400 dark:text-gray-500 italic">
+                        Slot turned off
+                      </p>
+                    ) : item.suppressedByQuietHours ? (
+                      <p className="text-xs text-amber-600 dark:text-amber-400">
+                        Skipped during Quiet Hours ({preferences.quietHoursStart}–{preferences.quietHoursEnd})
+                      </p>
+                    ) : item.notification ? (
+                      <>
+                        <div className="flex flex-wrap items-baseline justify-between gap-2">
+                          <p className="text-sm font-medium text-gray-900 dark:text-white">
+                            {item.notification.title}
+                          </p>
+                          <span className="text-[11px] font-medium text-gray-400 dark:text-gray-500">
+                            {item.notification.categoryLabel}
+                          </span>
+                        </div>
+                        <p className="text-xs text-gray-600 dark:text-gray-400 mt-0.5 leading-relaxed">
+                          {item.notification.body}
+                        </p>
+                      </>
+                    ) : (
+                      <p className="text-xs text-gray-400 dark:text-gray-500">
+                        Add budgets, bills, or goals to personalize this slot.
+                      </p>
+                    )}
                   </div>
                 </div>
-                <span className="text-[11px] font-mono text-gray-400 dark:text-gray-500 shrink-0">
-                  {ch.importance === 4 ? 'High' : ch.importance === 3 ? 'Default' : 'Quiet'}
-                </span>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* 4. Topic Mix & Alert Thresholds */}
+      <section className="bg-white dark:bg-gray-900 rounded-xl border border-gray-200 dark:border-gray-800 p-5 sm:p-6 space-y-5">
+        <div>
+          <h3 className="text-sm font-semibold text-gray-900 dark:text-white">
+            Topics Included in Rotation
+          </h3>
+          <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+            Choose which financial domains feed your daily Morning, Midday, and Afternoon alerts.
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          {TOPIC_ROWS.map((topic) => {
+            const Icon = topic.icon;
+            const enabled = rules.topics[topic.key];
+            return (
+              <div
+                key={topic.key}
+                className="flex items-start justify-between gap-3 p-3.5 rounded-lg border border-gray-200 dark:border-gray-800 bg-gray-50/50 dark:bg-gray-800/30"
+              >
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <Icon className="w-4 h-4 text-gray-500 dark:text-gray-400 mt-0.5 shrink-0" />
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium text-gray-900 dark:text-white">
+                      {topic.title}
+                    </p>
+                    <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+                      {topic.description}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={enabled}
+                  aria-label={`Include ${topic.title}`}
+                  onClick={() => updateTopic(topic.key, !enabled)}
+                  className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer mt-0.5 ${
+                    enabled ? 'bg-indigo-600' : 'bg-gray-300 dark:bg-gray-700'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-sm transition-transform ${
+                      enabled ? 'translate-x-4.5' : 'translate-x-0.5'
+                    }`}
+                  />
+                </button>
               </div>
-            ))}
-          </div>
-        ) : webPushSupported ? (
-          <div className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="text-xs text-gray-600 dark:text-gray-400">
-              {pushSubscribed
-                ? 'This browser is subscribed for background Web Push alerts with instant tab deep-linking.'
-                : 'Connect Web Push on this browser to receive urgent guardrails even when the tab is closed.'}
+            );
+          })}
+        </div>
+
+        <div className="pt-4 border-t border-gray-100 dark:border-gray-800 grid grid-cols-2 sm:grid-cols-5 gap-3">
+          <label className="block">
+            <span className="block text-[11px] font-medium text-gray-500 dark:text-gray-400 mb-1">
+              Budget Alert (%)
+            </span>
+            <input
+              type="number"
+              min={50}
+              max={100}
+              value={rules.budgetWarningPct}
+              onChange={(e) => updateThreshold('budgetWarningPct', Number(e.target.value))}
+              className="w-full px-2.5 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-xs font-mono tabular-nums text-gray-900 dark:text-white"
+            />
+          </label>
+          <label className="block">
+            <span className="block text-[11px] font-medium text-gray-500 dark:text-gray-400 mb-1">
+              Cash Floor (MAD)
+            </span>
+            <input
+              type="number"
+              min={0}
+              step={100}
+              value={rules.lowCashFloorMad}
+              onChange={(e) => updateThreshold('lowCashFloorMad', Number(e.target.value))}
+              className="w-full px-2.5 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-xs font-mono tabular-nums text-gray-900 dark:text-white"
+            />
+          </label>
+          <label className="block">
+            <span className="block text-[11px] font-medium text-gray-500 dark:text-gray-400 mb-1">
+              Bill Lead (Days)
+            </span>
+            <input
+              type="number"
+              min={1}
+              max={14}
+              value={rules.billLeadDays}
+              onChange={(e) => updateThreshold('billLeadDays', Number(e.target.value))}
+              className="w-full px-2.5 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-xs font-mono tabular-nums text-gray-900 dark:text-white"
+            />
+          </label>
+          <label className="block">
+            <span className="block text-[11px] font-medium text-gray-500 dark:text-gray-400 mb-1">
+              Debt Follow-Up (d)
+            </span>
+            <input
+              type="number"
+              min={1}
+              max={90}
+              value={rules.debtFollowUpDays}
+              onChange={(e) => updateThreshold('debtFollowUpDays', Number(e.target.value))}
+              className="w-full px-2.5 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-xs font-mono tabular-nums text-gray-900 dark:text-white"
+            />
+          </label>
+          <label className="block">
+            <span className="block text-[11px] font-medium text-gray-500 dark:text-gray-400 mb-1">
+              Market Move (%)
+            </span>
+            <input
+              type="number"
+              min={1}
+              max={50}
+              value={rules.stockMovePct}
+              onChange={(e) => updateThreshold('stockMovePct', Number(e.target.value))}
+              className="w-full px-2.5 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-xs font-mono tabular-nums text-gray-900 dark:text-white"
+            />
+          </label>
+        </div>
+
+        {/* Android Notification Channels Summary */}
+        {isNative && (
+          <div className="pt-4 border-t border-gray-100 dark:border-gray-800">
+            <p className="text-xs font-medium text-gray-700 dark:text-gray-300 mb-2">
+              Android Notification Channels
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {ANDROID_NOTIFICATION_CHANNELS.map((ch) => (
+                <div
+                  key={ch.id}
+                  className="text-xs text-gray-600 dark:text-gray-400 flex items-baseline justify-between gap-2 py-1"
+                >
+                  <span className="font-medium text-gray-800 dark:text-gray-200">{ch.name}</span>
+                  <span className="text-[11px] text-gray-400 truncate">{ch.description}</span>
+                </div>
+              ))}
             </div>
-            <button
-              type="button"
-              disabled={togglingPush || permission === 'denied'}
-              onClick={() => void handleToggleWebPush()}
-              className="px-3 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 text-xs font-medium text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors cursor-pointer shrink-0 disabled:opacity-50"
-            >
-              {togglingPush
-                ? 'Updating…'
-                : pushSubscribed
-                ? 'Disconnect This Browser'
-                : 'Connect Browser Push'}
-            </button>
           </div>
-        ) : null}
+        )}
       </section>
 
-      {/* Preserved Bank Notification Auto-Logging Listener Shortcut Card (UNTOUCHED FEATURE) */}
-      {onOpenNotificationListener && (
-        <div className="rounded-xl border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 px-5 py-4 flex items-center justify-between gap-4">
-          <div className="flex items-start gap-3 min-w-0">
-            <Smartphone className="h-4 w-4 text-emerald-600 dark:text-emerald-400 mt-0.5 shrink-0" />
-            <div className="min-w-0">
-              <h4 className="text-sm font-semibold text-gray-900 dark:text-gray-100">
+      {/* 5. Preserved Bank Auto-Logger Shortcut (Untouched Separate Feature) */}
+      {onOpenBankAutoLogging && (
+        <section className="bg-white dark:bg-gray-900 rounded-xl border border-gray-200 dark:border-gray-800 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <div className="w-9 h-9 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+              <Smartphone className="w-4 h-4" />
+            </div>
+            <div>
+              <h3 className="text-sm font-semibold text-gray-900 dark:text-white">
                 Android Bank Notification Auto-Logging
-              </h4>
+              </h3>
               <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
-                Configure automatic bank SMS & app notification capture under Automation &amp; Rules.
+                Automatically capture incoming bank & card alerts (CIH, Attijari, BMCE, Barid) into
+                transactions. Managed independently from daily financial alerts.
               </p>
             </div>
           </div>
           <button
             type="button"
-            onClick={onOpenNotificationListener}
-            className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline shrink-0 cursor-pointer"
+            onClick={onOpenBankAutoLogging}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors shrink-0 self-start sm:self-center cursor-pointer"
           >
-            <span>Open Auto-Logger</span>
-            <ChevronRight className="h-3.5 w-3.5" />
+            Configure Listener
+            <ArrowRight className="w-3.5 h-3.5" />
           </button>
-        </div>
+        </section>
       )}
+
+      {/* 6. Preserved SPEX Voice Settings */}
+      <SettingsVoiceSection />
     </div>
   );
 };

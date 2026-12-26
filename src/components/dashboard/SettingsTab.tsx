@@ -943,8 +943,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               {activeSection === 'notifications' && (
                 <SettingsNotificationsSection
                   notifications={notifications}
-                  showToast={showToast}
-                  onOpenNotificationListener={() => jumpToSection('automation')}
+                  onOpenBankAutoLogging={() => jumpToSection('automation')}
                 />
               )}
 
