@@ -24,6 +24,7 @@ import type {
   FinancialContext,
   Goal,
   KPI,
+  Payroll,
   Transaction,
   WishlistBundle,
   WishlistItem,
@@ -61,6 +62,7 @@ interface WishlistTabProps {
   budgets: CategoryBudget[];
   transactions: Transaction[];
   contexts: FinancialContext[];
+  payrolls?: Payroll[];
   isSaving: boolean;
   setActiveTab: (tab: DashboardTab) => void;
   openTransaction: (txId: string) => void;
@@ -152,6 +154,7 @@ export const WishlistTab: React.FC<WishlistTabProps> = ({
   budgets,
   transactions,
   contexts,
+  payrolls = [],
   isSaving,
   openTransaction,
   onCreateItem,
@@ -202,8 +205,9 @@ export const WishlistTab: React.FC<WishlistTabProps> = ({
         budgets,
         transactions,
         goals,
+        payrolls,
       }),
-    [wishlistItems, wishlistBundles, kpis, budgets, transactions, goals]
+    [wishlistItems, wishlistBundles, kpis, budgets, transactions, goals, payrolls]
   );
 
   const activeItems = useMemo(
@@ -234,6 +238,7 @@ export const WishlistTab: React.FC<WishlistTabProps> = ({
         budgets,
         transactions,
         coolingOff: cooling,
+        payrolls,
       });
       return {
         item,
@@ -245,7 +250,7 @@ export const WishlistTab: React.FC<WishlistTabProps> = ({
         affordability,
       };
     });
-  }, [activeItems, goalMap, contextMap, bundleMap, kpis, budgets, transactions]);
+  }, [activeItems, goalMap, contextMap, bundleMap, kpis, budgets, transactions, payrolls]);
 
   const filteredActive = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -270,9 +275,10 @@ export const WishlistTab: React.FC<WishlistTabProps> = ({
         budgets,
         transactions,
         goals,
+        payrolls,
       })
     );
-  }, [wishlistBundles, wishlistItems, kpis, budgets, transactions, goals]);
+  }, [wishlistBundles, wishlistItems, kpis, budgets, transactions, goals, payrolls]);
 
   // Multi-select Cart Simulator evaluation
   const cartSimulation = useMemo(() => {
@@ -323,6 +329,7 @@ export const WishlistTab: React.FC<WishlistTabProps> = ({
       budgets,
       transactions,
       coolingOff: null,
+      payrolls,
     });
 
     return {
@@ -330,7 +337,7 @@ export const WishlistTab: React.FC<WishlistTabProps> = ({
       lockedCount,
       affordability,
     };
-  }, [selectedIds, activeItems, goals, kpis, budgets, transactions]);
+  }, [selectedIds, activeItems, goals, kpis, budgets, transactions, payrolls]);
 
   const toggleSelectItem = (id: string) => {
     setSelectedIds((prev) => {
@@ -1277,6 +1284,7 @@ export const WishlistTab: React.FC<WishlistTabProps> = ({
         contexts={contexts}
         budgets={budgets}
         transactions={transactions}
+        payrolls={payrolls}
         kpis={kpis}
         isSaving={isSaving}
         onConfirm={async (payload) => {
@@ -1331,6 +1339,7 @@ export const WishlistTab: React.FC<WishlistTabProps> = ({
         goals={goals}
         budgets={budgets}
         transactions={transactions}
+        payrolls={payrolls}
         kpis={kpis}
         isSaving={isSaving}
         onConfirm={async (payload) => {

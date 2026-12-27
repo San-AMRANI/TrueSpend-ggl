@@ -8,8 +8,9 @@ import type {
   WishlistPricePoint,
   WishlistPriority,
 } from '../types/index.js';
-import { netExpenseOf } from './finance.js';
+import { isInMonth, netExpenseOf } from './finance.js';
 import { normalizeCategory } from './categories.js';
+import { getCurrentFinancialMonth, type PayrollLike } from './financialMonth.js';
 
 export type WishlistAffordabilityVerdict =
   | 'ready_safe'
@@ -233,23 +234,46 @@ export function evaluatePriceWatch(
   };
 }
 
+function resolveWishlistPeriod(
+  nowMs: number,
+  payrolls?: readonly PayrollLike[],
+  preferredPaydayDay?: number | null,
+): { year: number; month: number; usePayday: boolean } {
+  const ref = new Date(nowMs);
+  if ((payrolls && payrolls.length > 0) || (preferredPaydayDay && preferredPaydayDay >= 1)) {
+    const active = getCurrentFinancialMonth([...(payrolls || [])], ref, preferredPaydayDay ?? null);
+    if (active) {
+      return { year: active.year, month: active.month, usePayday: true };
+    }
+  }
+  return {
+    year: ref.getUTCFullYear(),
+    month: ref.getUTCMonth() + 1,
+    usePayday: false,
+  };
+}
+
 export function computeCategorySpentThisMonth(
   transactions: readonly Transaction[],
   category: string,
   nowMs: number = Date.now(),
+  payrolls?: readonly PayrollLike[],
+  preferredPaydayDay?: number | null,
 ): number {
   const normTarget = normalizeCategory(category);
   if (!normTarget) return 0;
-  const ref = new Date(nowMs);
-  const year = ref.getUTCFullYear();
-  const month = ref.getUTCMonth() + 1;
+  const { year, month, usePayday } = resolveWishlistPeriod(nowMs, payrolls, preferredPaydayDay);
 
   let total = 0;
   for (const tx of transactions) {
     if (tx.type !== 'Expense') continue;
     const d = new Date(tx.createdAt);
     if (Number.isNaN(d.getTime())) continue;
-    if (d.getUTCFullYear() !== year || d.getUTCMonth() + 1 !== month) continue;
+    if (usePayday) {
+      if (!isInMonth(tx, year, month, [...(payrolls || [])])) continue;
+    } else {
+      if (d.getUTCFullYear() !== year || d.getUTCMonth() + 1 !== month) continue;
+    }
     if (normalizeCategory(tx.category) !== normTarget) continue;
     total += netExpenseOf(tx);
   }
@@ -260,12 +284,12 @@ export function getActiveCategoryBudgetCap(
   budgets: readonly CategoryBudget[],
   category: string,
   nowMs: number = Date.now(),
+  payrolls?: readonly PayrollLike[],
+  preferredPaydayDay?: number | null,
 ): number | null {
   const normTarget = normalizeCategory(category);
   if (!normTarget) return null;
-  const ref = new Date(nowMs);
-  const year = ref.getUTCFullYear();
-  const month = ref.getUTCMonth() + 1;
+  const { year, month } = resolveWishlistPeriod(nowMs, payrolls, preferredPaydayDay);
 
   const match = budgets.find(
     (b) =>
@@ -288,6 +312,8 @@ export function evaluateWishlistAffordability({
   budgets = [],
   transactions = [],
   coolingOff = null,
+  payrolls = [],
+  preferredPaydayDay = null,
   nowMs = Date.now(),
 }: {
   outlayMad: number;
@@ -297,6 +323,8 @@ export function evaluateWishlistAffordability({
   budgets?: readonly CategoryBudget[];
   transactions?: readonly Transaction[];
   coolingOff?: CoolingOffEvaluation | null;
+  payrolls?: readonly PayrollLike[];
+  preferredPaydayDay?: number | null;
   nowMs?: number;
 }): WishlistAffordabilityEvaluation {
   const cleanOutlay = round2(Math.max(0, Number(outlayMad || 0)));
@@ -318,8 +346,20 @@ export function evaluateWishlistAffordability({
     Math.max(0, afterSafeToSpendWithGoalMad) / daysUntilPayday,
   );
 
-  const categoryCapMad = getActiveCategoryBudgetCap(budgets, category, nowMs);
-  const categorySpentMad = computeCategorySpentThisMonth(transactions, category, nowMs);
+  const categoryCapMad = getActiveCategoryBudgetCap(
+    budgets,
+    category,
+    nowMs,
+    payrolls,
+    preferredPaydayDay,
+  );
+  const categorySpentMad = computeCategorySpentThisMonth(
+    transactions,
+    category,
+    nowMs,
+    payrolls,
+    preferredPaydayDay,
+  );
   const categoryRemainingBeforeMad =
     categoryCapMad !== null ? round2(categoryCapMad - categorySpentMad) : null;
   const categoryRemainingAfterMad =
@@ -415,6 +455,8 @@ export function evaluateWishlistBundle({
   budgets = [],
   transactions = [],
   goals = [],
+  payrolls = [],
+  preferredPaydayDay = null,
   nowMs = Date.now(),
 }: {
   bundle: WishlistBundle;
@@ -423,6 +465,8 @@ export function evaluateWishlistBundle({
   budgets?: readonly CategoryBudget[];
   transactions?: readonly Transaction[];
   goals?: readonly Goal[];
+  payrolls?: readonly PayrollLike[];
+  preferredPaydayDay?: number | null;
   nowMs?: number;
 }): WishlistBundleEvaluation {
   const bundleItems = items.filter((item) => item.bundleId === bundle.id);
@@ -495,6 +539,8 @@ export function evaluateWishlistBundle({
     budgets,
     transactions,
     coolingOff: syntheticCoolingOff,
+    payrolls,
+    preferredPaydayDay,
     nowMs,
   });
 
@@ -522,6 +568,8 @@ export function computeWishlistSummary({
   budgets = [],
   transactions = [],
   goals = [],
+  payrolls = [],
+  preferredPaydayDay = null,
   nowMs = Date.now(),
 }: {
   items: readonly WishlistItem[];
@@ -530,6 +578,8 @@ export function computeWishlistSummary({
   budgets?: readonly CategoryBudget[];
   transactions?: readonly Transaction[];
   goals?: readonly Goal[];
+  payrolls?: readonly PayrollLike[];
+  preferredPaydayDay?: number | null;
   nowMs?: number;
 }): WishlistSummaryMetrics {
   const goalById = new Map(goals.map((g) => [g.id, g]));
@@ -586,6 +636,8 @@ export function computeWishlistSummary({
       budgets,
       transactions,
       coolingOff: cool,
+      payrolls,
+      preferredPaydayDay,
       nowMs,
     });
 
