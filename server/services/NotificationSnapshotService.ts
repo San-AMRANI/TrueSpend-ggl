@@ -20,6 +20,7 @@ import {
   type PulseSnapshotInput,
 } from '../../src/features/notifications/domain/notificationEngine.js';
 import { computePeriodBudgetReport } from '../../src/features/budgets/domain/budgetPeriodEngine.js';
+import { isCreditLiabilityWallet } from '../../src/lib/accountTaxonomy.js';
 import { netExpenseOf } from '../../src/lib/finance.js';
 import { kpiService } from './KpiService.js';
 
@@ -136,7 +137,7 @@ export class NotificationSnapshotService {
     }
 
     const totalLiquidBalance = ((kpis as any)?.accounts || [])
-      .filter((a: any) => a.type !== 'Investment')
+      .filter((a: any) => a.type !== 'Investment' && !isCreditLiabilityWallet(a))
       .reduce((sum: number, a: any) => sum + Number(a.balance ?? 0), 0);
 
     const snapshot: PulseSnapshotInput = {

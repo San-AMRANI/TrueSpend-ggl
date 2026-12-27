@@ -24,6 +24,10 @@ import {
   type PocketSweepMode,
 } from '../../src/lib/cycleCloseout.js';
 import { computeFinancialState } from '../../src/lib/financialEngine.js';
+import {
+  findPrimaryOperatingWallet,
+  isCreditLiabilityWallet,
+} from '../../src/lib/accountTaxonomy.js';
 import { categoryBudgetRepository } from '../repositories/CategoryBudgetRepository.js';
 import { debtRepository } from '../repositories/DebtRepository.js';
 import { goalRepository } from '../repositories/GoalRepository.js';
@@ -155,8 +159,8 @@ export class CycleCloseoutService {
       if (!matched) {
         throw new Error('Selected target savings wallet was not found');
       }
-      if (matched.accountSubtype === 'CreditCard' || matched.accountSubtype === 'Overdraft') {
-        throw new Error('Credit or overdraft accounts cannot be used as a savings sweep destination');
+      if (isCreditLiabilityWallet(matched)) {
+        throw new Error('Credit line accounts cannot be used as a savings sweep destination');
       }
     }
 
@@ -246,14 +250,12 @@ export class CycleCloseoutService {
         (w) =>
           w.type === 'Savings' &&
           !w.isMain &&
-          w.accountSubtype !== 'CreditCard' &&
-          w.accountSubtype !== 'Overdraft'
+          !isCreditLiabilityWallet(w)
       ) ||
       userWallets.find(
         (w) =>
           w.type === 'Savings' &&
-          w.accountSubtype !== 'CreditCard' &&
-          w.accountSubtype !== 'Overdraft'
+          !isCreditLiabilityWallet(w)
       );
 
     if (existingSavings) return existingSavings;
@@ -358,10 +360,7 @@ export class CycleCloseoutService {
     const requestedWalletId = dto.walletId || (payroll as any).walletId || null;
     const depositWallet =
       (requestedWalletId ? userWallets.find((w) => w.id === requestedWalletId) : null) ||
-      userWallets.find((w) => w.type === 'Bank' && w.isMain) ||
-      userWallets.find((w) => w.type === 'Bank') ||
-      userWallets.find((w) => w.isMain) ||
-      userWallets[0] ||
+      findPrimaryOperatingWallet(userWallets) ||
       null;
 
     const existingSavings =
@@ -372,14 +371,12 @@ export class CycleCloseoutService {
         (w) =>
           w.type === 'Savings' &&
           !w.isMain &&
-          w.accountSubtype !== 'CreditCard' &&
-          w.accountSubtype !== 'Overdraft'
+          !isCreditLiabilityWallet(w)
       ) ||
       userWallets.find(
         (w) =>
           w.type === 'Savings' &&
-          w.accountSubtype !== 'CreditCard' &&
-          w.accountSubtype !== 'Overdraft'
+          !isCreditLiabilityWallet(w)
       ) ||
       null;
 

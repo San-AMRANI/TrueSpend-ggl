@@ -8,6 +8,7 @@ import { coreAuditService } from './CoreAuditService.js';
 import { cycleCloseoutService } from './CycleCloseoutService.js';
 import { isReimbursementIncome } from '../../src/lib/finance.js';
 import { checkPayrollDateBoundaryConflict } from '../../src/lib/financialMonth.js';
+import { findPrimaryOperatingWallet } from '../../src/lib/accountTaxonomy.js';
 
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
 const autoPayrollLocks = new Map<string, Promise<number>>();
@@ -36,13 +37,7 @@ export class PayrollService {
       }
       return matched;
     }
-    return (
-      userWallets.find((w) => w.type === 'Bank' && w.isMain) ||
-      userWallets.find((w) => w.type === 'Bank') ||
-      userWallets.find((w) => w.isMain) ||
-      userWallets[0] ||
-      null
-    );
+    return findPrimaryOperatingWallet(userWallets) || null;
   }
 
   async getPayrollsForUser(userId: string) {
@@ -51,12 +46,7 @@ export class PayrollService {
       walletService.getWallets(userId),
     ]);
     const walletMap = new Map(userWallets.map((w) => [w.id, w]));
-    const defaultWallet =
-      userWallets.find((w) => w.type === 'Bank' && w.isMain) ||
-      userWallets.find((w) => w.type === 'Bank') ||
-      userWallets.find((w) => w.isMain) ||
-      userWallets[0] ||
-      null;
+    const defaultWallet = findPrimaryOperatingWallet(userWallets) || null;
 
     const enriched = [];
     for (const p of list) {

@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import type { Debt, InvestmentsData, Transaction, Wallet } from '../../types';
 import {
+  ACCOUNTING_CLASS_META,
   ACCOUNTING_CLASS_ORDER,
   computeBalanceSheetSummary,
   getAccountSubtypeMeta,
@@ -298,20 +299,23 @@ export const WalletAnalyticsPanel: React.FC<WalletAnalyticsPanelProps> = ({
                   : 'text-gray-600 dark:text-gray-400',
               bar: 'bg-rose-500',
             },
-          ].map((item) => (
-            <div key={item.cls} className="p-3.5 sm:p-4 space-y-1">
-              <div className="flex items-center justify-between gap-2 text-xs">
-                <span className="font-medium text-gray-600 dark:text-gray-300">{item.cls}</span>
-                <span className="font-mono text-[11px] text-gray-400">GL {item.code}</span>
+          ].map((item) => {
+            const clsMeta = ACCOUNTING_CLASS_META[item.cls];
+            return (
+              <div key={item.cls} className="p-3.5 sm:p-4 space-y-1">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-medium text-gray-700 dark:text-gray-200">{clsMeta.friendlyTitle}</span>
+                  <span className="font-mono text-[11px] text-gray-400">GL {item.code}</span>
+                </div>
+                <p className={`text-lg sm:text-xl font-bold font-mono tabular-nums ${item.accent}`}>
+                  {fmtMad(item.amount, 0)}
+                </p>
+                <p className="text-[11px] text-gray-500 dark:text-gray-400 font-mono tabular-nums">
+                  {item.sub}
+                </p>
               </div>
-              <p className={`text-lg sm:text-xl font-bold font-mono tabular-nums ${item.accent}`}>
-                {fmtMad(item.amount, 0)}
-              </p>
-              <p className="text-[11px] text-gray-500 dark:text-gray-400 font-mono tabular-nums">
-                {item.sub}
-              </p>
-            </div>
-          ))}
+            );
+          })}
         </div>
 
         {/* Asset Composition Proportional Bar */}

@@ -18,6 +18,7 @@ import {
 } from '../types';
 import { useNotifications } from './useNotifications';
 import { netExpenseOf } from '../lib/finance';
+import { isCreditLiabilityWallet } from '../lib/accountTaxonomy';
 import { computePeriodBudgetReport } from '../features/budgets/domain/budgetPeriodEngine';
 import {
   getRequiredSlicesForTab,
@@ -299,7 +300,7 @@ export function useDashboardData(token: string | null, experienceTier?: Experien
     }
 
     const totalLiquidBalance = ((kpis as any).accounts || [])
-      .filter((a: any) => a.type !== 'Investment')
+      .filter((a: any) => a.type !== 'Investment' && !isCreditLiabilityWallet(a))
       .reduce((s: number, a: any) => s + Number(a.balance || 0), 0);
 
     const positions = [

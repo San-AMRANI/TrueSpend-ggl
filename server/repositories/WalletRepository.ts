@@ -43,8 +43,17 @@ export class WalletRepository {
     data: Partial<{
       name: string;
       type: 'Bank' | 'Cash' | 'Savings' | 'Investment';
+      accountSubtype: string;
+      institutionName: string | null;
+      accountReference: string | null;
+      currency: string;
       isMain?: boolean;
       initialBalance?: string;
+      creditLimit?: string;
+      liabilityBalance?: string;
+      statementClosingDay?: number | null;
+      paymentDueDay?: number | null;
+      minimumPayment?: string;
       valuationStatus?: string;
       lastReconciledAt?: Date | null;
     }>
