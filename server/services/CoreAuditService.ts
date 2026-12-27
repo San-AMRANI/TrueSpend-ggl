@@ -10,6 +10,7 @@ import {
   exchangeRates,
   externalWealthItems,
   externalWealthValuations,
+  financialContexts,
   financialPositionSnapshots,
   financialReviewItems,
   financialRuleLogs,
@@ -30,6 +31,12 @@ import {
 import { pushService } from './PushService.js';
 import { getGlCodeForWallet, isCreditLiabilitySubtype } from '../../src/lib/accountTaxonomy.js';
 import { isJournalBalanced, mulMoney, roundMoney } from '../../src/lib/money.js';
+import { normalizeCategory } from '../../src/lib/categories.js';
+import { getProjectContextIds, isInMonth, netExpenseOf } from '../../src/lib/finance.js';
+import {
+  getEffectiveBudgetAmount,
+  resolveActiveBudgetPeriod,
+} from '../../src/features/budgets/domain/budgetPeriodEngine.js';
 import {
   assertValidReviewTransition,
   mapDecisionActionToTargetStatus,
@@ -2660,10 +2667,12 @@ export class CoreAuditService {
   }
 
   async evaluatePostCommitThresholds(userId: string, walletId?: string | null, category?: string | null, eventId?: string) {
-    const [userWallets, userTx, userBudgets] = await Promise.all([
+    const [userWallets, userTx, userBudgets, userPayrolls, userContexts] = await Promise.all([
       db.select().from(wallets).where(eq(wallets.userId, userId)),
       db.select().from(transactions).where(eq(transactions.userId, userId)),
       db.select().from(categoryBudgets).where(eq(categoryBudgets.userId, userId)),
+      db.select().from(payrolls).where(eq(payrolls.userId, userId)),
+      db.select().from(financialContexts).where(eq(financialContexts.userId, userId)).catch(() => []),
     ]);
 
     if (walletId) {
@@ -2687,23 +2696,57 @@ export class CoreAuditService {
 
     if (category) {
       const now = new Date();
+      const payrollLikes = userPayrolls.map((p) => ({
+        id: p.id,
+        scheduledFor:
+          p.scheduledFor instanceof Date ? p.scheduledFor.toISOString() : String(p.scheduledFor),
+        amount: Number(p.amount ?? 0),
+        status: p.status,
+      }));
+      const activePeriod = resolveActiveBudgetPeriod(payrollLikes, now);
+      const normTarget = normalizeCategory(category);
+      const projectContextIds = getProjectContextIds(userContexts as any);
+
       const monthBudget = userBudgets.find(
-        (b) => b.year === now.getUTCFullYear() && b.month === now.getUTCMonth() + 1 && b.category.toLowerCase() === category.toLowerCase()
+        (b) =>
+          b.year === activePeriod.year &&
+          b.month === activePeriod.month &&
+          normalizeCategory(b.category) === normTarget
       );
-      if (monthBudget && Number(monthBudget.amount) > 0) {
-        const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
-        const spentThisMonth = userTx
-          .filter((t) => t.type === 'Expense' && (t.category || '').toLowerCase() === category.toLowerCase() && t.createdAt && new Date(t.createdAt) >= monthStart)
-          .reduce((s, t) => s + Number(t.amount || 0), 0);
-        const limit = Number(monthBudget.amount) + Number(monthBudget.rolloverAmount || 0);
-        const pacePercent = limit > 0 ? Number(((spentThisMonth / limit) * 100).toFixed(1)) : 0;
-        await this.evaluateRulesForTrigger(userId, 'budget_pace_crossed', {
-          category,
-          pacePercent,
-          amount: Number(spentThisMonth.toFixed(2)),
-          description: `${category} at ${pacePercent}% of budget`,
-          eventId: `pace-${category}-${now.getUTCFullYear()}-${now.getUTCMonth() + 1}`,
-        });
+      if (monthBudget) {
+        const limit = getEffectiveBudgetAmount(monthBudget as any).effective;
+        if (limit > 0) {
+          const spentThisPeriod = userTx
+            .filter((t) => {
+              if (t.type !== 'Expense') return false;
+              if (t.contextId && projectContextIds.has(t.contextId)) return false;
+              if (normalizeCategory(t.category) !== normTarget) return false;
+              if (!t.createdAt) return false;
+              const createdIso =
+                t.createdAt instanceof Date ? t.createdAt.toISOString() : String(t.createdAt);
+              return isInMonth({ createdAt: createdIso }, activePeriod.year, activePeriod.month, payrollLikes);
+            })
+            .reduce(
+              (s, t) =>
+                s +
+                netExpenseOf({
+                  amount: String(t.amount ?? 0),
+                  reimbursableAmount:
+                    (t as any).reimbursableAmount != null
+                      ? String((t as any).reimbursableAmount)
+                      : undefined,
+                } as any),
+              0
+            );
+          const pacePercent = Number(((spentThisPeriod / limit) * 100).toFixed(1));
+          await this.evaluateRulesForTrigger(userId, 'budget_pace_crossed', {
+            category: normTarget,
+            pacePercent,
+            amount: Number(spentThisPeriod.toFixed(2)),
+            description: `${normTarget} at ${pacePercent}% of ${activePeriod.label} budget`,
+            eventId: `pace-${normTarget}-${activePeriod.year}-${activePeriod.month}`,
+          });
+        }
       }
     }
   }

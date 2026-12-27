@@ -627,6 +627,8 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
               wallets={kpis?.accounts || []}
               budgets={budgets}
               transactions={transactions}
+              payrolls={payrolls}
+              contexts={contexts}
               setActiveTab={setActiveTab}
               onCreateGoal={handleCreateGoal}
               onUpdateGoal={handleUpdateGoal}
@@ -646,6 +648,7 @@ export default function Dashboard({ onTabChange, activeTab: propActiveTab }: Das
               budgets={budgets}
               transactions={transactions}
               contexts={contexts}
+              payrolls={payrolls}
               isSaving={isSaving}
               setActiveTab={setActiveTab}
               openTransaction={openTransaction}

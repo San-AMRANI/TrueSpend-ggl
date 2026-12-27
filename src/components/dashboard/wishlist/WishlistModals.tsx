@@ -15,6 +15,7 @@ import type {
   FinancialContext,
   Goal,
   KPI,
+  Payroll,
   Transaction,
   Wallet,
   WishlistBundle,
@@ -493,6 +494,7 @@ export const WishlistPurchaseModal: React.FC<{
   contexts: FinancialContext[];
   budgets: CategoryBudget[];
   transactions: Transaction[];
+  payrolls?: Payroll[];
   kpis: KPI | null;
   isSaving: boolean;
   onConfirm: (payload: {
@@ -512,6 +514,7 @@ export const WishlistPurchaseModal: React.FC<{
   contexts,
   budgets,
   transactions,
+  payrolls = [],
   kpis,
   isSaving,
   onConfirm,
@@ -563,8 +566,9 @@ export const WishlistPurchaseModal: React.FC<{
       budgets,
       transactions,
       coolingOff: null,
+      payrolls,
     });
-  }, [item, actualPrice, category, linkedGoal, kpis, budgets, transactions]);
+  }, [item, actualPrice, category, linkedGoal, kpis, budgets, transactions, payrolls]);
 
   if (!item) return null;
 
@@ -1254,6 +1258,7 @@ export const WishlistBundleCheckoutModal: React.FC<{
   goals: Goal[];
   budgets: CategoryBudget[];
   transactions: Transaction[];
+  payrolls?: Payroll[];
   kpis: KPI | null;
   isSaving: boolean;
   onConfirm: (payload: {
@@ -1270,6 +1275,7 @@ export const WishlistBundleCheckoutModal: React.FC<{
   goals,
   budgets,
   transactions,
+  payrolls = [],
   kpis,
   isSaving,
   onConfirm,
@@ -1290,9 +1296,10 @@ export const WishlistBundleCheckoutModal: React.FC<{
             budgets,
             transactions,
             goals,
+            payrolls,
           })
         : null,
-    [bundle, items, kpis, budgets, transactions, goals]
+    [bundle, items, kpis, budgets, transactions, goals, payrolls]
   );
 
   useEffect(() => {

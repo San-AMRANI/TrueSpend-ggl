@@ -3,6 +3,7 @@ import { db } from '../../src/db/index.js';
 import {
   categoryBudgets,
   debts,
+  financialContexts,
   goals,
   notificationDeliveries,
   notificationPreferences,
@@ -11,12 +12,15 @@ import {
   subscriptions,
   transactions,
   users,
+  wallets,
 } from '../../src/db/schema.js';
 import {
   normalizeSmartRules,
   type NotificationSmartRules,
   type PulseSnapshotInput,
 } from '../../src/features/notifications/domain/notificationEngine.js';
+import { computePeriodBudgetReport } from '../../src/features/budgets/domain/budgetPeriodEngine.js';
+import { netExpenseOf } from '../../src/lib/finance.js';
 import { kpiService } from './KpiService.js';
 
 export class NotificationSnapshotService {
@@ -57,55 +61,77 @@ export class NotificationSnapshotService {
       eveningWrapTime: prefsRow?.eveningWrapTime,
     });
 
-    const currentYear = now.getUTCFullYear();
-    const currentMonth = now.getUTCMonth() + 1;
     const todayKey = dateKeyOverride ?? now.toISOString().slice(0, 10);
 
-    const [kpis, userBudgets, userTx, userSubs, userDebts, userGoals, userPayrolls, userPositions] =
-      await Promise.all([
-        kpiService.getKpisForUser(userRow).catch(() => null),
-        db
-          .select()
-          .from(categoryBudgets)
-          .where(
-            and(
-              eq(categoryBudgets.userId, userId),
-              eq(categoryBudgets.year, currentYear),
-              eq(categoryBudgets.month, currentMonth)
-            )
-          ),
-        db
-          .select()
-          .from(transactions)
-          .where(eq(transactions.userId, userId))
-          .orderBy(desc(transactions.createdAt))
-          .limit(300),
-        db.select().from(subscriptions).where(eq(subscriptions.userId, userId)),
-        db.select().from(debts).where(eq(debts.userId, userId)),
-        db.select().from(goals).where(eq(goals.userId, userId)),
-        db.select().from(payrolls).where(eq(payrolls.userId, userId)),
-        db
-          .select()
-          .from(stockPositions)
-          .where(eq(stockPositions.userId, userId))
-          .catch(() => []),
-      ]);
+    const [
+      kpis,
+      userBudgets,
+      userTx,
+      userSubs,
+      userDebts,
+      userGoals,
+      userPayrolls,
+      userPositions,
+      userWallets,
+      userContexts,
+    ] = await Promise.all([
+      kpiService.getKpisForUser(userRow).catch(() => null),
+      db.select().from(categoryBudgets).where(eq(categoryBudgets.userId, userId)),
+      db
+        .select()
+        .from(transactions)
+        .where(eq(transactions.userId, userId))
+        .orderBy(desc(transactions.createdAt))
+        .limit(400),
+      db.select().from(subscriptions).where(eq(subscriptions.userId, userId)),
+      db.select().from(debts).where(eq(debts.userId, userId)),
+      db.select().from(goals).where(eq(goals.userId, userId)),
+      db.select().from(payrolls).where(eq(payrolls.userId, userId)),
+      db
+        .select()
+        .from(stockPositions)
+        .where(eq(stockPositions.userId, userId))
+        .catch(() => []),
+      db.select().from(wallets).where(eq(wallets.userId, userId)).catch(() => []),
+      db.select().from(financialContexts).where(eq(financialContexts.userId, userId)).catch(() => []),
+    ]);
 
-    const spentByCategory = new Map<string, number>();
+    const normalizedTx = userTx.map((tx) => ({
+      ...tx,
+      amount: String(tx.amount ?? 0),
+      reimbursableAmount:
+        (tx as any).reimbursableAmount != null ? String((tx as any).reimbursableAmount) : undefined,
+      createdAt: tx.createdAt instanceof Date ? tx.createdAt.toISOString() : String(tx.createdAt),
+    }));
+
+    const budgetReport = computePeriodBudgetReport({
+      budgets: userBudgets.map((b) => ({
+        ...b,
+        amount: String(b.amount ?? 0),
+        rolloverAmount: b.rolloverAmount != null ? String(b.rolloverAmount) : '0',
+      })) as any,
+      transactions: normalizedTx as any,
+      payrolls: userPayrolls.map((p) => ({
+        id: p.id,
+        scheduledFor:
+          p.scheduledFor instanceof Date ? p.scheduledFor.toISOString() : String(p.scheduledFor),
+        amount: Number(p.amount ?? 0),
+        status: p.status,
+      })),
+      wallets: userWallets.map((w) => ({ id: w.id, type: w.type })),
+      contexts: userContexts as any,
+      scope: 'routine',
+      now,
+      preferredPaydayDay: userRow.payday ?? null,
+    });
+
     let todayExpenseMad = 0;
-
-    for (const tx of userTx) {
+    for (const tx of normalizedTx) {
       if (tx.type !== 'Expense') continue;
-      const dt = tx.createdAt instanceof Date ? tx.createdAt : new Date(tx.createdAt);
+      const dt = new Date(tx.createdAt);
       if (Number.isNaN(dt.getTime())) continue;
-      const amt = Number(tx.amount ?? 0);
-      if (dt.getUTCFullYear() === currentYear && dt.getUTCMonth() + 1 === currentMonth) {
-        if (tx.category) {
-          spentByCategory.set(tx.category, (spentByCategory.get(tx.category) || 0) + amt);
-        }
-      }
       if (dt.toISOString().slice(0, 10) === todayKey) {
-        todayExpenseMad += amt;
+        todayExpenseMad += netExpenseOf(tx as any);
       }
     }
 
@@ -125,11 +151,13 @@ export class NotificationSnapshotService {
       emergencyBuffer: Number((kpis as any)?.emergencyBuffer ?? userRow.emergencyBuffer ?? 0),
       totalLiquidBalance,
       todayExpenseMad,
-      budgets: userBudgets.map((b) => ({
-        category: b.category,
-        amount: Number(b.amount ?? 0),
-        spent: spentByCategory.get(b.category) ?? 0,
-      })),
+      budgets: budgetReport.livingCategories
+        .filter((c) => c.allocated > 0)
+        .map((c) => ({
+          category: c.category,
+          amount: c.allocated,
+          spent: c.spent,
+        })),
       subscriptions: userSubs.map((s) => ({
         id: s.id,
         name: s.name,

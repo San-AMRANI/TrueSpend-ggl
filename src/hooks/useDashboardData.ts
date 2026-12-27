@@ -18,6 +18,7 @@ import {
 } from '../types';
 import { useNotifications } from './useNotifications';
 import { netExpenseOf } from '../lib/finance';
+import { computePeriodBudgetReport } from '../features/budgets/domain/budgetPeriodEngine';
 import {
   getRequiredSlicesForTab,
   mergeTransactionsSlice,
@@ -274,29 +275,26 @@ export function useDashboardData(token: string | null, experienceTier?: Experien
   useEffect(() => {
     if (!kpis) return;
     const now = new Date();
-    const currentYear = now.getUTCFullYear();
-    const currentMonth = now.getUTCMonth() + 1;
     const todayKey = now.toISOString().slice(0, 10);
 
-    const monthlyBudgets = budgets.filter(
-      (b) => b.year === currentYear && b.month === currentMonth
-    );
+    const budgetReport = computePeriodBudgetReport({
+      budgets,
+      transactions,
+      payrolls,
+      wallets: (kpis as any).accounts || [],
+      contexts,
+      scope: 'routine',
+      now,
+      preferredPaydayDay: (kpis as any)?.payday ?? null,
+    });
 
-    const spentByCategory = new Map<string, number>();
     let todayExpenseMad = 0;
-
     for (const tx of transactions) {
       if (tx.type !== 'Expense') continue;
       const d = new Date(tx.createdAt);
       if (Number.isNaN(d.getTime())) continue;
-      const net = netExpenseOf(tx);
-      if (d.getUTCFullYear() === currentYear && d.getUTCMonth() + 1 === currentMonth) {
-        if (tx.category) {
-          spentByCategory.set(tx.category, (spentByCategory.get(tx.category) || 0) + net);
-        }
-      }
       if (d.toISOString().slice(0, 10) === todayKey) {
-        todayExpenseMad += net;
+        todayExpenseMad += netExpenseOf(tx);
       }
     }
 
@@ -329,11 +327,13 @@ export function useDashboardData(token: string | null, experienceTier?: Experien
       emergencyBuffer: Number((kpis as any)?.emergencyBuffer ?? 0),
       totalLiquidBalance,
       todayExpenseMad,
-      budgets: monthlyBudgets.map((b) => ({
-        category: b.category,
-        amount: Number(b.amount || 0),
-        spent: spentByCategory.get(b.category) || 0,
-      })),
+      budgets: budgetReport.livingCategories
+        .filter((c) => c.allocated > 0)
+        .map((c) => ({
+          category: c.category,
+          amount: c.allocated,
+          spent: c.spent,
+        })),
       subscriptions: subscriptions.map((s: any) => ({
         id: s.id,
         name: s.name,
@@ -368,7 +368,7 @@ export function useDashboardData(token: string | null, experienceTier?: Experien
       positions,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [kpis, budgets, transactions, subscriptions, investmentsData, debts, goals, payrolls]);
+  }, [kpis, budgets, transactions, subscriptions, investmentsData, debts, goals, payrolls, contexts]);
 
   useEffect(() => {
     fetchData();

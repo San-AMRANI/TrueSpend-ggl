@@ -1,5 +1,6 @@
 import React, { useState, useMemo } from 'react';
-import { Goal, Wallet, CategoryBudget, Transaction, DashboardTab } from '../../types';
+import { Goal, Wallet, CategoryBudget, Transaction, DashboardTab, Payroll, FinancialContext } from '../../types';
+import { computePeriodBudgetReport } from '../../features/budgets/domain/budgetPeriodEngine';
 import { Card, CardContent, CardHeader, CardTitle } from '../ui/Card';
 import { Button } from '../ui/Button';
 import {
@@ -48,6 +49,8 @@ interface GoalsTabProps {
   wallets: Wallet[];
   budgets?: CategoryBudget[];
   transactions?: Transaction[];
+  payrolls?: Payroll[];
+  contexts?: FinancialContext[];
   setActiveTab?: (tab: DashboardTab) => void;
   onCreateGoal: (payload: {
     name: string;
@@ -194,6 +197,8 @@ export const GoalsTab: React.FC<GoalsTabProps> = ({
   wallets,
   budgets = [],
   transactions = [],
+  payrolls = [],
+  contexts = [],
   setActiveTab,
   onCreateGoal,
   onUpdateGoal,
@@ -239,35 +244,29 @@ export const GoalsTab: React.FC<GoalsTabProps> = ({
   const [actionDestWalletId, setActionDestWalletId] = useState('');
   const [actionNote, setActionNote] = useState('');
 
-  // ─── Connected Budget Surplus Calculation ──────────────────────────────────
-  const now = new Date();
-  const currentMonthBudgets = useMemo(() => {
-    return (budgets || []).filter(
-      (b) => b.year === now.getFullYear() && b.month === now.getMonth() + 1
-    );
-  }, [budgets]);
+  // ─── Connected Budget Surplus Calculation (Payday-Cycle Aware) ─────────────
+  const activeBudgetReport = useMemo(
+    () =>
+      computePeriodBudgetReport({
+        budgets: budgets || [],
+        transactions: transactions || [],
+        payrolls: payrolls || [],
+        wallets,
+        contexts: contexts || [],
+        scope: 'routine',
+      }),
+    [budgets, transactions, payrolls, wallets, contexts]
+  );
 
-  const currentTotalBudget = useMemo(() => {
-    return currentMonthBudgets.reduce((s, b) => s + (parseFloat(b.amount) || 0), 0);
-  }, [currentMonthBudgets]);
-
-  const currentTotalSpent = useMemo(() => {
-    return (transactions || [])
-      .filter((tx) => {
-        if (tx.type !== 'Expense') return false;
-        const d = new Date(tx.createdAt);
-        return d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth();
-      })
-      .reduce((s, tx) => s + (parseFloat(tx.amount) || 0), 0);
-  }, [transactions]);
-
-  const availableSurplus = Math.max(0, currentTotalBudget - currentTotalSpent);
+  const currentTotalBudget = activeBudgetReport.livingAllocated;
+  const currentTotalSpent = activeBudgetReport.livingSpent;
+  const availableSurplus = Math.max(0, activeBudgetReport.livingRemaining);
 
   const handleQuickSoakSurplus = (goal: Goal) => {
     openDepositModal(goal);
     if (availableSurplus > 0) {
       setActionAmount(String(Math.round(availableSurplus)));
-      setActionNote(`Budget surplus deposit (${new Date().toLocaleString('en-US', { month: 'long' })})`);
+      setActionNote(`Budget surplus deposit (${activeBudgetReport.period.label})`);
     }
   };
 

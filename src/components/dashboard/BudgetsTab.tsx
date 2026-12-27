@@ -1,5 +1,7 @@
-import React, { useMemo, useState, useCallback, useEffect } from 'react';
+import React, { useMemo, useState, useCallback, useEffect, useRef } from 'react';
 import { CategoryBudget, Payroll, Transaction, Debt, Goal, Subscription, DashboardTab, InvestmentsData, FinancialContext } from '../../types';
+import { computeBudgetHistoryOverview } from '../../features/budgets/domain/budgetPeriodEngine';
+import { BudgetAllocationInsightsPanel } from './budgets/BudgetAllocationInsightsPanel';
 import { useAuth } from '../../context/AuthContext';
 import { dashboardService } from '../../services/api/dashboardService';
 import { SpexAvatar } from '../common/SpexAvatar';
@@ -949,7 +951,16 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
   setActiveTab,
 }) => {
   const { token, user } = useAuth();
-  const [monthRef, setMonthRef] = useState(() => getCurrentFinancialMonth(payrolls) || { year: new Date().getFullYear(), month: new Date().getMonth() + 1 });
+  const preferredPaydayDay = Number((user as any)?.payday ?? 0) || null;
+  const hasManuallyNavigatedPeriodRef = useRef(false);
+  const setCapFormRef = useRef<HTMLDivElement | null>(null);
+  const [monthRef, setMonthRef] = useState(
+    () =>
+      getCurrentFinancialMonth(payrolls, new Date(), preferredPaydayDay) || {
+        year: new Date().getFullYear(),
+        month: new Date().getMonth() + 1,
+      }
+  );
   const [budgetModel, setBudgetModel] = useState<BudgetModel>('category');
   const [pillarFilter, setPillarFilter] = useState<PillarFilter>('all');
   const [excludeProjectSpend, setExcludeProjectSpend] = useState<boolean>(true);
@@ -958,6 +969,18 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
   const [addSaving, setAddSaving] = useState(false);
   const [copyLoading, setCopyLoading] = useState(false);
   const [toast, setToast] = useState<{ msg: string; type: 'success' | 'error' } | null>(null);
+
+  // Hydrate monthRef to the real payday-to-payday period once payrolls finish loading asynchronously
+  useEffect(() => {
+    if (hasManuallyNavigatedPeriodRef.current) return;
+    const resolved = getCurrentFinancialMonth(payrolls, new Date(), preferredPaydayDay);
+    if (!resolved) return;
+    setMonthRef((prev) =>
+      prev.year === resolved.year && prev.month === resolved.month
+        ? prev
+        : { year: resolved.year, month: resolved.month }
+    );
+  }, [payrolls, preferredPaydayDay]);
 
   const [autoBudgetOpen, setAutoBudgetOpen] = useState(false);
   const [autoBudgetLoading, setAutoBudgetLoading] = useState(false);
@@ -1025,7 +1048,11 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
     setSmartCustomOverrides({});
   }, []);
 
-  const currentFM = getCurrentFinancialMonth(payrolls) || { year: new Date().getFullYear(), month: new Date().getMonth() + 1 };
+  const currentFM =
+    getCurrentFinancialMonth(payrolls, new Date(), preferredPaydayDay) || {
+      year: new Date().getFullYear(),
+      month: new Date().getMonth() + 1,
+    };
   const isCurrentMonth = monthRef.year === currentFM.year && monthRef.month === currentFM.month;
 
   const showToast = useCallback((msg: string, type: 'success' | 'error' = 'success') => {
@@ -1168,10 +1195,44 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
     [medicalProfile.planId]
   );
 
-  const navigate = (dir: -1 | 1) => setMonthRef((cur) => {
-    const d = new Date(Date.UTC(cur.year, cur.month - 1 + dir, 1));
-    return { year: d.getUTCFullYear(), month: d.getUTCMonth() + 1 };
-  });
+  const navigate = (dir: -1 | 1) => {
+    hasManuallyNavigatedPeriodRef.current = true;
+    setMonthRef((cur) => {
+      const d = new Date(Date.UTC(cur.year, cur.month - 1 + dir, 1));
+      return { year: d.getUTCFullYear(), month: d.getUTCMonth() + 1 };
+    });
+  };
+
+  const handleJumpToPeriod = useCallback((year: number, month: number) => {
+    hasManuallyNavigatedPeriodRef.current = true;
+    setMonthRef({ year, month });
+  }, []);
+
+  const handleQuickSetCap = useCallback((category: string, suggestedAmount?: number) => {
+    setNewCategory(category);
+    if (suggestedAmount !== undefined && suggestedAmount > 0) {
+      setNewAmount(String(Math.round(suggestedAmount)));
+    }
+    setCapFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }, []);
+
+  const budgetOverview = useMemo(
+    () =>
+      computeBudgetHistoryOverview({
+        budgets,
+        transactions,
+        payrolls,
+        wallets,
+        contexts,
+        year: monthRef.year,
+        month: monthRef.month,
+        scope: excludeProjectSpend ? 'routine' : 'combined',
+        preferredPaydayDay,
+        maxHistoryPeriods: 6,
+      }),
+    [budgets, transactions, payrolls, wallets, contexts, monthRef.year, monthRef.month, excludeProjectSpend, preferredPaydayDay]
+  );
+  const activePeriodReport = budgetOverview.current;
 
   // ─── Project Budget Scope & Separation ────────────────────────────────────────
   const projectContextIds = useMemo(() => getProjectContextIds(contexts), [contexts]);
@@ -1855,9 +1916,19 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
       <div className="space-y-3">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div>
-            <h2 className="text-xl font-bold tracking-tight text-gray-900 dark:text-gray-100">
-              Monthly Budget
-            </h2>
+            <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
+              <h2 className="text-xl font-bold tracking-tight text-gray-900 dark:text-gray-100">
+                Monthly Budget
+              </h2>
+              {activePeriodReport.period.dateRangeLabel && (
+                <span className="text-xs font-mono tabular-nums text-gray-500 dark:text-gray-400">
+                  {activePeriodReport.period.dateRangeLabel} · Day {activePeriodReport.period.elapsedDays}/{activePeriodReport.period.totalDays}
+                  {activePeriodReport.period.daysRemaining > 0
+                    ? ` · ${activePeriodReport.period.daysRemaining}d left`
+                    : ' · Closed'}
+                </span>
+              )}
+            </div>
             <p className="text-sm text-gray-500 dark:text-gray-400">
               Plan spending caps for Obligations &amp; Yourself — unspent salary stays retained in your bank.
             </p>
@@ -1870,7 +1941,15 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
               <Button
                 type="button"
                 variant="outline"
-                onClick={() => setMonthRef(getCurrentFinancialMonth(payrolls) || { year: new Date().getFullYear(), month: new Date().getMonth() + 1 })}
+                onClick={() => {
+                  hasManuallyNavigatedPeriodRef.current = false;
+                  setMonthRef(
+                    getCurrentFinancialMonth(payrolls, new Date(), preferredPaydayDay) || {
+                      year: new Date().getFullYear(),
+                      month: new Date().getMonth() + 1,
+                    }
+                  );
+                }}
                 className="h-9 whitespace-nowrap shrink-0 font-medium"
               >
                 {monthLabel(monthRef.year, monthRef.month)}
@@ -1995,167 +2074,321 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
           </div>
         </div>
 
-        {/* 4-Pillar Breakdown & Stacked Bar */}
-        <div className="p-4 sm:p-5 space-y-4">
-          {totalIncome > 0 && (
-            <div className="space-y-2">
-              <motion.div
-                initial={{ scaleX: 0 }}
-                animate={{ scaleX: 1 }}
-                transition={{ duration: 0.45, ease: [0.16, 1, 0.3, 1] }}
-                style={{ transformOrigin: 'left' }}
-                className="h-2.5 w-full rounded-full bg-gray-100 dark:bg-gray-800 overflow-hidden flex"
-              >
-                <div
-                  className="h-full bg-indigo-600 transition-all duration-500"
-                  style={{ width: `${Math.min(100, (fourPillar.spentOnObligations / totalIncome) * 100)}%` }}
-                  title={`Obligations: ${fourPillar.spentOnObligations.toFixed(0)} MAD`}
-                />
-                <div
-                  className="h-full bg-amber-500 transition-all duration-500"
-                  style={{ width: `${Math.min(100, (fourPillar.spentOnMyself / totalIncome) * 100)}%` }}
-                  title={`Spent on Myself: ${fourPillar.spentOnMyself.toFixed(0)} MAD`}
-                />
-                {fourPillar.excludedProjectSpent > 0 && (
-                  <div
-                    className="h-full bg-sky-500 transition-all duration-500"
-                    style={{ width: `${Math.min(100, (fourPillar.excludedProjectSpent / totalIncome) * 100)}%` }}
-                    title={`Projects (Separate): ${fourPillar.excludedProjectSpent.toFixed(0)} MAD`}
-                  />
-                )}
-                <div
-                  className="h-full bg-blue-500 transition-all duration-500"
-                  style={{ width: `${Math.min(100, (fourPillar.investedAmount / totalIncome) * 100)}%` }}
-                  title={`Invested: ${fourPillar.investedAmount.toFixed(0)} MAD`}
-                />
-                <div
-                  className="h-full bg-emerald-500 transition-all duration-500"
-                  style={{ width: `${Math.min(100, (fourPillar.totalActualRetainedAndSaved / totalIncome) * 100)}%` }}
-                  title={`Live Retained in Bank & Saved: ${fourPillar.totalActualRetainedAndSaved.toFixed(0)} MAD`}
-                />
-              </motion.div>
-              <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-[11px] text-gray-600 dark:text-gray-400 font-mono tabular-nums">
-                <span className="flex items-center gap-1.5">
-                  <span className="h-2 w-2 rounded-full bg-indigo-600" />
-                  Obligations {fourPillar.obligationsPctOfIncome.toFixed(1)}%
+        {/* Master Allocation & Live Progress Bars */}
+        <div className="p-4 sm:p-5 space-y-5">
+          {/* Bar 1: Total Allocated vs Period Income */}
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs">
+              <span className="font-semibold text-gray-800 dark:text-gray-200">
+                Total Allocated
+                <span className="ml-2 font-mono tabular-nums font-bold text-gray-900 dark:text-white">
+                  {Math.round(activePeriodReport.totalAllocated).toLocaleString()} MAD
                 </span>
-                <span className="flex items-center gap-1.5">
-                  <span className="h-2 w-2 rounded-full bg-amber-500" />
-                  Myself {fourPillar.myselfPctOfIncome.toFixed(1)}%
-                </span>
-                {fourPillar.excludedProjectSpent > 0 && (
-                  <span className="flex items-center gap-1.5 text-sky-700 dark:text-sky-400 font-medium">
-                    <span className="h-2 w-2 rounded-full bg-sky-500" />
-                    Projects {((fourPillar.excludedProjectSpent / totalIncome) * 100).toFixed(1)}%
+                {totalIncome > 0 && (
+                  <span className="font-mono tabular-nums text-gray-500 dark:text-gray-400 font-normal">
+                    {' '}/ {Math.round(totalIncome).toLocaleString()} MAD ({activePeriodReport.allocatedPctOfIncome.toFixed(0)}%)
                   </span>
                 )}
-                <span className="flex items-center gap-1.5">
-                  <span className="h-2 w-2 rounded-full bg-blue-500" />
-                  Invested {fourPillar.investedPctOfIncome.toFixed(1)}%
+              </span>
+              {totalIncome > 0 && (
+                <span
+                  className={`font-mono tabular-nums font-medium ${
+                    activePeriodReport.overAllocatedBy > 0
+                      ? 'text-red-600 dark:text-red-400'
+                      : 'text-emerald-700 dark:text-emerald-400'
+                  }`}
+                >
+                  {activePeriodReport.overAllocatedBy > 0
+                    ? `Over-allocated by ${Math.round(activePeriodReport.overAllocatedBy).toLocaleString()} MAD`
+                    : `${Math.round(activePeriodReport.unallocatedIncome).toLocaleString()} MAD unallocated (stays in bank)`}
                 </span>
-                <span className="flex items-center gap-1.5 font-medium text-emerald-700 dark:text-emerald-400">
-                  <span className="h-2 w-2 rounded-full bg-emerald-500" />
-                  Live in Bank {fourPillar.savedPctOfIncome.toFixed(1)}%
+              )}
+            </div>
+            {(() => {
+              const denom = Math.max(totalIncome, activePeriodReport.totalAllocated, 1);
+              const oblPct = (activePeriodReport.obligationsAllocated / denom) * 100;
+              const myPct = (activePeriodReport.myselfAllocated / denom) * 100;
+              const invPct = (activePeriodReport.investmentsAllocated / denom) * 100;
+              const savPct = (activePeriodReport.savingsAllocated / denom) * 100;
+              return (
+                <>
+                  <motion.div
+                    initial={{ scaleX: 0 }}
+                    animate={{ scaleX: 1 }}
+                    transition={{ duration: 0.45, ease: [0.16, 1, 0.3, 1] }}
+                    style={{ transformOrigin: 'left' }}
+                    className="h-3 w-full rounded-full bg-gray-100 dark:bg-gray-800 overflow-hidden flex"
+                  >
+                    <div
+                      className="h-full bg-indigo-600 transition-all duration-500"
+                      style={{ width: `${Math.min(100, oblPct)}%` }}
+                      title={`Obligations Cap: ${Math.round(activePeriodReport.obligationsAllocated)} MAD`}
+                    />
+                    <div
+                      className="h-full bg-amber-500 transition-all duration-500"
+                      style={{ width: `${Math.min(100, myPct)}%` }}
+                      title={`Myself Cap: ${Math.round(activePeriodReport.myselfAllocated)} MAD`}
+                    />
+                    <div
+                      className="h-full bg-blue-500 transition-all duration-500"
+                      style={{ width: `${Math.min(100, invPct)}%` }}
+                      title={`Investments Target: ${Math.round(activePeriodReport.investmentsAllocated)} MAD`}
+                    />
+                    <div
+                      className="h-full bg-emerald-500 transition-all duration-500"
+                      style={{ width: `${Math.min(100, savPct)}%` }}
+                      title={`Savings Target: ${Math.round(activePeriodReport.savingsAllocated)} MAD`}
+                    />
+                  </motion.div>
+                  <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-[11px] text-gray-600 dark:text-gray-400 font-mono tabular-nums">
+                    <span className="flex items-center gap-1.5">
+                      <span className="h-2 w-2 rounded-full bg-indigo-600" />
+                      Oblig Cap {Math.round(activePeriodReport.obligationsAllocated).toLocaleString()}
+                    </span>
+                    <span className="flex items-center gap-1.5">
+                      <span className="h-2 w-2 rounded-full bg-amber-500" />
+                      Myself Cap {Math.round(activePeriodReport.myselfAllocated).toLocaleString()}
+                    </span>
+                    {activePeriodReport.investmentsAllocated > 0 && (
+                      <span className="flex items-center gap-1.5">
+                        <span className="h-2 w-2 rounded-full bg-blue-500" />
+                        Invest Target {Math.round(activePeriodReport.investmentsAllocated).toLocaleString()}
+                      </span>
+                    )}
+                    {activePeriodReport.savingsAllocated > 0 && (
+                      <span className="flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400 font-medium">
+                        <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                        Savings Target {Math.round(activePeriodReport.savingsAllocated).toLocaleString()}
+                      </span>
+                    )}
+                    {activePeriodReport.unallocatedIncome > 0 && (
+                      <span className="flex items-center gap-1.5">
+                        <span className="h-2 w-2 rounded-full bg-gray-300 dark:bg-gray-600" />
+                        Unallocated {Math.round(activePeriodReport.unallocatedIncome).toLocaleString()}
+                      </span>
+                    )}
+                  </div>
+                </>
+              );
+            })()}
+          </div>
+
+          {/* Bar 2: Where Are We Now — Living Spend vs Living Cap with Time-Elapsed Pace Marker */}
+          {activePeriodReport.livingAllocated > 0 && (
+            <div className="space-y-2 pt-3 border-t border-gray-100 dark:border-gray-800">
+              <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs">
+                <span className="font-semibold text-gray-800 dark:text-gray-200 flex items-center gap-1.5">
+                  <BarChart3 className="h-3.5 w-3.5 text-indigo-500" />
+                  Where We Are Now ({excludeProjectSpend ? 'Routine' : 'Combined'})
+                  <span className="font-mono tabular-nums font-bold text-gray-900 dark:text-white">
+                    {Math.round(activePeriodReport.livingSpent).toLocaleString()} / {Math.round(activePeriodReport.livingAllocated).toLocaleString()} MAD
+                  </span>
+                  <span
+                    className={`font-mono tabular-nums font-semibold ${
+                      activePeriodReport.livingPctUsed > 100
+                        ? 'text-red-600 dark:text-red-400'
+                        : activePeriodReport.livingPctUsed > activePeriodReport.period.elapsedPct + 10
+                        ? 'text-amber-600 dark:text-amber-400'
+                        : 'text-emerald-600 dark:text-emerald-400'
+                    }`}
+                  >
+                    ({activePeriodReport.livingPctUsed.toFixed(0)}%)
+                  </span>
+                </span>
+                <span className="font-mono tabular-nums text-gray-600 dark:text-gray-400">
+                  Cycle time: <strong className="text-gray-900 dark:text-gray-100">{activePeriodReport.period.elapsedPct.toFixed(0)}%</strong>
+                  {activePeriodReport.period.daysRemaining > 0 && (
+                    <>
+                      {' · '}Safe burn:{' '}
+                      <strong className={activePeriodReport.livingRemaining < 0 ? 'text-red-600 dark:text-red-400' : 'text-emerald-600 dark:text-emerald-400'}>
+                        {Math.round(activePeriodReport.safeDailyBurnRemaining).toLocaleString()} MAD/day
+                      </strong>
+                    </>
+                  )}
+                </span>
+              </div>
+
+              <div className="relative pt-1">
+                <div className="h-3 w-full rounded-full bg-gray-100 dark:bg-gray-800 overflow-hidden">
+                  <div
+                    className={`h-full rounded-full transition-all duration-500 ${
+                      activePeriodReport.livingPctUsed > 100
+                        ? 'bg-red-500'
+                        : activePeriodReport.livingPctUsed > activePeriodReport.period.elapsedPct + 10
+                        ? 'bg-amber-500'
+                        : 'bg-emerald-500'
+                    }`}
+                    style={{ width: `${Math.min(100, activePeriodReport.livingPctUsed)}%` }}
+                  />
+                </div>
+                {activePeriodReport.period.elapsedPct > 0 && activePeriodReport.period.elapsedPct < 100 && (
+                  <div
+                    className="pointer-events-none absolute top-0 bottom-0 flex flex-col items-center"
+                    style={{ left: `${Math.min(99, Math.max(1, activePeriodReport.period.elapsedPct))}%` }}
+                    title={`Today: ${activePeriodReport.period.elapsedPct.toFixed(0)}% of financial period elapsed`}
+                  >
+                    <div className="h-4 w-0.5 bg-gray-900 dark:bg-white rounded-full shadow-sm" />
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-gray-500 dark:text-gray-400">
+                <span>
+                  {pace.difference > 0 ? '+' : ''}
+                  {pace.difference.toFixed(0)} MAD vs ideal today ({pace.ideal.toFixed(0)} MAD)
+                </span>
+                <span>
+                  {activePeriodReport.livingRemaining >= 0
+                    ? `${Math.round(activePeriodReport.livingRemaining).toLocaleString()} MAD left in living caps`
+                    : `${Math.round(Math.abs(activePeriodReport.livingRemaining)).toLocaleString()} MAD over living caps`}
                 </span>
               </div>
             </div>
           )}
 
-          {/* 4 Pillars Clean Grid */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          {/* 4 Pillars Clean Grid with Per-Pillar Progress Bars */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-1">
             {/* Pillar 1: Obligations */}
-            <div className="rounded-lg border border-gray-200 dark:border-gray-800 p-3.5 space-y-1">
-              <div className="flex items-center justify-between gap-2">
-                <span className="flex items-center gap-1.5 text-xs font-semibold text-gray-700 dark:text-gray-200">
-                  <span className="h-2 w-2 rounded-full bg-indigo-600" />
-                  Obligations
-                </span>
-                <span className="text-[11px] font-mono tabular-nums text-gray-500 dark:text-gray-400">
-                  {fourPillar.obligationsPctOfIncome.toFixed(1)}%
-                </span>
-              </div>
-              <p className="text-lg font-bold font-mono tabular-nums text-gray-900 dark:text-white">
-                <AnimatedMetricValue value={fourPillar.spentOnObligations} decimals={0} suffix=" MAD" />
-              </p>
-              <p className="text-[11px] text-gray-500 dark:text-gray-400 font-mono tabular-nums">
-                Cap {fourPillar.plannedObligationsBudget.toFixed(0)} ·{' '}
-                <span className={fourPillar.plannedObligationsBudget - fourPillar.spentOnObligations < 0 ? 'text-red-600 dark:text-red-400' : ''}>
-                  {fourPillar.plannedObligationsBudget - fourPillar.spentOnObligations >= 0
-                    ? `${(fourPillar.plannedObligationsBudget - fourPillar.spentOnObligations).toFixed(0)} left`
-                    : `${Math.abs(fourPillar.plannedObligationsBudget - fourPillar.spentOnObligations).toFixed(0)} over`}
-                </span>
-              </p>
-            </div>
+            {(() => {
+              const cap = fourPillar.plannedObligationsBudget;
+              const spent = fourPillar.spentOnObligations;
+              const pct = cap > 0 ? (spent / cap) * 100 : 0;
+              return (
+                <div className="rounded-lg border border-gray-200 dark:border-gray-800 p-3.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-xs font-semibold text-gray-700 dark:text-gray-200">
+                      <span className="h-2 w-2 rounded-full bg-indigo-600" />
+                      Obligations
+                    </span>
+                    <span className="text-[11px] font-mono tabular-nums text-gray-500 dark:text-gray-400">
+                      {cap > 0 ? `${pct.toFixed(0)}% cap` : `${fourPillar.obligationsPctOfIncome.toFixed(1)}% inc`}
+                    </span>
+                  </div>
+                  <p className="text-lg font-bold font-mono tabular-nums text-gray-900 dark:text-white">
+                    <AnimatedMetricValue value={spent} decimals={0} suffix=" MAD" />
+                  </p>
+                  <AnimatedProgressBar
+                    trackClassName="h-1.5 w-full rounded-full bg-gray-100 dark:bg-gray-800 overflow-hidden"
+                    percent={cap > 0 ? Math.min(100, pct) : 0}
+                    barClassName={pct > 100 ? 'bg-red-500' : pct >= 85 ? 'bg-amber-500' : 'bg-indigo-600'}
+                  />
+                  <p className="text-[11px] text-gray-500 dark:text-gray-400 font-mono tabular-nums">
+                    Cap {cap.toFixed(0)} ·{' '}
+                    <span className={cap - spent < 0 ? 'text-red-600 dark:text-red-400 font-medium' : ''}>
+                      {cap - spent >= 0
+                        ? `${(cap - spent).toFixed(0)} left`
+                        : `${Math.abs(cap - spent).toFixed(0)} over`}
+                    </span>
+                  </p>
+                </div>
+              );
+            })()}
 
             {/* Pillar 2: Spent on Myself */}
-            <div className="rounded-lg border border-gray-200 dark:border-gray-800 p-3.5 space-y-1">
-              <div className="flex items-center justify-between gap-2">
-                <span className="flex items-center gap-1.5 text-xs font-semibold text-gray-700 dark:text-gray-200">
-                  <span className="h-2 w-2 rounded-full bg-amber-500" />
-                  Spent on Myself
-                </span>
-                <span className="text-[11px] font-mono tabular-nums text-gray-500 dark:text-gray-400">
-                  {fourPillar.myselfPctOfIncome.toFixed(1)}%
-                </span>
-              </div>
-              <p className="text-lg font-bold font-mono tabular-nums text-gray-900 dark:text-white">
-                <AnimatedMetricValue value={fourPillar.spentOnMyself} decimals={0} suffix=" MAD" />
-              </p>
-              <p className="text-[11px] text-gray-500 dark:text-gray-400 font-mono tabular-nums">
-                Cap {fourPillar.plannedMyselfBudget.toFixed(0)} ·{' '}
-                <span className={fourPillar.plannedMyselfBudget - fourPillar.spentOnMyself < 0 ? 'text-red-600 dark:text-red-400' : ''}>
-                  {fourPillar.plannedMyselfBudget - fourPillar.spentOnMyself >= 0
-                    ? `${(fourPillar.plannedMyselfBudget - fourPillar.spentOnMyself).toFixed(0)} left`
-                    : `${Math.abs(fourPillar.plannedMyselfBudget - fourPillar.spentOnMyself).toFixed(0)} over`}
-                </span>
-              </p>
-            </div>
+            {(() => {
+              const cap = fourPillar.plannedMyselfBudget;
+              const spent = fourPillar.spentOnMyself;
+              const pct = cap > 0 ? (spent / cap) * 100 : 0;
+              return (
+                <div className="rounded-lg border border-gray-200 dark:border-gray-800 p-3.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-xs font-semibold text-gray-700 dark:text-gray-200">
+                      <span className="h-2 w-2 rounded-full bg-amber-500" />
+                      Spent on Myself
+                    </span>
+                    <span className="text-[11px] font-mono tabular-nums text-gray-500 dark:text-gray-400">
+                      {cap > 0 ? `${pct.toFixed(0)}% cap` : `${fourPillar.myselfPctOfIncome.toFixed(1)}% inc`}
+                    </span>
+                  </div>
+                  <p className="text-lg font-bold font-mono tabular-nums text-gray-900 dark:text-white">
+                    <AnimatedMetricValue value={spent} decimals={0} suffix=" MAD" />
+                  </p>
+                  <AnimatedProgressBar
+                    trackClassName="h-1.5 w-full rounded-full bg-gray-100 dark:bg-gray-800 overflow-hidden"
+                    percent={cap > 0 ? Math.min(100, pct) : 0}
+                    barClassName={pct > 100 ? 'bg-red-500' : pct >= 85 ? 'bg-amber-600' : 'bg-amber-500'}
+                  />
+                  <p className="text-[11px] text-gray-500 dark:text-gray-400 font-mono tabular-nums">
+                    Cap {cap.toFixed(0)} ·{' '}
+                    <span className={cap - spent < 0 ? 'text-red-600 dark:text-red-400 font-medium' : ''}>
+                      {cap - spent >= 0
+                        ? `${(cap - spent).toFixed(0)} left`
+                        : `${Math.abs(cap - spent).toFixed(0)} over`}
+                    </span>
+                  </p>
+                </div>
+              );
+            })()}
 
             {/* Pillar 3: Invested */}
-            <div className="rounded-lg border border-gray-200 dark:border-gray-800 p-3.5 space-y-1">
-              <div className="flex items-center justify-between gap-2">
-                <span className="flex items-center gap-1.5 text-xs font-semibold text-gray-700 dark:text-gray-200">
-                  <span className="h-2 w-2 rounded-full bg-blue-500" />
-                  Invested
-                </span>
-                <span className="text-[11px] font-mono tabular-nums text-gray-500 dark:text-gray-400">
-                  {fourPillar.investedPctOfIncome.toFixed(1)}%
-                </span>
-              </div>
-              <p className="text-lg font-bold font-mono tabular-nums text-gray-900 dark:text-white">
-                <AnimatedMetricValue value={fourPillar.investedAmount} decimals={0} suffix=" MAD" />
-              </p>
-              <p className="text-[11px] text-gray-500 dark:text-gray-400 font-mono tabular-nums">
-                Target {fourPillar.plannedInvestmentBudget.toFixed(0)} MAD · Portfolio
-              </p>
-            </div>
+            {(() => {
+              const target = fourPillar.plannedInvestmentBudget;
+              const actual = fourPillar.investedAmount;
+              const pct = target > 0 ? (actual / target) * 100 : 0;
+              return (
+                <div className="rounded-lg border border-gray-200 dark:border-gray-800 p-3.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-xs font-semibold text-gray-700 dark:text-gray-200">
+                      <span className="h-2 w-2 rounded-full bg-blue-500" />
+                      Invested
+                    </span>
+                    <span className="text-[11px] font-mono tabular-nums text-gray-500 dark:text-gray-400">
+                      {target > 0 ? `${pct.toFixed(0)}% goal` : `${fourPillar.investedPctOfIncome.toFixed(1)}% inc`}
+                    </span>
+                  </div>
+                  <p className="text-lg font-bold font-mono tabular-nums text-gray-900 dark:text-white">
+                    <AnimatedMetricValue value={actual} decimals={0} suffix=" MAD" />
+                  </p>
+                  <AnimatedProgressBar
+                    trackClassName="h-1.5 w-full rounded-full bg-gray-100 dark:bg-gray-800 overflow-hidden"
+                    percent={target > 0 ? Math.min(100, pct) : actual > 0 ? 100 : 0}
+                    barClassName={pct >= 100 ? 'bg-emerald-500' : 'bg-blue-500'}
+                  />
+                  <p className="text-[11px] text-gray-500 dark:text-gray-400 font-mono tabular-nums">
+                    Target {target.toFixed(0)} MAD · Portfolio
+                  </p>
+                </div>
+              );
+            })()}
 
-            {/* Pillar 4: Retained in Bank (Actual live unspent + savings transfers, consistent across Routine & Combined) */}
-            <div className="rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/40 dark:bg-emerald-950/20 p-3.5 space-y-1">
-              <div className="flex items-center justify-between gap-2">
-                <span className="flex items-center gap-1.5 text-xs font-semibold text-emerald-800 dark:text-emerald-300">
-                  <span className="h-2 w-2 rounded-full bg-emerald-500" />
-                  Retained in Bank
-                </span>
-                <span className="text-[11px] font-mono tabular-nums font-semibold text-emerald-700 dark:text-emerald-400">
-                  {fourPillar.savedPctOfIncome.toFixed(1)}%
-                </span>
-              </div>
-              <p className="text-lg font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-300">
-                <AnimatedMetricValue value={fourPillar.totalActualRetainedAndSaved} decimals={0} suffix=" MAD" />
-              </p>
-              <p className="text-[11px] text-emerald-800/80 dark:text-emerald-300/80 font-mono tabular-nums">
-                {fourPillar.plannedSavingsBudget > 0
-                  ? `Target ${fourPillar.plannedSavingsBudget.toFixed(0)} MAD`
-                  : 'Live unspent from period income'}
-                {fourPillar.explicitSavingsTx > 0 ? ` · +${fourPillar.explicitSavingsTx.toFixed(0)} saved tx` : ''}
-              </p>
-              {isCurrentMonth && livingBudgetTotal > 0 && (
-                <p className={`text-[10px] font-mono tabular-nums ${fourPillar.plannedSavingsBudget > 0 && fourPillar.protectedBankRetention < fourPillar.plannedSavingsBudget ? 'text-amber-700 dark:text-amber-400' : 'text-emerald-700/75 dark:text-emerald-400/75'}`}>
-                  Min left if all caps spent: {fourPillar.protectedBankRetention.toFixed(0)} MAD
-                </p>
-              )}
-            </div>
+            {/* Pillar 4: Retained in Bank (Actual live unspent + savings transfers) */}
+            {(() => {
+              const target = fourPillar.plannedSavingsBudget;
+              const actual = fourPillar.totalActualRetainedAndSaved;
+              const pct = target > 0 ? (actual / target) * 100 : fourPillar.savedPctOfIncome;
+              return (
+                <div className="rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/40 dark:bg-emerald-950/20 p-3.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-xs font-semibold text-emerald-800 dark:text-emerald-300">
+                      <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                      Retained in Bank
+                    </span>
+                    <span className="text-[11px] font-mono tabular-nums font-semibold text-emerald-700 dark:text-emerald-400">
+                      {target > 0 ? `${Math.min(999, pct).toFixed(0)}% goal` : `${fourPillar.savedPctOfIncome.toFixed(1)}% inc`}
+                    </span>
+                  </div>
+                  <p className="text-lg font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-300">
+                    <AnimatedMetricValue value={actual} decimals={0} suffix=" MAD" />
+                  </p>
+                  <AnimatedProgressBar
+                    trackClassName="h-1.5 w-full rounded-full bg-emerald-100 dark:bg-emerald-950/60 overflow-hidden"
+                    percent={Math.min(100, Math.max(0, pct))}
+                    barClassName="bg-emerald-500"
+                  />
+                  <p className="text-[11px] text-emerald-800/80 dark:text-emerald-300/80 font-mono tabular-nums">
+                    {target > 0
+                      ? `Target ${target.toFixed(0)} MAD`
+                      : 'Live unspent from period income'}
+                    {fourPillar.explicitSavingsTx > 0 ? ` · +${fourPillar.explicitSavingsTx.toFixed(0)} saved tx` : ''}
+                  </p>
+                  {isCurrentMonth && livingBudgetTotal > 0 && (
+                    <p className={`text-[10px] font-mono tabular-nums ${target > 0 && fourPillar.protectedBankRetention < target ? 'text-amber-700 dark:text-amber-400' : 'text-emerald-700/75 dark:text-emerald-400/75'}`}>
+                      Min left if all caps spent: {fourPillar.protectedBankRetention.toFixed(0)} MAD
+                    </p>
+                  )}
+                </div>
+              );
+            })()}
           </div>
 
           {/* Transparent Cash Reconciliation Line */}
@@ -2177,36 +2410,22 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
             </div>
           )}
         </div>
-
-        {/* Integrated Living Consumption Pace Strip */}
-        {livingBudgetTotal > 0 && (
-          <div className="px-4 py-3 sm:px-5 bg-gray-50/50 dark:bg-gray-900/40 space-y-1.5">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="font-medium text-gray-700 dark:text-gray-300 flex items-center gap-1.5">
-                <BarChart3 className="h-3.5 w-3.5 text-indigo-500" />
-                Living Spending Pace
-              </span>
-              <span className={`font-semibold font-mono tabular-nums ${pace.difference > 0 ? 'text-red-600 dark:text-red-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
-                {pace.difference > 0 ? '+' : ''}{pace.difference.toFixed(0)} MAD vs ideal today ({pace.ideal.toFixed(0)} MAD)
-              </span>
-            </div>
-            <div className="flex items-center gap-3">
-              <AnimatedProgressBar
-                className="flex-1"
-                trackClassName="h-2 w-full rounded-full bg-gray-200 dark:bg-gray-800 overflow-hidden"
-                percent={livingBudgetTotal > 0 ? (livingSpentTotal / livingBudgetTotal) * 100 : 0}
-                barClassName={livingSpentTotal > livingBudgetTotal ? 'bg-red-500' : pace.difference > 0 ? 'bg-amber-500' : 'bg-emerald-500'}
-              />
-              <span className="text-xs tabular-nums font-mono text-gray-500 dark:text-gray-400 shrink-0">
-                {livingBudgetTotal > 0 ? `${Math.min(100, (livingSpentTotal / livingBudgetTotal) * 100).toFixed(0)}%` : '—'}
-              </span>
-            </div>
-          </div>
-        )}
       </div>
 
+      {/* ── Section 2.5: Rich Budget Allocation Insights & Period Comparison ── */}
+      <BudgetAllocationInsightsPanel
+        overview={budgetOverview}
+        excludeProjectSpend={excludeProjectSpend}
+        onToggleScope={setExcludeProjectSpend}
+        onJumpToPeriod={handleJumpToPeriod}
+        onQuickSetCap={handleQuickSetCap}
+      />
+
       {/* ── Section 3: Quick Set / Update Category Budget Bar ── */}
-      <div className="rounded-xl border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 p-4 space-y-3">
+      <div
+        ref={setCapFormRef}
+        className="rounded-xl border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 p-4 space-y-3"
+      >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">
             <h3 className="text-sm font-semibold text-gray-900 dark:text-gray-100">

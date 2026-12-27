@@ -49,6 +49,7 @@ import {
   summarizeMedicalPeriod,
 } from './medicalInsurance.js';
 import { buildFullLedgerArchiveForSpex } from '../features/intelligence/domain/fullLedgerContextBuilder.js';
+import { computeBudgetHistoryOverview } from '../features/budgets/domain/budgetPeriodEngine.js';
 
 export type AiDataFocusScope =
   | 'all'
@@ -193,6 +194,24 @@ export function buildAiContextSnapshot({
     investmentsData,
     contexts,
   });
+
+  // Canonical payday-to-payday budget allocation & progress engine (current + up to 6 recent financial periods)
+  const budgetOverview = computeBudgetHistoryOverview({
+    budgets,
+    transactions,
+    payrolls,
+    wallets: kpis?.accounts || [],
+    contexts,
+    year: current?.year,
+    month: current?.month,
+    scope: 'routine',
+    now: nowDate,
+    preferredPaydayDay,
+    maxHistoryPeriods: 6,
+  });
+  const sortedBudgetsNewestFirst = [...budgets].sort(
+    (a, b) => b.year * 100 + b.month - (a.year * 100 + a.month)
+  );
 
   // Aggregate category-by-category NET spending (after deducting linked reimbursements) across active period and all-time
   const periodCategoryTotals: Record<string, { spentMad: number; count: number }> = {};
@@ -1074,15 +1093,82 @@ export function buildAiContextSnapshot({
         payroll.varianceAmount != null ? amountOf(payroll.varianceAmount) : null,
     })),
 
-    budgets:
-      hasScope('budgets') || isAll
-        ? budgets.slice(0, 50).map((budget) => ({
-            category: budget.category,
-            amount: amountOf(budget.amount),
-            year: budget.year,
-            month: budget.month,
-          }))
-        : [],
+    budgetAllocations: {
+      activePeriod: {
+        year: budgetOverview.current.period.year,
+        month: budgetOverview.current.period.month,
+        label: budgetOverview.current.period.label,
+        dateRange: budgetOverview.current.period.dateRangeLabel,
+        elapsedDays: budgetOverview.current.period.elapsedDays,
+        totalDays: budgetOverview.current.period.totalDays,
+        daysRemaining: budgetOverview.current.period.daysRemaining,
+        elapsedPct: budgetOverview.current.period.elapsedPct,
+      },
+      summary: {
+        periodIncomeMad: budgetOverview.current.periodIncome,
+        totalAllocatedMad: budgetOverview.current.totalAllocated,
+        allocatedPctOfIncome: budgetOverview.current.allocatedPctOfIncome,
+        unallocatedIncomeMad: budgetOverview.current.unallocatedIncome,
+        overAllocatedByMad: budgetOverview.current.overAllocatedBy,
+        livingAllocatedMad: budgetOverview.current.livingAllocated,
+        routineLivingSpentMad: budgetOverview.current.routineLivingSpent,
+        routineLivingRemainingMad: budgetOverview.current.livingRemaining,
+        routineLivingPctUsed: budgetOverview.current.routineLivingPctUsed,
+        projectExcludedSpentMad: budgetOverview.current.projectExcludedSpent,
+        combinedLivingSpentMad: budgetOverview.current.combinedLivingSpent,
+        combinedLivingPctUsed: budgetOverview.current.combinedLivingPctUsed,
+        obligationsAllocatedMad: budgetOverview.current.obligationsAllocated,
+        obligationsSpentMad: budgetOverview.current.obligationsSpent,
+        obligationsPctUsed: budgetOverview.current.obligationsPctUsed,
+        myselfAllocatedMad: budgetOverview.current.myselfAllocated,
+        myselfSpentMad: budgetOverview.current.myselfSpent,
+        myselfPctUsed: budgetOverview.current.myselfPctUsed,
+        wealthAllocatedMad: budgetOverview.current.wealthAllocated,
+        savingsTargetMad: budgetOverview.current.savingsAllocated,
+        savingsActualMad: budgetOverview.current.savingsActual,
+        investmentsTargetMad: budgetOverview.current.investmentsAllocated,
+        investmentsActualMad: budgetOverview.current.investmentsActual,
+        unbudgetedSpentMad: budgetOverview.current.unbudgetedSpent,
+        avgDailyLivingSpendMad: budgetOverview.current.avgDailyLivingSpend,
+        safeDailyBurnRemainingMad: budgetOverview.current.safeDailyBurnRemaining,
+        projectedLivingSpendMad: budgetOverview.current.projectedLivingSpend,
+        projectedVarianceVsCapMad: budgetOverview.current.projectedVarianceVsCap,
+        budgetedCategoryCount: budgetOverview.current.budgetedCategoryCount,
+        onTrackCategoryCount: budgetOverview.current.onTrackCategoryCount,
+        overCapCategoryCount: budgetOverview.current.overCapCategories.length,
+        pacingAheadCategoryCount: budgetOverview.current.pacingAheadCategories.length,
+      },
+      categories: budgetOverview.current.categories.map((c) => ({
+        category: c.category,
+        pillar: c.pillar,
+        allocatedMad: c.allocated,
+        baseBudgetMad: c.baseBudget,
+        rolloverMad: c.rolloverAmount,
+        spentMad: c.spent,
+        remainingMad: c.remaining,
+        pctUsed: c.pctUsed,
+        paceDeltaPct: c.paceDeltaPct,
+        status: c.status,
+        txCount: c.txCount,
+      })),
+      unbudgetedCategories: budgetOverview.current.unbudgetedCategories.map((c) => ({
+        category: c.category,
+        pillar: c.pillar,
+        spentMad: c.spent,
+        txCount: c.txCount,
+      })),
+      previousPeriodComparison: budgetOverview.previousDelta,
+      historicalPeriods: budgetOverview.historicalPeriods,
+    },
+
+    budgets: sortedBudgetsNewestFirst.slice(0, 120).map((budget) => ({
+      category: budget.category,
+      amount: amountOf(budget.amount),
+      rolloverEnabled: Boolean(budget.rolloverEnabled),
+      rolloverAmount: amountOf(budget.rolloverAmount),
+      year: budget.year,
+      month: budget.month,
+    })),
 
     emergencyBuffer: kpis ? amountOf(kpis.emergencyBuffer) : 0,
 
@@ -1209,6 +1295,8 @@ export function buildAiContextSnapshot({
         budgets,
         transactions,
         goals,
+        payrolls,
+        preferredPaydayDay,
       });
       const goalById = new Map(goals.map((g) => [g.id, g]));
       const contextById = new Map(contexts.map((c) => [c.id, c]));
@@ -1226,6 +1314,8 @@ export function buildAiContextSnapshot({
             budgets,
             transactions,
             coolingOff: cool,
+            payrolls,
+            preferredPaydayDay,
           });
           return {
             id: item.id,
@@ -1254,6 +1344,8 @@ export function buildAiContextSnapshot({
             budgets,
             transactions,
             goals,
+            payrolls,
+            preferredPaydayDay,
           });
           return {
             id: b.id,
