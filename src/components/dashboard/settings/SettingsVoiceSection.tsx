@@ -469,32 +469,15 @@ export const SettingsVoiceSection: React.FC<SettingsVoiceSectionProps> = ({ show
         <div className="px-5 sm:px-6 py-3.5 flex items-center justify-between gap-4">
           <div className="min-w-0">
             <p className="text-sm font-medium text-gray-900 dark:text-white">
-              Use On-Device Voice in Live Voice Mode
+              Live Voice Calls Use Native Gemini Stream
             </p>
             <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
-              Speak Live Voice turns in real time with {activeVoice.name} whenever streaming transcripts arrive.
+              On-device voices above read AI Chat replies and SPEX facts aloud. Live calls always stream Gemini Live&apos;s native voice directly in real time.
             </p>
           </div>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={voiceSettings.preferLocalLiveVoice}
-            aria-label="Toggle on-device voice in live voice mode"
-            onClick={() =>
-              updateVoiceSettings({
-                preferLocalLiveVoice: !voiceSettings.preferLocalLiveVoice,
-              })
-            }
-            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 cursor-pointer ${
-              voiceSettings.preferLocalLiveVoice ? 'bg-indigo-600' : 'bg-gray-300 dark:bg-gray-700'
-            }`}
-          >
-            <span
-              className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
-                voiceSettings.preferLocalLiveVoice ? 'translate-x-4.5' : 'translate-x-0.5'
-              }`}
-            />
-          </button>
+          <span className="text-xs font-medium text-emerald-600 dark:text-emerald-400 shrink-0">
+            Stream Native
+          </span>
         </div>
 
         <div className="px-5 sm:px-6 py-3.5 flex items-center justify-between gap-4">

@@ -536,7 +536,7 @@ export async function streamLiveVoiceTurn(
     return;
   }
 
-  onEvent({ type: 'ready', transport: 'sse', voiceName });
+  onEvent({ type: 'ready', transport: 'sse', model: MODEL_LIVE, voiceName });
 
   // 1. Primary: low-latency Gemini 4 Live burst session over SSE (when GEMINI_API_KEY is available)
   let liveOk = false;

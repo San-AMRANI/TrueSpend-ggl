@@ -235,7 +235,7 @@ export const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
   spexSpeakAlerts: false,
   spexFactSpeakDetail: 'full',
   respectPrivacyMode: true,
-  preferLocalLiveVoice: true,
+  preferLocalLiveVoice: false,
 };
 
 export function isValidMesmVoiceId(value: unknown): value is MesmVoiceId {

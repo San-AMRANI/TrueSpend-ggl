@@ -248,3 +248,32 @@ test('appendLiveTranscriptFragment merges incremental and cumulative Gemini Live
   assert.equal(formatCallDuration(612), '10:12');
 });
 
+test('Live Voice Calls always play native streamed Gemini Live audio instead of gating behind local TTS voice settings', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { DEFAULT_VOICE_SETTINGS } = await import('../src/lib/voiceSettings.js');
+
+  assert.equal(
+    DEFAULT_VOICE_SETTINGS.preferLocalLiveVoice,
+    false,
+    'Live Voice Calls must default to native Gemini Live stream audio',
+  );
+
+  const modalPath = path.resolve(process.cwd(), 'src/components/chat/LiveVoiceSessionModal.tsx');
+  const modalSource = fs.readFileSync(modalPath, 'utf8');
+
+  assert.equal(
+    modalSource.includes('preferLocalLiveVoice'),
+    false,
+    'LiveVoiceSessionModal must not gate native streamed audio behind preferLocalLiveVoice',
+  );
+  assert.equal(
+    modalSource.includes('preferLocal'),
+    false,
+    'LiveVoiceSessionModal must not skip scheduleOutputPcmChunk via preferLocal',
+  );
+  assert.ok(
+    modalSource.includes('scheduleOutputPcmChunk(msg.audio, msg.mimeType)'),
+    'LiveVoiceSessionModal must immediately schedule incoming Gemini Live audio chunks',
+  );
+});

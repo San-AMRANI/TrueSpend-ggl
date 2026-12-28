@@ -41,9 +41,7 @@ import {
   shouldFallbackFromWebSocketToSse,
 } from '../../lib/liveVoiceHelpers';
 import { useVoiceSettings } from '../../hooks/useVoiceSettings';
-import { MESM_VOICES, getMesmVoiceById, type MesmVoiceId } from '../../lib/voiceSettings';
 import { speakText, stopAllSpeech } from '../../lib/speechEngine';
-import { mesmTts } from '../../lib/mesmTtsEngine';
 
 export const GEMINI_LIVE_VOICES = [
   { id: 'Zephyr', label: 'Zephyr', tone: 'Bright & Clear' },
@@ -141,7 +139,7 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
   const [showTranscriptDrawer, setShowTranscriptDrawer] = useState(false);
   const [callSeconds, setCallSeconds] = useState(0);
   const [typedPrompt, setTypedPrompt] = useState('');
-  const { voiceSettings, updateVoiceSettings } = useVoiceSettings();
+  const { voiceSettings } = useVoiceSettings();
   const [selectedVoice, setSelectedVoice] = useState<GeminiLiveVoiceId>(() => {
     try {
       const saved = localStorage.getItem('truespend_live_voice') as GeminiLiveVoiceId | null;
@@ -613,13 +611,8 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
       }
 
       if (msg.audio) {
-        const preferLocal =
-          transportModeRef.current === 'sse' &&
-          voiceSettingsRef.current.preferLocalLiveVoice &&
-          voiceSettingsRef.current.engine === 'mesm-tts';
-        if (!preferLocal) {
-          scheduleOutputPcmChunk(msg.audio, msg.mimeType);
-        }
+        // Always play the original native Gemini Live audio stream immediately as chunks arrive
+        scheduleOutputPcmChunk(msg.audio, msg.mimeType);
       }
 
       if (msg.interrupted) {
@@ -681,6 +674,7 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
       }
       isSessionReadyRef.current = false;
       isTurnBusyRef.current = false;
+      receivedAudioForTurnRef.current = false;
       resetVadState();
       flushCompletedTurn();
       stopQueuedOutputAudio();
@@ -786,6 +780,7 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
       if (isTurnBusyRef.current) return;
 
       isTurnBusyRef.current = true;
+      receivedAudioForTurnRef.current = false;
       setErrorMessage(null);
       setStatus('processing');
 
@@ -1014,9 +1009,6 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
 
       try {
         unlockOutputAudio();
-        if (voiceSettingsRef.current.engine === 'mesm-tts') {
-          void mesmTts.warmUp(voiceSettingsRef.current.voiceId);
-        }
 
         // 1. Ensure a non-expired access token before opening WebSocket or SSE
         const freshToken = await resolveFreshToken();
@@ -1488,6 +1480,7 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
       sseAbortRef.current = null;
     }
     isTurnBusyRef.current = false;
+    receivedAudioForTurnRef.current = false;
     stopQueuedOutputAudio();
     setStatus('ready');
   };
@@ -1526,9 +1519,6 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
   const isConnected = status === 'ready' || status === 'speaking' || status === 'processing';
   const isListeningActive =
     status === 'ready' && !isMuted && (isVadSpeaking || micLevel > 0.04);
-
-  const showLocalVoiceSelector =
-    transportMode === 'sse' && voiceSettings.preferLocalLiveVoice;
 
   const activeCaptionSpeaker = liveAssistantTranscript
     ? 'Spex'
@@ -1577,7 +1567,7 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
               <h3 className="text-sm font-semibold tracking-tight text-slate-900 dark:text-slate-50 truncate">
                 Spex Live
               </h3>
-              {isConnected && transportMode === 'websocket' && (
+              {isConnected && (
                 <span
                   aria-label="Live stream connected"
                   className="w-2 h-2 rounded-full bg-emerald-500 shrink-0"
@@ -1588,9 +1578,7 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
               <span className="truncate">
                 {transportMode === 'websocket'
                   ? `Gemini Live (${activeModel})`
-                  : showLocalVoiceSelector
-                    ? `${getMesmVoiceById(voiceSettings.voiceId).name} · HTTPS Voice`
-                    : 'Gemini Voice · HTTPS'}
+                  : `Gemini Live Stream (${activeModel})`}
               </span>
               {isConnected && (
                 <>
@@ -1604,37 +1592,18 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            {showLocalVoiceSelector ? (
-              <select
-                aria-label="Select AI voice"
-                value={voiceSettings.voiceId}
-                onChange={(e) => {
-                  const nextId = e.target.value as MesmVoiceId;
-                  updateVoiceSettings({ voiceId: nextId, engine: 'mesm-tts' });
-                  void mesmTts.warmUp(nextId);
-                }}
-                className="h-9 px-2.5 rounded-xl text-xs font-medium border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-              >
-                {MESM_VOICES.map((voice) => (
-                  <option key={voice.id} value={voice.id}>
-                    {voice.name} ({voice.accent.toUpperCase()})
-                  </option>
-                ))}
-              </select>
-            ) : (
-              <select
-                aria-label="Select Gemini Live voice"
-                value={selectedVoice}
-                onChange={(e) => handleVoiceChange(e.target.value as GeminiLiveVoiceId)}
-                className="h-9 px-2.5 rounded-xl text-xs font-medium border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer"
-              >
-                {GEMINI_LIVE_VOICES.map((voice) => (
-                  <option key={voice.id} value={voice.id}>
-                    {voice.label} — {voice.tone}
-                  </option>
-                ))}
-              </select>
-            )}
+            <select
+              aria-label="Select Gemini Live voice"
+              value={selectedVoice}
+              onChange={(e) => handleVoiceChange(e.target.value as GeminiLiveVoiceId)}
+              className="h-9 px-2.5 rounded-xl text-xs font-medium border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer"
+            >
+              {GEMINI_LIVE_VOICES.map((voice) => (
+                <option key={voice.id} value={voice.id}>
+                  {voice.label} — {voice.tone}
+                </option>
+              ))}
+            </select>
 
             <button
               type="button"
