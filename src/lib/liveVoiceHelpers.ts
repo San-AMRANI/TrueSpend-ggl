@@ -299,7 +299,7 @@ export function decodeBase64AudioToPcmFloat32(
  * Produces a bounded, valid JSON string for Live Voice system instructions without
  * cutting JSON syntax mid-object or overflowing WebSocket setup frames.
  */
-export function compactLiveContext(contextData: unknown, maxChars: number = 32_000): string {
+export function compactLiveContext(contextData: unknown, maxChars: number = 85_000): string {
   if (!contextData || typeof contextData !== 'object') {
     return typeof contextData === 'string' && contextData.trim()
       ? contextData.slice(0, maxChars)
@@ -313,26 +313,27 @@ export function compactLiveContext(contextData: unknown, maxChars: number = 32_0
     const record = contextData as Record<string, unknown>;
     const compacted: Record<string, unknown> = {};
     const arrayLimits: Record<string, number> = {
-      currentPeriodTransactions: 24,
-      allRecentTransactions: 16,
-      recentTransactions: 16,
-      positions: 22,
-      recentTrades: 14,
-      manualStockOrders: 12,
-      wallets: 16,
-      budgets: 24,
-      categoryBudgets: 24,
-      debts: 18,
-      goals: 16,
-      subscriptions: 18,
-      payrolls: 12,
-      historicalFinancialPeriods: 8,
-      spendingContexts: 10,
+      currentPeriodTransactions: 45,
+      allRecentTransactions: 30,
+      recentTransactions: 30,
+      positions: 30,
+      recentTrades: 18,
+      manualStockOrders: 15,
+      wallets: 24,
+      budgets: 32,
+      categoryBudgets: 32,
+      debts: 24,
+      goals: 20,
+      subscriptions: 24,
+      payrolls: 16,
+      historicalFinancialPeriods: 10,
+      spendingContexts: 14,
     };
 
     for (const [key, val] of Object.entries(record)) {
+      if (key === 'fullLedgerArchive') continue;
       if (Array.isArray(val)) {
-        const limit = arrayLimits[key] ?? 12;
+        const limit = arrayLimits[key] ?? 16;
         compacted[key] = val.slice(0, limit);
       } else {
         compacted[key] = val;
@@ -346,7 +347,7 @@ export function compactLiveContext(contextData: unknown, maxChars: number = 32_0
     for (const key of Object.keys(compacted)) {
       const val = compacted[key];
       if (Array.isArray(val)) {
-        compacted[key] = val.slice(0, 6);
+        compacted[key] = val.slice(0, 8);
       }
       if (JSON.stringify(compacted).length <= maxChars) break;
     }
@@ -354,8 +355,11 @@ export function compactLiveContext(contextData: unknown, maxChars: number = 32_0
     const secondPass = JSON.stringify(compacted);
     if (secondPass.length <= maxChars) return secondPass;
 
-    // Final deterministic priority pick
+    // Final deterministic priority pick covering all 360° TrueSpend domains
     const priorityKeys = [
+      'asOf',
+      'dayOfWeek',
+      'currency',
       'userProfile',
       'financialPeriod',
       'kpis',
@@ -364,17 +368,23 @@ export function compactLiveContext(contextData: unknown, maxChars: number = 32_0
       'unifiedNetWorthBreakdown',
       'safeToSpend',
       'wallets',
+      'budgetOverview',
+      'budgets',
+      'categoryBudgets',
+      'medicalInsurance',
       'externalWealth',
       'operationalRadar',
       'stockPortfolio',
+      'investments',
       'historicalFinancialPeriods',
       'predictiveForecast',
-      'budgets',
-      'categoryBudgets',
       'payrolls',
       'debts',
       'goals',
       'subscriptions',
+      'spendingContexts',
+      'wishlist',
+      'merchantIntelligence',
       'currentPeriodTransactions',
     ];
     const slim: Record<string, unknown> = {};

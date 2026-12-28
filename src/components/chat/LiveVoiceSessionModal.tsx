@@ -169,7 +169,11 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
   const outputAnalyserRef = useRef<AnalyserNode | null>(null);
   const audioScheduleChainRef = useRef<Promise<void>>(Promise.resolve());
   const audioGenerationRef = useRef<number>(0);
+  const pendingScheduledChunksRef = useRef<number>(0);
+  const lastAiAudioEndedAtRef = useRef<number>(0);
+  const bargeInFrameCountRef = useRef<number>(0);
   const receivedAudioForTurnRef = useRef<boolean>(false);
+  const receivedOutputTranscriptForTurnRef = useRef<boolean>(false);
   const speechSynthesisActiveRef = useRef<boolean>(false);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const processorRef = useRef<ScriptProcessorNode | null>(null);
@@ -196,6 +200,7 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
 
   // Acoustic canvas & transcript auto-scroll refs
   const visualizerCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const activeCaptionEndRef = useRef<HTMLDivElement | null>(null);
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
 
   // VAD buffers for SSE voice turn capture
@@ -234,8 +239,9 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
     return () => window.clearInterval(timer);
   }, [isOpen, status]);
 
-  // Auto-scroll transcript drawer when open
+  // Auto-scroll live subtitle box and transcript drawer so the latest spoken words stay visible
   useEffect(() => {
+    activeCaptionEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
     if (showTranscriptDrawer) {
       transcriptEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }
@@ -313,6 +319,9 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
 
   const stopQueuedOutputAudio = useCallback(() => {
     audioGenerationRef.current += 1;
+    pendingScheduledChunksRef.current = 0;
+    lastAiAudioEndedAtRef.current = 0;
+    bargeInFrameCountRef.current = 0;
     activeSourcesRef.current.forEach((src) => {
       try {
         src.stop();
@@ -504,52 +513,61 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
       if (decoded.samples.length === 0) return;
 
       receivedAudioForTurnRef.current = true;
+      pendingScheduledChunksRef.current += 1;
       const myGeneration = audioGenerationRef.current;
 
       audioScheduleChainRef.current = audioScheduleChainRef.current
         .then(async () => {
-          if (audioGenerationRef.current !== myGeneration || isSpeakerMutedRef.current) return;
-          const outCtx = ensureOutputAudioContext();
-          if (outCtx.state === 'suspended') {
-            await outCtx.resume().catch(() => {});
-          }
-          if (
-            audioGenerationRef.current !== myGeneration ||
-            outCtx.state === 'closed' ||
-            isSpeakerMutedRef.current
-          ) {
-            return;
-          }
-
-          const destination = outputGainRef.current || outCtx.destination;
-          const audioBuffer = outCtx.createBuffer(1, decoded.samples.length, decoded.sampleRate);
-          audioBuffer.getChannelData(0).set(decoded.samples);
-
-          const source = outCtx.createBufferSource();
-          source.buffer = audioBuffer;
-          source.connect(destination);
-
-          const now = outCtx.currentTime;
-          const startAt = Math.max(now + 0.015, nextStartTimeRef.current);
-          nextStartTimeRef.current = startAt + audioBuffer.duration;
-
-          activeSourcesRef.current.add(source);
-          setStatus('speaking');
-
-          source.onended = () => {
-            activeSourcesRef.current.delete(source);
-            if (
-              activeSourcesRef.current.size === 0 &&
-              !speechSynthesisActiveRef.current &&
-              !isTurnBusyRef.current
-            ) {
-              setStatus((prev) => (prev === 'speaking' ? 'ready' : prev));
+          try {
+            if (audioGenerationRef.current !== myGeneration || isSpeakerMutedRef.current) return;
+            const outCtx = ensureOutputAudioContext();
+            if (outCtx.state === 'suspended') {
+              await outCtx.resume().catch(() => {});
             }
-          };
+            if (
+              audioGenerationRef.current !== myGeneration ||
+              outCtx.state === 'closed' ||
+              isSpeakerMutedRef.current
+            ) {
+              return;
+            }
 
-          source.start(startAt);
+            const destination = outputGainRef.current || outCtx.destination;
+            const audioBuffer = outCtx.createBuffer(1, decoded.samples.length, decoded.sampleRate);
+            audioBuffer.getChannelData(0).set(decoded.samples);
+
+            const source = outCtx.createBufferSource();
+            source.buffer = audioBuffer;
+            source.connect(destination);
+
+            const now = outCtx.currentTime;
+            const startAt = Math.max(now + 0.015, nextStartTimeRef.current);
+            nextStartTimeRef.current = startAt + audioBuffer.duration;
+
+            activeSourcesRef.current.add(source);
+            setStatus('speaking');
+
+            source.onended = () => {
+              activeSourcesRef.current.delete(source);
+              lastAiAudioEndedAtRef.current = Date.now();
+              if (
+                activeSourcesRef.current.size === 0 &&
+                pendingScheduledChunksRef.current === 0 &&
+                !speechSynthesisActiveRef.current &&
+                !isTurnBusyRef.current
+              ) {
+                setStatus((prev) => (prev === 'speaking' ? 'ready' : prev));
+              }
+            };
+
+            source.start(startAt);
+          } finally {
+            pendingScheduledChunksRef.current = Math.max(0, pendingScheduledChunksRef.current - 1);
+          }
         })
-        .catch(() => {});
+        .catch(() => {
+          pendingScheduledChunksRef.current = Math.max(0, pendingScheduledChunksRef.current - 1);
+        });
     },
     [ensureOutputAudioContext],
   );
@@ -585,6 +603,7 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
           flushCompletedTurn();
         }
         receivedAudioForTurnRef.current = false;
+        receivedOutputTranscriptForTurnRef.current = false;
         userTranscriptAccRef.current = appendLiveTranscriptFragment(
           userTranscriptAccRef.current,
           msg.text,
@@ -594,6 +613,7 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
       }
 
       if (msg.type === 'output_transcript' && msg.text) {
+        receivedOutputTranscriptForTurnRef.current = true;
         assistantTranscriptAccRef.current = appendLiveTranscriptFragment(
           assistantTranscriptAccRef.current,
           msg.text,
@@ -602,7 +622,7 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
         return;
       }
 
-      if (msg.type === 'text' && msg.text && !assistantTranscriptAccRef.current) {
+      if (msg.type === 'text' && msg.text && !receivedOutputTranscriptForTurnRef.current) {
         assistantTranscriptAccRef.current = appendLiveTranscriptFragment(
           assistantTranscriptAccRef.current,
           msg.text,
@@ -616,6 +636,7 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
       }
 
       if (msg.interrupted) {
+        receivedOutputTranscriptForTurnRef.current = false;
         stopQueuedOutputAudio();
         flushCompletedTurn();
         if (!isTurnBusyRef.current) {
@@ -627,11 +648,16 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
         const completedAssistantText = assistantTranscriptAccRef.current.trim();
         const hadServerAudio = receivedAudioForTurnRef.current;
         receivedAudioForTurnRef.current = false;
+        receivedOutputTranscriptForTurnRef.current = false;
         flushCompletedTurn();
 
         if (!hadServerAudio && completedAssistantText && !isSpeakerMutedRef.current) {
           speakWithBrowserFallback(completedAssistantText);
-        } else if (activeSourcesRef.current.size === 0 && !speechSynthesisActiveRef.current) {
+        } else if (
+          activeSourcesRef.current.size === 0 &&
+          pendingScheduledChunksRef.current === 0 &&
+          !speechSynthesisActiveRef.current
+        ) {
           setStatus('ready');
         }
       }
@@ -675,6 +701,7 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
       isSessionReadyRef.current = false;
       isTurnBusyRef.current = false;
       receivedAudioForTurnRef.current = false;
+      receivedOutputTranscriptForTurnRef.current = false;
       resetVadState();
       flushCompletedTurn();
       stopQueuedOutputAudio();
@@ -781,6 +808,7 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
 
       isTurnBusyRef.current = true;
       receivedAudioForTurnRef.current = false;
+      receivedOutputTranscriptForTurnRef.current = false;
       setErrorMessage(null);
       setStatus('processing');
 
@@ -806,7 +834,7 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
           headers['X-Client-Platform'] = 'capacitor';
         }
 
-        const compactContext = compactLiveContext(aiContextRef.current, 28_000);
+        const compactContext = compactLiveContext(aiContextRef.current, 85_000);
         const turnPath = capabilitiesRef.current?.sseTurnPath || '/api/chat/live-turn';
 
         const response = await fetch(getApiUrl(turnPath), {
@@ -864,7 +892,11 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
           flushCompletedTurn();
           if (leftoverAssistantText && !hadServerAudio && !isSpeakerMutedRef.current) {
             speakWithBrowserFallback(leftoverAssistantText);
-          } else if (activeSourcesRef.current.size === 0 && !speechSynthesisActiveRef.current) {
+          } else if (
+            activeSourcesRef.current.size === 0 &&
+            pendingScheduledChunksRef.current === 0 &&
+            !speechSynthesisActiveRef.current
+          ) {
             setStatus((prev) => (prev === 'error' ? 'error' : 'ready'));
           }
         }
@@ -924,6 +956,11 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
         const samples16k = downsampleTo16kHz(rawChannel, inCtx.sampleRate);
         const pcmBytes = float32ToPcm16Bytes(samples16k);
 
+        const isAiAudioPlaying =
+          activeSourcesRef.current.size > 0 ||
+          pendingScheduledChunksRef.current > 0 ||
+          Date.now() - lastAiAudioEndedAtRef.current < 400;
+
         if (transportModeRef.current === 'websocket') {
           if (
             !isSessionReadyRef.current ||
@@ -932,13 +969,27 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
           ) {
             return;
           }
+          // Protect against acoustic speaker echo falsely triggering Gemini's server-side VAD barge-in
+          // and cutting off Spex mid-sentence; allow deliberate loud speech (2+ consecutive frames) to barge in.
+          if (isAiAudioPlaying) {
+            if (rms >= 0.085) {
+              bargeInFrameCountRef.current += 1;
+            } else {
+              bargeInFrameCountRef.current = 0;
+            }
+            if (bargeInFrameCountRef.current < 2) {
+              return;
+            }
+          } else {
+            bargeInFrameCountRef.current = 0;
+          }
           const base64Audio = bytesToBase64(pcmBytes);
           wsRef.current.send(JSON.stringify({ audio: base64Audio }));
           return;
         }
 
         // SSE hands-free VAD turn capture when running on serverless / HTTP fallback
-        if (isTurnBusyRef.current || activeSourcesRef.current.size > 0) {
+        if (isTurnBusyRef.current || isAiAudioPlaying) {
           return;
         }
 
@@ -1152,7 +1203,7 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
             JSON.stringify({
               type: 'init',
               voiceName: voiceToUse,
-              contextData: compactLiveContext(aiContextRef.current, 28_000),
+              contextData: compactLiveContext(aiContextRef.current, 85_000),
               focusScopes: focusScopesRef.current,
             }),
           );
@@ -1481,6 +1532,7 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
     }
     isTurnBusyRef.current = false;
     receivedAudioForTurnRef.current = false;
+    receivedOutputTranscriptForTurnRef.current = false;
     stopQueuedOutputAudio();
     setStatus('ready');
   };
@@ -1683,16 +1735,19 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
             {statusHeadline}
           </p>
 
-          {/* Live Real-Time Subtitle / Caption Line */}
+          {/* Live Real-Time Subtitle / Caption Line — scrollable full text with zero line-clamp truncation */}
           <div className="mt-3 w-full max-w-md min-h-[56px] flex flex-col items-center justify-center text-center px-2">
             {activeCaptionText ? (
-              <div className="space-y-1">
+              <div className="w-full space-y-1">
                 <span className="text-[11px] font-medium text-slate-400 dark:text-slate-500">
                   {activeCaptionSpeaker}
                 </span>
-                <p className="text-sm leading-relaxed text-slate-700 dark:text-slate-200 line-clamp-3">
-                  {activeCaptionText}
-                </p>
+                <div className="max-h-36 overflow-y-auto px-2 py-1 rounded-xl bg-white/70 dark:bg-slate-900/60 border border-slate-200/70 dark:border-slate-800/70">
+                  <p className="text-sm leading-relaxed text-slate-700 dark:text-slate-200 whitespace-pre-wrap break-words">
+                    {activeCaptionText}
+                  </p>
+                  <div ref={activeCaptionEndRef} />
+                </div>
               </div>
             ) : (
               <div className="w-full space-y-1.5 pt-1">

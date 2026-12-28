@@ -90,10 +90,14 @@ async function tryGeminiLiveBurstTurn(
     let emittedAnyOutput = false;
     let activeSession: any = null;
 
+    const INACTIVITY_TIMEOUT_MS = 18_000;
+    const MAX_TURN_DURATION_MS = 55_000;
+
     const finish = (ok: boolean) => {
       if (settled) return;
       settled = true;
-      clearTimeout(turnTimeout);
+      clearTimeout(inactivityTimer);
+      clearTimeout(hardCeilingTimer);
       if (params.signal) {
         params.signal.removeEventListener('abort', onAbort);
       }
@@ -116,9 +120,20 @@ async function tryGeminiLiveBurstTurn(
     }
     params.signal?.addEventListener('abort', onAbort, { once: true });
 
-    const turnTimeout = setTimeout(() => {
+    let inactivityTimer = setTimeout(() => {
       finish(emittedAnyOutput);
-    }, 18_000);
+    }, INACTIVITY_TIMEOUT_MS);
+
+    const resetInactivityTimer = () => {
+      clearTimeout(inactivityTimer);
+      inactivityTimer = setTimeout(() => {
+        finish(emittedAnyOutput);
+      }, INACTIVITY_TIMEOUT_MS);
+    };
+
+    const hardCeilingTimer = setTimeout(() => {
+      finish(emittedAnyOutput);
+    }, MAX_TURN_DURATION_MS);
 
     liveAi.live
       .connect({
@@ -139,6 +154,7 @@ async function tryGeminiLiveBurstTurn(
         callbacks: {
           onmessage: (message: LiveServerMessage) => {
             if (settled) return;
+            resetInactivityTimer();
             const content = message.serverContent;
             if (!content) return;
 
@@ -237,7 +253,7 @@ async function synthesizeVoicePcm(
   voiceName: LiveVoiceName,
   signal?: AbortSignal,
 ): Promise<{ result: SynthesizedVoiceResult | null; failureReason?: string }> {
-  const spokenText = text.trim().slice(0, 1200);
+  const spokenText = text.trim().slice(0, 4000);
   if (!spokenText) return { result: null, failureReason: 'EMPTY_TEXT' };
   if (!isGeminiConfigured()) return { result: null, failureReason: 'GEMINI_KEY_MISSING' };
 
@@ -347,11 +363,11 @@ async function runHttpModelAndTtsFallback(
       },
     });
     parts.push({
-      text: 'Transcribe what the user said in this audio clip and reply concisely in natural spoken English (2-4 sentences) in Spex\'s composed J.A.R.V.I.S.-style persona, naturally addressing the user as "sir". Return JSON with "userTranscript" and "spokenReply".',
+      text: 'Transcribe what the user said in this audio clip and reply thoroughly in natural spoken English (complete, clear explanation matching the question depth, no markdown symbols or bullet formatting) in Spex\'s composed J.A.R.V.I.S.-style persona, naturally addressing the user as "sir". Return JSON with "userTranscript" and "spokenReply".',
     });
   } else if (params.textPrompt) {
     parts.push({
-      text: `User message: ${params.textPrompt}\n\nReply concisely in natural spoken sentences (no markdown tables or code blocks) in Spex's composed J.A.R.V.I.S.-style persona, naturally addressing the user as "sir". Return JSON with "userTranscript" and "spokenReply".`,
+      text: `User message: ${params.textPrompt}\n\nReply thoroughly in natural spoken sentences (complete, well-explained breakdown with real figures, no markdown tables, bullet symbols, or code blocks) in Spex's composed J.A.R.V.I.S.-style persona, naturally addressing the user as "sir". Return JSON with "userTranscript" and "spokenReply".`,
     });
   } else {
     throw new Error('Either spoken audio or a prompt is required.');
@@ -402,7 +418,7 @@ async function runHttpModelAndTtsFallback(
           messages: [
             {
               role: 'user',
-              content: `User message: ${params.textPrompt || ''}\n\nReply concisely in natural spoken sentences (no markdown tables or code blocks) in Spex's composed J.A.R.V.I.S.-style persona, naturally addressing the user as "sir". Return ONLY valid JSON with {"userTranscript": "...", "spokenReply": "..."}.`,
+              content: `User message: ${params.textPrompt || ''}\n\nReply thoroughly in natural spoken sentences (complete explanation with exact numbers, no markdown tables or code blocks) in Spex's composed J.A.R.V.I.S.-style persona, naturally addressing the user as "sir". Return ONLY valid JSON with {"userTranscript": "...", "spokenReply": "..."}.`,
             },
           ],
           temperature: 0.4,
