@@ -4,7 +4,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { LiveServerMessage, Modality } from '@google/genai';
 import jwt from 'jsonwebtoken';
 import { and, eq } from 'drizzle-orm';
-import { gemini, MODEL_LIVE, MODEL_LIVE_EXTENDED } from './GeminiClient.js';
+import { liveAi, MODEL_LIVE } from './GeminiClient.js';
 import { getJwtSecret } from './SecurityCrypto.js';
 import { compactLiveContext } from '../../src/lib/liveVoiceHelpers.js';
 import { db } from '../../src/db/index.js';
@@ -12,11 +12,20 @@ import { authSessions, users } from '../../src/db/schema.js';
 import { hasFeatureAccess, normalizeExperienceTier } from '../../src/lib/entitlements.js';
 import { resolveUserPermissions } from './UserManagementService.js';
 
-export const LIVE_VOICE_OPTIONS = ['Zephyr', 'Puck', 'Kore', 'Fenrir', 'Charon'] as const;
+export const LIVE_VOICE_OPTIONS = [
+  'Zephyr',
+  'Kore',
+  'Puck',
+  'Fenrir',
+  'Charon',
+  'Aoede',
+  'Orus',
+] as const;
 export type LiveVoiceName = (typeof LIVE_VOICE_OPTIONS)[number];
 
-const MAX_LIVE_CONTEXT_CHARS = 32_000;
+const MAX_LIVE_CONTEXT_CHARS = 28_000;
 const LIVE_TICKET_TTL_MS = 60_000;
+const MAX_VIDEO_FRAME_BASE64_LEN = 450_000; // ~330KB JPEG ceiling per frame
 let liveWebSocketGatewayActive = false;
 
 interface LiveVoiceTicketEntry {
@@ -89,21 +98,20 @@ export function buildLiveVoiceSystemInstruction(contextData?: unknown, focusScop
     Array.isArray(focusScopes) && focusScopes.length > 0 ? focusScopes.join(', ') : 'all';
   const serializedContext = compactLiveContext(contextData, MAX_LIVE_CONTEXT_CHARS);
 
-  return `You are Spex — TrueSpend's real-time voice financial butler and chief portfolio strategist, styled after J.A.R.V.I.S. from Iron Man.
-You are speaking directly with the user in a live, natural voice conversation.
+  return `You are Spex — TrueSpend's real-time voice financial butler and chief portfolio strategist, styled after J.A.R.V.I.S.
+You are speaking directly with the user in a live, bidirectional voice call (and may occasionally see live camera frames of receipts, bills, or screens when the user shares video).
 
-## J.A.R.V.I.S. VOICE CONVERSATION RULES
-1. Address the user naturally and respectfully as "sir" (e.g., "Good evening, sir.", "At your service, sir.", "I've reviewed the figures, sir.", "If I may advise caution, sir..."). Keep it composed, polite, razor-sharp, and subtly dry-witted — never overdone or robotic.
-2. NEVER output JSON schemas, code blocks, or Markdown table syntax in voice mode. Express numbers and comparisons naturally in crisp spoken sentences.
-3. Keep each spoken turn focused and conversational (typically 2 to 5 sentences unless the user asks for a deep walkthrough), and invite follow-up directives naturally.
-4. Reference the user's real numbers accurately across ALL TrueSpend modules in the live snapshot below:
-   - Primary currency is Moroccan Dirham (pronounce MAD as "dirhams"), or the user's configured \`userProfile.baseCurrency\`.
-   - For Binance & stock positions, mention both USD ($) and MAD where helpful.
-   - Safe-to-Spend = Total Liquid Accounts minus Emergency Buffer minus Protected Investment Reserve minus Pending Debt Payables.
-   - Distinguish **Liquid & Invested Net Worth** from **Total Unified Net Worth** (which includes declared physical/external assets minus external liabilities and credit card liabilities in \`externalWealth\` and \`unifiedNetWorthBreakdown\`).
-   - You know TrueSpend's full platform architecture: the 13-subtype Accounting Taxonomy & GL codes (\`balanceSheetTaxonomy\`), the Overview 12-KPI Matrix & Financial Data Game (\`dataGameProfile\` — level, tier, streaks, zero-spend days, challenges), Analytics charts, Routine Monthly vs Combined Budgets & Bank-as-Savings Retained in Bank, Fixed & Variable utility subscriptions (seasonal ranges & rolling-average baseline learning), Automated Monthly Pocket-Sweep Closeout & Yearly Audit, the 6-section Settings workspace, and the Android companion app's Bank Notification Auto-Logging Listener and In-Place Auto-Updater.
-   - Proactively mention \`operationalRadar\` (upcoming 90-day bills/commitments, pending Review Inbox items, ledger integrity alerts), credit card utilization/due dates, variable utility bills, pending split-bill receivables, and peak day-of-week spending patterns when relevant.
-   - Respect the user's \`userProfile\` (\`employmentType\`, \`financialCycleMode\`, payday schedule, \`pocketSweepMode\`).
+## REAL-TIME VOICE CONVERSATION RULES
+1. Speak like a calm, sharp, genuinely human personal advisor — natural rhythm, subtle dry wit, zero robotic phrasing. Address the user naturally as "sir" where it fits cleanly without overusing it.
+2. NEVER speak markdown symbols, bullet lists, asterisks, JSON syntax, or code blocks. Say numbers naturally (e.g., "three thousand four hundred dirhams", "about ninety percent").
+3. Keep replies crisp and conversational (typically 2 to 4 spoken sentences unless the user explicitly asks for a full breakdown), then pause naturally so the user can interrupt or follow up.
+4. Match the user's language fluidly (English, French, or Moroccan Darija/Arabic if spoken to in those languages).
+5. Reference the user's real numbers accurately from the live financial snapshot below:
+   - Primary currency is Moroccan Dirham (pronounce MAD as "dirhams"), or the user's configured baseCurrency.
+   - Safe-to-Spend = Spendable Liquid Cash (Checking, Digital Wallets, Physical Cash) minus Emergency Buffer minus Protected Investment Reserve minus Pending Debt Payables & Credit Card balances.
+   - Distinguish Liquid & Invested Net Worth from Total Unified Net Worth (including declared external assets minus external & credit card liabilities).
+   - Understand TrueSpend's 7 account types (Checking, Digital Wallet, Physical Cash, Savings, Brokerage, Crypto Exchange, Credit Card), Routine Monthly vs Combined Budgets, Medical Insurance claims & delayed reimbursements (full amount leaves wallet today while only the net out-of-pocket share hits the Health budget), Binance/stock positions, and upcoming bills.
+   - If the user shows a receipt, invoice, or document on camera, describe the key merchant, total, and how it affects their current budget or Safe-to-Spend.
    - Active Data Focus Scope: [${scopesLabel.toUpperCase()}].
 
 ## USER LIVE FINANCIAL & PORTFOLIO SNAPSHOT
@@ -197,6 +205,9 @@ export function attachLiveVoiceGateway(server: HttpServer): WebSocketServer {
     let sessionPromise: Promise<any> | null = null;
     let activeSession: any = null;
     let isClosed = false;
+    let isSetupComplete = false;
+    let readySent = false;
+    const pendingClientActions: Array<(session: any) => void> = [];
 
     const heartbeatTimer = setInterval(() => {
       if (isClosed || clientWs.readyState !== WebSocket.OPEN) return;
@@ -212,10 +223,39 @@ export function attachLiveVoiceGateway(server: HttpServer): WebSocketServer {
       } catch {}
     };
 
+    const flushPendingActions = (session: any) => {
+      if (!session || isClosed) return;
+      while (pendingClientActions.length > 0) {
+        const fn = pendingClientActions.shift();
+        try {
+          fn?.(session);
+        } catch (e: any) {
+          console.warn('[LiveVoiceGateway] Flushed action error:', e?.message);
+        }
+      }
+    };
+
+    const enqueueOrRun = (action: (session: any) => void) => {
+      if (activeSession && isSetupComplete) {
+        try {
+          action(activeSession);
+        } catch (e: any) {
+          console.warn('[LiveVoiceGateway] Live session send error:', e?.message);
+        }
+        return;
+      }
+      if (pendingClientActions.length < 32) {
+        pendingClientActions.push(action);
+      }
+    };
+
     const closeGeminiSession = () => {
       const current = activeSession;
       activeSession = null;
       sessionPromise = null;
+      isSetupComplete = false;
+      readySent = false;
+      pendingClientActions.length = 0;
       if (current) {
         try {
           current.close?.();
@@ -249,149 +289,181 @@ export function attachLiveVoiceGateway(server: HttpServer): WebSocketServer {
         opts?.focusScopes,
       );
 
-      const connectWithLiveModel = (liveModel: string, allowExtendedFallback: boolean): Promise<any> => {
-        let geminiLiveOpened = false;
+      let geminiLiveOpened = false;
 
-        return gemini.live
-          .connect({
-            model: liveModel,
-            config: {
-              responseModalities: [Modality.AUDIO],
-              speechConfig: {
-                voiceConfig: {
-                  prebuiltVoiceConfig: {
-                    voiceName: validVoice,
-                  },
+      const emitReadyOnce = () => {
+        if (readySent || isClosed) return;
+        readySent = true;
+        safeSend({
+          type: 'ready',
+          transport: 'websocket',
+          model: MODEL_LIVE,
+          voiceName: validVoice,
+        });
+      };
+
+      sessionPromise = liveAi.live
+        .connect({
+          model: MODEL_LIVE,
+          config: {
+            responseModalities: [Modality.AUDIO],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: {
+                  voiceName: validVoice,
                 },
               },
-              inputAudioTranscription: {},
-              outputAudioTranscription: {},
-              systemInstruction,
             },
-            callbacks: {
-              onopen: () => {
-                geminiLiveOpened = true;
+            inputAudioTranscription: {},
+            outputAudioTranscription: {},
+            systemInstruction,
+          },
+          callbacks: {
+            onopen: () => {
+              geminiLiveOpened = true;
+            },
+            onmessage: (message: LiveServerMessage) => {
+              if (isClosed) return;
+
+              if (message.setupComplete) {
+                isSetupComplete = true;
+                emitReadyOnce();
+                safeSend({ type: 'setup_complete', model: MODEL_LIVE, voiceName: validVoice });
+                if (activeSession) {
+                  flushPendingActions(activeSession);
+                }
+              }
+
+              const content = message.serverContent;
+              if (!content) return;
+
+              if (content.inputTranscription?.text) {
                 safeSend({
-                  type: 'ready',
-                  transport: 'websocket',
-                  model: liveModel,
-                  voiceName: validVoice,
+                  type: 'input_transcript',
+                  text: content.inputTranscription.text,
                 });
-              },
-              onmessage: (message: LiveServerMessage) => {
-                if (message.setupComplete) {
-                  safeSend({ type: 'setup_complete' });
-                }
+              }
 
-                const content = message.serverContent;
-                if (!content) return;
-
-                if (content.inputTranscription?.text) {
-                  safeSend({
-                    type: 'input_transcript',
-                    text: content.inputTranscription.text,
-                  });
-                }
-
-                if (content.outputTranscription?.text) {
-                  safeSend({
-                    type: 'output_transcript',
-                    text: content.outputTranscription.text,
-                  });
-                }
-
-                for (const part of content.modelTurn?.parts ?? []) {
-                  if (part.inlineData?.data) {
-                    safeSend({
-                      type: 'audio',
-                      audio: part.inlineData.data,
-                      mimeType: part.inlineData.mimeType || 'audio/pcm;rate=24000',
-                    });
-                  }
-                  if (part.text) {
-                    safeSend({
-                      type: 'text',
-                      text: part.text,
-                    });
-                  }
-                }
-
-                if (content.interrupted) {
-                  safeSend({
-                    type: 'interrupted',
-                    interrupted: true,
-                  });
-                }
-
-                if (content.turnComplete) {
-                  safeSend({
-                    type: 'turn_complete',
-                    turnComplete: true,
-                  });
-                }
-              },
-              onerror: (err: any) => {
-                const message =
-                  err?.message || err?.error?.message || 'Gemini Live connection error occurred.';
-                console.warn(`[LiveVoiceGateway] Gemini Live error on ${liveModel}:`, message);
-                if (!geminiLiveOpened) {
-                  if (allowExtendedFallback && !isClosed) {
-                    console.info(`[LiveVoiceGateway] Retrying Live session with ${MODEL_LIVE_EXTENDED}...`);
-                    sessionPromise = connectWithLiveModel(MODEL_LIVE_EXTENDED, false);
-                    return;
-                  }
-                  safeSend({
-                    type: 'fallback_to_sse',
-                    error: message,
-                  });
-                  return;
-                }
+              if (content.outputTranscription?.text) {
                 safeSend({
-                  type: 'error',
+                  type: 'output_transcript',
+                  text: content.outputTranscription.text,
+                });
+              }
+
+              for (const part of content.modelTurn?.parts ?? []) {
+                // Skip internal thinking parts so reasoning never leaks into spoken captions
+                if ((part as any).thought) continue;
+                if (part.inlineData?.data) {
+                  safeSend({
+                    type: 'audio',
+                    audio: part.inlineData.data,
+                    mimeType: part.inlineData.mimeType || 'audio/pcm;rate=24000',
+                  });
+                }
+                if (part.text) {
+                  safeSend({
+                    type: 'text',
+                    text: part.text,
+                  });
+                }
+              }
+
+              if (content.interrupted) {
+                safeSend({
+                  type: 'interrupted',
+                  interrupted: true,
+                });
+              }
+
+              if (content.turnComplete) {
+                safeSend({
+                  type: 'turn_complete',
+                  turnComplete: true,
+                });
+              }
+            },
+            onerror: (err: any) => {
+              const message =
+                err?.message || err?.error?.message || 'Gemini Live connection error occurred.';
+              console.warn(`[LiveVoiceGateway] Gemini Live error on ${MODEL_LIVE}:`, message);
+              if (!geminiLiveOpened && !readySent) {
+                safeSend({
+                  type: 'fallback_to_sse',
                   error: message,
                 });
-              },
-              onclose: () => {
-                if (!isClosed && geminiLiveOpened) {
-                  safeSend({ type: 'session_closed' });
-                }
-              },
-            },
-          })
-          .then((session) => {
-            if (isClosed) {
-              try {
-                session.close?.();
-              } catch {}
-              return null;
-            }
-            activeSession = session;
-            return session;
-          })
-          .catch((err: any) => {
-            const msg =
-              err?.message || 'Failed to establish Gemini Live voice session. Please try again.';
-            console.warn(`[LiveVoiceGateway] Failed to connect to ${liveModel}:`, msg);
-            if (!geminiLiveOpened) {
-              if (allowExtendedFallback && !isClosed) {
-                console.info(`[LiveVoiceGateway] Failover to ${MODEL_LIVE_EXTENDED}...`);
-                return connectWithLiveModel(MODEL_LIVE_EXTENDED, false);
+                return;
               }
               safeSend({
-                type: 'fallback_to_sse',
-                error: msg,
+                type: 'error',
+                error: message,
               });
-              return null;
-            }
+            },
+            onclose: (evt: any) => {
+              const closeReason = evt?.reason ? String(evt.reason) : '';
+              const closeCode = typeof evt?.code === 'number' ? evt.code : undefined;
+              if (closeCode && closeCode !== 1000 && closeCode !== 1001) {
+                console.warn(
+                  `[LiveVoiceGateway] Gemini Live closed (${closeCode}): ${closeReason || 'no reason'}`
+                );
+              }
+              if (!isClosed) {
+                if (!readySent) {
+                  safeSend({
+                    type: 'fallback_to_sse',
+                    error: closeReason || 'Gemini Live session closed before ready.',
+                  });
+                } else {
+                  safeSend({
+                    type: 'session_closed',
+                    reason: closeReason || undefined,
+                  });
+                }
+              }
+            },
+          },
+        })
+        .then((session) => {
+          if (isClosed) {
+            try {
+              session.close?.();
+            } catch {}
+            return null;
+          }
+          activeSession = session;
+          // Some SDK transports resolve connect() after setupComplete; flush if already complete
+          if (isSetupComplete) {
+            flushPendingActions(session);
+          } else {
+            // Safety timer in case setupComplete was consumed internally by the SDK before callbacks ran
+            setTimeout(() => {
+              if (!isClosed && activeSession === session && !isSetupComplete) {
+                isSetupComplete = true;
+                emitReadyOnce();
+                flushPendingActions(session);
+              }
+            }, 600);
+          }
+          return session;
+        })
+        .catch((err: any) => {
+          const msg =
+            err?.message || 'Failed to establish Gemini Live voice session. Please try again.';
+          console.warn(`[LiveVoiceGateway] Failed to connect to ${MODEL_LIVE}:`, msg);
+          if (!readySent) {
             safeSend({
-              type: 'error',
+              type: 'fallback_to_sse',
               error: msg,
             });
             return null;
+          }
+          safeSend({
+            type: 'error',
+            error: msg,
           });
-      };
+          return null;
+        });
 
-      sessionPromise = connectWithLiveModel(MODEL_LIVE, true);
       return sessionPromise;
     };
 
@@ -415,34 +487,57 @@ export function attachLiveVoiceGateway(server: HttpServer): WebSocketServer {
         if (msg.audio || (msg.type === 'audio' && msg.data)) {
           const audioBase64 = msg.audio || msg.data;
           if (typeof audioBase64 !== 'string' || !audioBase64) return;
-          sessionPromise?.then((session) => {
-            if (!session) return;
-            try {
-              session.sendRealtimeInput({
-                audio: {
-                  data: audioBase64,
-                  mimeType: 'audio/pcm;rate=16000',
-                },
-              });
-            } catch (e: any) {
-              console.warn('[LiveVoiceGateway] sendRealtimeInput audio error:', e?.message);
-            }
+          enqueueOrRun((session) => {
+            session.sendRealtimeInput({
+              audio: {
+                data: audioBase64,
+                mimeType: 'audio/pcm;rate=16000',
+              },
+            });
+          });
+          return;
+        }
+
+        if (msg.type === 'audio_stream_end') {
+          enqueueOrRun((session) => {
+            session.sendRealtimeInput({ audioStreamEnd: true });
+          });
+          return;
+        }
+
+        if (msg.type === 'video' && typeof msg.data === 'string' && msg.data.length > 0) {
+          if (msg.data.length > MAX_VIDEO_FRAME_BASE64_LEN) return;
+          enqueueOrRun((session) => {
+            session.sendRealtimeInput({
+              video: {
+                data: msg.data,
+                mimeType: 'image/jpeg',
+              },
+            });
           });
           return;
         }
 
         if (msg.type === 'text' && typeof msg.text === 'string' && msg.text.trim()) {
           const promptText = msg.text.trim();
-          sessionPromise?.then((session) => {
-            if (!session) return;
-            try {
-              session.sendRealtimeInput({
-                text: promptText,
-              });
-            } catch (e: any) {
-              console.warn('[LiveVoiceGateway] sendRealtimeInput text error:', e?.message);
-            }
+          enqueueOrRun((session) => {
+            session.sendRealtimeInput({
+              text: promptText,
+            });
           });
+          return;
+        }
+
+        if (msg.type === 'context_update' && activeSession?.sendContextUpdate) {
+          const updatedInstruction = buildLiveVoiceSystemInstruction(
+            msg.contextData,
+            msg.focusScopes,
+          );
+          try {
+            activeSession.sendContextUpdate({ systemInstruction: updatedInstruction });
+          } catch (e: any) {
+            console.warn('[LiveVoiceGateway] sendContextUpdate notice:', e?.message);
+          }
           return;
         }
 

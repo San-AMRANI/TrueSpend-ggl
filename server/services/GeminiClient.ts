@@ -24,6 +24,17 @@ export const gemini = new GoogleGenAI({
   },
 });
 
+// Dedicated module-scope Live API client (BidiGenerateContent requires v1beta)
+export const liveAi = new GoogleGenAI({
+  apiKey: apiKey || '',
+  apiVersion: 'v1beta',
+  httpOptions: {
+    headers: {
+      'User-Agent': 'aistudio-build',
+    },
+  },
+});
+
 // Model Constants (aligned with @google/genai valid model IDs + NVIDIA NIM)
 export const MODEL_FLASH_DEEP = 'gemini-4-hydrogen';           // Premier reasoning & multimodal Flash model
 export const MODEL_FLASH_FAST = 'gemini-3-flash-preview';      // High-speed, high-availability resilient model
@@ -33,8 +44,8 @@ export const MODEL_FLASH_LATEST = 'gemini-2.5-flash';          // Standard relia
 export const MODEL_TRANSCRIBE = 'gemini-3.5-transcribe';       // Dedicated speech-to-text transcription model
 export const MODEL_TTS = 'gemini-3.8-flash-lite-tts';          // Primary low-latency TTS
 export const MODEL_FLASH_TTS = 'gemini-3.8-flash-tts';         // Standard Flash TTS fallback
-export const MODEL_LIVE = 'gemini-3.8-live';                   // Real-time bidirectional voice (Live API)
-export const MODEL_LIVE_EXTENDED = 'gemini-3.8-live-extended-thinking'; // Live API secondary failover
+export const MODEL_LIVE = 'gemini-4-live';                     // Real-time bidirectional voice & vision (Live API)
+export const MODEL_LIVE_EXTENDED = 'gemini-4-live';            // Unified Live API model alias
 
 export {
   MODEL_NVIDIA_NEMOTRON_ULTRA,

@@ -70,6 +70,42 @@ export function isJwtTokenExpiringSoon(
 }
 
 /**
+ * Safely merges incremental streaming transcription fragments from Gemini Live
+ * (handles both delta chunks like "Hello" + " sir" and cumulative prefixes).
+ */
+export function appendLiveTranscriptFragment(current: string, incoming: string): string {
+  const nextChunk = String(incoming || '');
+  if (!nextChunk.trim()) return current;
+  if (!current) return nextChunk.trimStart();
+
+  const trimmedCurrent = current.trimEnd();
+  const trimmedIncoming = nextChunk.trim();
+
+  // If the server sent a cumulative transcript that already starts with current, replace cleanly
+  if (trimmedIncoming.length >= trimmedCurrent.length && trimmedIncoming.startsWith(trimmedCurrent)) {
+    return trimmedIncoming;
+  }
+
+  // Avoid adding a space before punctuation or when spacing already exists
+  const startsWithPunctuation = /^[,.;:!?'"’)\]]/.test(nextChunk);
+  const needsSpace =
+    !startsWithPunctuation &&
+    !/\s$/.test(current) &&
+    !/^\s/.test(nextChunk) &&
+    !trimmedCurrent.endsWith('-') &&
+    !trimmedCurrent.endsWith("'");
+
+  return `${current}${needsSpace ? ' ' : ''}${nextChunk}`;
+}
+
+export function formatCallDuration(totalSeconds: number): string {
+  const safe = Math.max(0, Math.floor(totalSeconds));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+/**
  * Incrementally parses Server-Sent Events (`data: {...}\n\n`) from a chunked UTF-8 buffer.
  * Returns parsed JSON payloads and any unconsumed trailing partial frame.
  */

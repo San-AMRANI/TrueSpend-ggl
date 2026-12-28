@@ -225,3 +225,26 @@ test('LiveVoiceGateway tickets are short-lived, single-use, capability-gated, an
   assert.equal(wsUrl.includes('?token='), false);
 });
 
+test('appendLiveTranscriptFragment merges incremental and cumulative Gemini Live transcript deltas cleanly', async () => {
+  const { appendLiveTranscriptFragment, formatCallDuration } = await import(
+    '../src/lib/liveVoiceHelpers.js'
+  );
+  const { MODEL_LIVE } = await import('../server/services/GeminiClient.js');
+
+  assert.equal(MODEL_LIVE, 'gemini-4-live');
+
+  let acc = '';
+  acc = appendLiveTranscriptFragment(acc, 'What is my');
+  acc = appendLiveTranscriptFragment(acc, 'safe to spend');
+  acc = appendLiveTranscriptFragment(acc, '?');
+  assert.equal(acc, 'What is my safe to spend?');
+
+  // Cumulative update replaces cleanly without duplication
+  acc = appendLiveTranscriptFragment(acc, 'What is my safe to spend? Today');
+  assert.equal(acc, 'What is my safe to spend? Today');
+
+  assert.equal(formatCallDuration(0), '00:00');
+  assert.equal(formatCallDuration(65), '01:05');
+  assert.equal(formatCallDuration(612), '10:12');
+});
+

@@ -1,13 +1,13 @@
 import { LiveServerMessage, Modality, Type } from '@google/genai';
 import {
   gemini,
+  liveAi,
   MODEL_FLASH_DEEP,
   MODEL_FLASH_FAST,
   MODEL_FLASH_LATEST,
   MODEL_FLASH_LITE,
   MODEL_FLASH_TTS,
   MODEL_LIVE,
-  MODEL_LIVE_EXTENDED,
   MODEL_TRANSCRIBE,
   MODEL_TTS,
   MODEL_NVIDIA_NEMOTRON_ULTRA,
@@ -120,7 +120,7 @@ async function tryGeminiLiveBurstTurn(
       finish(emittedAnyOutput);
     }, 18_000);
 
-    gemini.live
+    liveAi.live
       .connect({
         model: params.liveModel || MODEL_LIVE,
         config: {
@@ -158,6 +158,7 @@ async function tryGeminiLiveBurstTurn(
             }
 
             for (const part of content.modelTurn?.parts ?? []) {
+              if ((part as any).thought) continue;
               if (part.inlineData?.data) {
                 emittedAnyOutput = true;
                 onEvent({
@@ -537,7 +538,7 @@ export async function streamLiveVoiceTurn(
 
   onEvent({ type: 'ready', transport: 'sse', voiceName });
 
-  // 1. Primary: low-latency Gemini Live burst session over SSE (when GEMINI_API_KEY is available)
+  // 1. Primary: low-latency Gemini 4 Live burst session over SSE (when GEMINI_API_KEY is available)
   let liveOk = false;
   if (isGeminiConfigured()) {
     liveOk = await tryGeminiLiveBurstTurn(
@@ -551,20 +552,6 @@ export async function streamLiveVoiceTurn(
       },
       onEvent,
     );
-
-    if (!liveOk && !input.signal?.aborted) {
-      liveOk = await tryGeminiLiveBurstTurn(
-        {
-          pcmBuffer,
-          textPrompt,
-          voiceName,
-          systemInstruction,
-          liveModel: MODEL_LIVE_EXTENDED,
-          signal: input.signal,
-        },
-        onEvent,
-      );
-    }
   }
 
   if (liveOk || input.signal?.aborted) {
