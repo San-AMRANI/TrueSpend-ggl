@@ -43,6 +43,7 @@ import {
 import { NAV_ITEMS } from '../config/navigation';
 import { useTheme, THEME_PRESETS } from '../context/ThemeContext';
 import { useAuth } from '../context/AuthContext';
+import { getAccountSubtypeMeta } from '../lib/accountTaxonomy';
 import { hasFeatureAccess, isTabAvailableForUser } from '../lib/entitlements';
 import { parseNaturalQuickLog, type ParsedQuickLog } from '../lib/quickLogParser';
 import { format } from 'date-fns';
@@ -546,14 +547,15 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
     // 3. Wallets
     (kpis?.accounts || []).forEach((w) => {
+      const meta = getAccountSubtypeMeta(w.accountSubtype, w.type);
       items.push({
         id: `wallet-${w.id}`,
         group: 'Wallets',
-        title: `${w.name} (${w.accountSubtype || w.type})`,
-        subtitle: `Current Balance: ${w.balance.toFixed(2)} ${w.currency || 'MAD'}`,
+        title: `${w.name} (${meta.shortLabel})`,
+        subtitle: `Current Balance: ${w.balance.toFixed(2)} ${w.currency || 'MAD'} · ${meta.safeToSpendNote}`,
         badge: `${w.balance.toFixed(0)} ${w.currency || 'MAD'}`,
         icon: w.type === 'Bank' ? Landmark : w.type === 'Cash' ? Banknote : WalletCards,
-        keywords: `wallet account ${w.name} ${w.type} ${w.accountSubtype || ''} ${w.institutionName || ''}`,
+        keywords: `wallet account ${w.name} ${w.type} ${meta.label} ${meta.shortLabel} ${w.accountSubtype || ''} ${w.institutionName || ''}`,
         onSelect: () => {
           onClose();
           window.dispatchEvent(new CustomEvent<WalletsWorkbenchSection>('truespend:openAccountsSection', { detail: 'wallets' }));

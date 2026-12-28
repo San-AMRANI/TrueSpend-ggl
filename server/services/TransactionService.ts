@@ -19,6 +19,7 @@ import {
   type MedicalClaimMetadata,
   type MedicalClaimStatus,
 } from '../../src/lib/medicalInsurance.js';
+import { findPrimaryOperatingWallet } from '../../src/lib/accountTaxonomy.js';
 
 export interface SplitInput {
   id?: string;
@@ -223,10 +224,7 @@ export class TransactionService {
       if (cashWallet) return cashWallet.id;
     }
 
-    const mainBank =
-      wallets.find((w) => w.type === 'Bank' && w.isMain) ||
-      wallets.find((w) => w.type === 'Bank') ||
-      wallets[0];
+    const mainBank = findPrimaryOperatingWallet(wallets);
     if (!mainBank) {
       throw new Error('No wallet found for your account.');
     }
@@ -249,10 +247,7 @@ export class TransactionService {
       return cashWallet ? cashWallet.id : null;
     }
     if (requestedWalletId === 'Bank') {
-      const bankWallet =
-        wallets.find((w) => w.type === 'Bank' && w.isMain) ||
-        wallets.find((w) => w.type === 'Bank') ||
-        wallets[0];
+      const bankWallet = findPrimaryOperatingWallet(wallets);
       return bankWallet ? bankWallet.id : null;
     }
     return null;

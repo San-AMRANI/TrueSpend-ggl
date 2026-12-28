@@ -3009,10 +3009,10 @@ export class CoreAuditService {
       const rawBal = walletBalances.get(w.id) || 0;
       const rate = fxRes.ratesToMad[(w.currency || 'MAD').toUpperCase()] || 1;
       const balMad = rawBal * rate;
-      if (w.accountSubtype === 'CreditCard') {
-        creditCardLiabilityMad += Math.max(0, Number(w.liabilityBalance || 0) * rate || Math.max(0, -balMad));
-      } else if (w.accountSubtype === 'Overdraft') {
+      if (w.accountSubtype === 'Overdraft') {
         overdraftLiabilityMad += Math.max(0, Number(w.liabilityBalance || 0) * rate || Math.max(0, -balMad));
+      } else if (isCreditLiabilitySubtype(w.accountSubtype)) {
+        creditCardLiabilityMad += Math.max(0, Number(w.liabilityBalance || 0) * rate || Math.max(0, -balMad));
       } else if (w.type === 'Cash') {
         cashBalanceMad += balMad;
       } else if (w.type === 'Savings') {

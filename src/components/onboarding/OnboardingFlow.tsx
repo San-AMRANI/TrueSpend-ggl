@@ -1073,9 +1073,9 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                         }
                         className="w-full px-2.5 py-1.5 rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 text-xs text-gray-900 dark:text-white"
                       >
-                        <option value="Bank">Bank</option>
-                        <option value="Cash">Cash</option>
-                        <option value="Savings">Savings</option>
+                        <option value="Bank">Bank Account (Spendable)</option>
+                        <option value="Cash">Physical Cash (Spendable)</option>
+                        <option value="Savings">Savings Vault (Protected)</option>
                       </select>
                     </div>
                     <div className="sm:col-span-3">

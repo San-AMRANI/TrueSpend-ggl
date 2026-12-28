@@ -17,6 +17,7 @@ import { resolveContextStatusFromDates } from '../controllers/ContextController.
 import { KpiService } from './KpiService.js';
 import { resolveUserPermissions } from './UserManagementService.js';
 import { hasFeatureAccess, normalizeExperienceTier } from '../../src/lib/entitlements.js';
+import { resolveWalletClassification } from '../../src/lib/accountTaxonomy.js';
 
 const kpiService = new KpiService();
 
@@ -852,18 +853,19 @@ export async function executeApprovedAiActions(userId: string, actions: AiAction
 
     if (action.type === 'create_wallet') {
       const name = String(p.name || '').trim();
-      const type = (p.type || 'Bank') as 'Bank' | 'Cash' | 'Savings' | 'Investment';
-      if (!name || !['Bank', 'Cash', 'Savings', 'Investment'].includes(type)) {
+      const rawType = p.type ? String(p.type) : undefined;
+      if (!name || (rawType && !['Bank', 'Cash', 'Savings', 'Investment'].includes(rawType))) {
         throw new Error('Wallet proposal requires name and valid type (Bank, Cash, Savings, Investment).');
       }
+      const resolved = resolveWalletClassification(p.accountSubtype, rawType || 'Bank');
       results.push(
         await walletService.createWallet(userId, {
           name,
-          type,
-          accountSubtype: p.accountSubtype,
+          type: resolved.type,
+          accountSubtype: resolved.accountSubtype,
           institutionName: p.institutionName ? String(p.institutionName) : undefined,
           currency: p.currency ? String(p.currency) : 'MAD',
-          isMain: Boolean(p.isMain),
+          isMain: resolved.meta.canBePrimary ? Boolean(p.isMain) : false,
           initialBalance: p.initialBalance !== undefined ? Number(p.initialBalance) : 0,
           creditLimit: p.creditLimit !== undefined ? Number(p.creditLimit) : undefined,
           liabilityBalance: p.liabilityBalance !== undefined ? Number(p.liabilityBalance) : undefined,

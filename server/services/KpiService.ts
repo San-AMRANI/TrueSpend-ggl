@@ -7,6 +7,7 @@ import { walletRepository } from '../repositories/WalletRepository.js';
 import { walletService } from './WalletService.js';
 import { payrollService } from './PayrollService.js';
 import { computeFinancialState } from '../../src/lib/financialEngine.js';
+import { findPrimaryOperatingWallet } from '../../src/lib/accountTaxonomy.js';
 
 export interface PreloadedLedgerData {
   wallets?: any[];
@@ -28,11 +29,8 @@ export class KpiService {
       await payrollService.reconcileDuePayrolls(userId);
     }
 
-    // Assign orphaned transactions to default Bank wallet
-    const mainBank =
-      userWallets.find((w: any) => w.type === 'Bank' && w.isMain) ||
-      userWallets.find((w: any) => w.type === 'Bank') ||
-      userWallets[0];
+    // Assign orphaned transactions to default operating Bank wallet (never a Credit Liability)
+    const mainBank = findPrimaryOperatingWallet(userWallets);
     const defaultCash = userWallets.find((w: any) => w.type === 'Cash') || mainBank;
 
     let allTx: any[];

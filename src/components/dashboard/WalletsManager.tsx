@@ -24,6 +24,9 @@ import {
   CreditCard,
   Users,
   Activity,
+  PiggyBank,
+  Smartphone,
+  Coins,
 } from 'lucide-react';
 import { Card, CardContent } from '../ui/Card';
 import { Button } from '../ui/Button';
@@ -31,7 +34,7 @@ import { Input } from '../ui/Input';
 import { Select } from '../ui/Select';
 import {
   Wallet,
-  WalletAccountSubtype,
+  CanonicalWalletAccountSubtype,
   Subscription,
   Debt,
   Transaction,
@@ -44,11 +47,14 @@ import { useAuth } from '../../context/AuthContext';
 import { useReviewInbox } from '../../hooks/useReviewInbox';
 import { useAccountAuditWorkbench } from '../../hooks/useAccountAuditWorkbench';
 import {
+  ACCOUNTING_CLASS_META,
   ACCOUNTING_CLASS_ORDER,
   SUBTYPES_BY_CLASS,
   getAccountSubtypeMeta,
   getGlCodeForWallet,
   isCreditLiabilitySubtype,
+  normalizeAccountSubtype,
+  resolveWalletClassification,
 } from '../../lib/accountTaxonomy';
 import {
   buildMultiWalletComparisonSeries,
@@ -171,7 +177,7 @@ export const WalletsManager: React.FC<WalletsManagerProps> = ({
   const [formData, setFormData] = useState({
     name: '',
     type: 'Bank' as 'Bank' | 'Cash' | 'Savings' | 'Investment',
-    accountSubtype: 'Checking' as WalletAccountSubtype,
+    accountSubtype: 'Checking' as CanonicalWalletAccountSubtype,
     institutionName: '',
     currency: 'MAD',
     initialBalance: '',
@@ -245,17 +251,18 @@ export const WalletsManager: React.FC<WalletsManagerProps> = ({
   const openEditForm = (wallet: Wallet) => {
     setShowAddForm(false);
     setEditingWallet(wallet);
+    const resolved = resolveWalletClassification(wallet.accountSubtype, wallet.type);
     setFormData({
       name: wallet.name,
-      type: wallet.type,
-      accountSubtype: (wallet.accountSubtype as WalletAccountSubtype) || 'Checking',
+      type: resolved.type,
+      accountSubtype: resolved.accountSubtype,
       institutionName: wallet.institutionName || '',
       currency: wallet.currency || 'MAD',
       initialBalance: wallet.initialBalance || '0',
       creditLimit: wallet.creditLimit ? String(wallet.creditLimit) : '',
       statementClosingDay: wallet.statementClosingDay ? String(wallet.statementClosingDay) : '',
       paymentDueDay: wallet.paymentDueDay ? String(wallet.paymentDueDay) : '',
-      isMain: wallet.isMain,
+      isMain: resolved.meta.canBePrimary ? wallet.isMain : false,
     });
     setError(null);
   };
@@ -277,17 +284,20 @@ export const WalletsManager: React.FC<WalletsManagerProps> = ({
 
     setLoading(true);
     try {
+      const resolved = resolveWalletClassification(formData.accountSubtype, formData.type);
+      const isLiability = resolved.meta.isLiability;
       const payload = {
         name: trimmedName,
-        type: formData.type,
-        accountSubtype: formData.accountSubtype,
+        type: resolved.type,
+        accountSubtype: resolved.accountSubtype,
         institutionName: formData.institutionName.trim() || null,
         currency: formData.currency || 'MAD',
         initialBalance: parseFloat(formData.initialBalance) || 0,
-        creditLimit: formData.creditLimit ? parseFloat(formData.creditLimit) : null,
-        statementClosingDay: formData.statementClosingDay ? parseInt(formData.statementClosingDay, 10) : null,
-        paymentDueDay: formData.paymentDueDay ? parseInt(formData.paymentDueDay, 10) : null,
-        isMain: formData.isMain,
+        creditLimit: isLiability && formData.creditLimit ? parseFloat(formData.creditLimit) : null,
+        statementClosingDay:
+          isLiability && formData.statementClosingDay ? parseInt(formData.statementClosingDay, 10) : null,
+        paymentDueDay: isLiability && formData.paymentDueDay ? parseInt(formData.paymentDueDay, 10) : null,
+        isMain: resolved.meta.canBePrimary ? formData.isMain : false,
       };
       if (editingWallet) {
         await onUpdateWallet(editingWallet.id, payload);
@@ -351,18 +361,22 @@ export const WalletsManager: React.FC<WalletsManagerProps> = ({
   };
 
   const getWalletIcon = (type: string, subtype?: string | null) => {
-    if (isCreditLiabilitySubtype(subtype)) {
-      return <CreditCard className="h-5 w-5 text-rose-600 dark:text-rose-400" />;
-    }
-    switch (type) {
-      case 'Bank':
-        return <Landmark className="h-5 w-5 text-blue-600 dark:text-blue-400" />;
+    const canonical = normalizeAccountSubtype(subtype, type);
+    switch (canonical) {
+      case 'CreditCard':
+        return <CreditCard className="h-5 w-5 text-rose-600 dark:text-rose-400" />;
+      case 'Checking':
+        return <Landmark className="h-5 w-5 text-indigo-600 dark:text-indigo-400" />;
+      case 'DigitalWallet':
+        return <Smartphone className="h-5 w-5 text-cyan-600 dark:text-cyan-400" />;
       case 'Cash':
-        return <Banknote className="h-5 w-5 text-green-600 dark:text-green-400" />;
+        return <Banknote className="h-5 w-5 text-emerald-600 dark:text-emerald-400" />;
       case 'Savings':
-        return <WalletIcon className="h-5 w-5 text-purple-600 dark:text-purple-400" />;
-      case 'Investment':
-        return <TrendingUp className="h-5 w-5 text-amber-500 dark:text-amber-400" />;
+        return <PiggyBank className="h-5 w-5 text-violet-600 dark:text-violet-400" />;
+      case 'Brokerage':
+        return <TrendingUp className="h-5 w-5 text-amber-600 dark:text-amber-400" />;
+      case 'CryptoExchange':
+        return <Coins className="h-5 w-5 text-yellow-600 dark:text-yellow-400" />;
       default:
         return <WalletIcon className="h-5 w-5 text-gray-600 dark:text-gray-400" />;
     }
@@ -423,68 +437,74 @@ export const WalletsManager: React.FC<WalletsManagerProps> = ({
 
             {(() => {
               const selectedMeta = getAccountSubtypeMeta(formData.accountSubtype, formData.type);
-              const isLiabilityForm = isCreditLiabilitySubtype(formData.accountSubtype);
+              const selectedClassMeta = ACCOUNTING_CLASS_META[selectedMeta.accountingClass];
+              const isLiabilityForm = selectedMeta.isLiability;
               return (
                 <>
                   <div className="space-y-1">
-                    <label className="text-xs font-medium text-gray-700 dark:text-gray-300">
-                      Accounting Classification (Chart of Accounts)
+                    <label
+                      htmlFor="wallet-account-type-select"
+                      className="text-xs font-medium text-gray-700 dark:text-gray-300"
+                    >
+                      Account Type
                     </label>
                     <Select
-                      value={formData.accountSubtype}
+                      id="wallet-account-type-select"
+                      aria-label="Account Type"
+                      value={selectedMeta.subtype}
                       onChange={(e) => {
-                        const nextSubtype = e.target.value as WalletAccountSubtype;
-                        const nextMeta = getAccountSubtypeMeta(nextSubtype, formData.type);
+                        const nextResolved = resolveWalletClassification(e.target.value, formData.type);
                         setFormData({
                           ...formData,
-                          accountSubtype: nextSubtype,
-                          type: nextMeta.parentType,
+                          accountSubtype: nextResolved.accountSubtype,
+                          type: nextResolved.type,
+                          isMain: nextResolved.meta.canBePrimary ? formData.isMain : false,
                         });
                       }}
                       className="bg-white dark:bg-gray-800"
                     >
-                      {ACCOUNTING_CLASS_ORDER.map((cls) => (
-                        <optgroup key={cls} label={cls}>
-                          {SUBTYPES_BY_CLASS[cls].map((item) => (
-                            <option key={item.subtype} value={item.subtype}>
-                              {item.glPrefix} · {item.label}
-                            </option>
-                          ))}
-                        </optgroup>
-                      ))}
+                      {ACCOUNTING_CLASS_ORDER.map((cls) => {
+                        const clsMeta = ACCOUNTING_CLASS_META[cls];
+                        return (
+                          <optgroup key={cls} label={`${clsMeta.friendlyTitle} — ${clsMeta.shortTag}`}>
+                            {SUBTYPES_BY_CLASS[cls].map((item) => (
+                              <option key={item.subtype} value={item.subtype}>
+                                {item.label}
+                              </option>
+                            ))}
+                          </optgroup>
+                        );
+                      })}
                     </Select>
-                    <p className="text-[11px] font-mono tabular-nums text-indigo-700 dark:text-indigo-300">
-                      GL {selectedMeta.glPrefix} · {selectedMeta.safeToSpendNote}
+                    <p className="text-[11px] text-gray-600 dark:text-gray-400">
+                      <span className="font-medium text-indigo-700 dark:text-indigo-300">
+                        {selectedClassMeta.shortTag}
+                      </span>
+                      {' · '}
+                      <span>{selectedMeta.safeToSpendNote}</span>
+                      {isAdvanced && (
+                        <>
+                          {' · '}
+                          <span className="font-mono tabular-nums text-gray-500 dark:text-gray-400">
+                            GL {selectedMeta.glPrefix}
+                          </span>
+                        </>
+                      )}
                     </p>
                   </div>
 
-                  <div className="space-y-1">
-                    <label className="text-xs font-medium text-gray-700 dark:text-gray-300">Ledger Bucket (Auto-Synced)</label>
-                    <Select
-                      value={formData.type}
-                      onChange={(e) => {
-                        const nextType = e.target.value as 'Bank' | 'Cash' | 'Savings' | 'Investment';
-                        const fallbackSubtype: WalletAccountSubtype =
-                          nextType === 'Cash'
-                            ? 'Cash'
-                            : nextType === 'Savings'
-                            ? 'Savings'
-                            : nextType === 'Investment'
-                            ? 'Brokerage'
-                            : isCreditLiabilitySubtype(formData.accountSubtype)
-                            ? formData.accountSubtype
-                            : 'Checking';
-                        setFormData({ ...formData, type: nextType, accountSubtype: fallbackSubtype });
-                      }}
-                      className="bg-white dark:bg-gray-800"
-                    >
-                      <option value="Bank">Bank / Operating Account</option>
-                      <option value="Cash">Physical Cash</option>
-                      <option value="Savings">Savings / Reserve Vault</option>
-                      <option value="Investment">Investment / Brokerage / Crypto</option>
-                    </Select>
+                  {/* Clear live summary of how this account type behaves across TrueSpend */}
+                  <div className="sm:col-span-2 rounded-lg border border-gray-200/80 dark:border-gray-800 bg-white/80 dark:bg-gray-900/70 px-3.5 py-2.5 text-xs space-y-1">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-gray-700 dark:text-gray-200">
+                      <span className="font-semibold">{selectedMeta.label}</span>
+                      <span aria-hidden="true" className="text-gray-400">·</span>
+                      <span className="text-gray-500 dark:text-gray-400">{selectedClassMeta.friendlyTitle}</span>
+                    </div>
+                    <p className="text-[11px] text-gray-600 dark:text-gray-300 leading-relaxed">
+                      {selectedMeta.appImpactSummary}
+                    </p>
                     <p className="text-[11px] text-gray-500 dark:text-gray-400">
-                      {selectedMeta.description}
+                      Examples: {selectedMeta.realLifeExamples}
                     </p>
                   </div>
 
@@ -514,7 +534,7 @@ export const WalletsManager: React.FC<WalletsManagerProps> = ({
                   <div className="space-y-1">
                     <label className="text-xs font-medium text-gray-700 dark:text-gray-300">
                       {isLiabilityForm
-                        ? 'Initial Balance (Use negative for owed liability)'
+                        ? 'Current Balance Owed (Use negative if balance is owed)'
                         : `Starting / Initial Balance (${formData.currency})`}
                     </label>
                     <Input
@@ -535,7 +555,7 @@ export const WalletsManager: React.FC<WalletsManagerProps> = ({
                   {isLiabilityForm && (
                     <>
                       <div className="space-y-1">
-                        <label className="text-xs font-medium text-gray-700 dark:text-gray-300">Credit / Facility Limit (MAD)</label>
+                        <label className="text-xs font-medium text-gray-700 dark:text-gray-300">Credit / Facility Limit ({formData.currency})</label>
                         <Input
                           type="number"
                           step="100"
@@ -573,21 +593,25 @@ export const WalletsManager: React.FC<WalletsManagerProps> = ({
                       </div>
                     </>
                   )}
+
+                  {selectedMeta.canBePrimary && (
+                    <div className="sm:col-span-2 flex items-center pt-1">
+                      <label className="flex items-center gap-2 cursor-pointer text-sm text-gray-700 dark:text-gray-300">
+                        <input
+                          type="checkbox"
+                          checked={formData.isMain}
+                          onChange={(e) => setFormData({ ...formData, isMain: e.target.checked })}
+                          className="rounded border-gray-300 dark:border-gray-700 text-blue-600 focus:ring-blue-500"
+                        />
+                        <span className="font-medium">
+                          Set as primary account (anchors salary deposits, payday cycle &amp; default spending)
+                        </span>
+                      </label>
+                    </div>
+                  )}
                 </>
               );
             })()}
-
-            <div className="flex items-center sm:pt-6">
-              <label className="flex items-center gap-2 cursor-pointer text-sm text-gray-700 dark:text-gray-300">
-                <input
-                  type="checkbox"
-                  checked={formData.isMain}
-                  onChange={(e) => setFormData({ ...formData, isMain: e.target.checked })}
-                  className="rounded border-gray-300 dark:border-gray-700 text-blue-600 focus:ring-blue-500"
-                />
-                <span className="font-medium">Set as primary default wallet</span>
-              </label>
-            </div>
           </div>
 
           {error && (
@@ -820,12 +844,14 @@ export const WalletsManager: React.FC<WalletsManagerProps> = ({
                       )}
                     </div>
                     <p className="text-[11px] text-gray-500 dark:text-gray-400 truncate" title={`Ledger Account ${glMeta.code}`}>
-                      <span className="font-mono tabular-nums font-semibold text-gray-700 dark:text-gray-300">
-                        GL {subtypeMeta.glPrefix}
-                      </span>{' '}
-                      · {subtypeMeta.shortLabel}
+                      <span className="font-medium text-gray-700 dark:text-gray-300">
+                        {subtypeMeta.shortLabel}
+                      </span>
+                      {' · '}
+                      <span>{ACCOUNTING_CLASS_META[subtypeMeta.accountingClass].shortTag}</span>
                       {wallet.institutionName ? ` · ${wallet.institutionName}` : ''}
                       {wallet.currency && wallet.currency !== 'MAD' ? ` · ${wallet.currency}` : ''}
+                      {isAdvanced ? ` · GL ${subtypeMeta.glPrefix}` : ''}
                     </p>
                     <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-gray-500 dark:text-gray-400">
                       <button
@@ -1048,28 +1074,42 @@ export const WalletsManager: React.FC<WalletsManagerProps> = ({
                   isMain: Boolean(wallet.isMain),
                   payrolls,
                 });
+                const isSavingsReserve = subtypeMeta.accountingClass === 'Reserve Asset';
                 const totalAssignedCount = dueItems.length + futureItems.length;
                 const walletBal = toSafeNum(wallet.balance, 0);
                 const safeToSpend = walletBal - committedBills;
-                const isOverdraftRisk = safeToSpend < 0;
+                const isOverdraftRisk = !isSavingsReserve && safeToSpend < 0;
                 const isExpanded = Boolean(expandedWalletBills[wallet.id]);
 
                 return (
                   <div className="mt-4 pt-3 border-t border-gray-100 dark:border-gray-800/80 space-y-2">
-                    <div className="flex items-baseline justify-between">
+                    <div className="flex items-baseline justify-between gap-2">
                       <div>
-                        <p className="text-[11px] text-gray-500 dark:text-gray-400">Total Balance</p>
+                        <p className="text-[11px] text-gray-500 dark:text-gray-400">
+                          {isSavingsReserve ? 'Protected Reserve' : 'Total Balance'}
+                        </p>
                         <div className="text-xl font-bold font-mono tabular-nums text-gray-900 dark:text-gray-100">
                           {fmtFixed(walletBal, 2)}{' '}
-                          <span className="text-xs font-medium text-gray-500">MAD</span>
+                          <span className="text-xs font-medium text-gray-500">{wallet.currency || 'MAD'}</span>
                         </div>
                       </div>
                       <div className="text-right">
-                        <p className="text-[11px] text-gray-500 dark:text-gray-400">Safe-to-Spend</p>
-                        <div className={`text-base font-bold font-mono tabular-nums ${isOverdraftRisk ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
-                          {fmtFixed(safeToSpend, 2)}{' '}
-                          <span className="text-[10px] font-medium text-gray-400">MAD</span>
-                        </div>
+                        {isSavingsReserve ? (
+                          <>
+                            <p className="text-[11px] text-gray-500 dark:text-gray-400">Safe-to-Spend</p>
+                            <div className="text-xs font-semibold text-violet-600 dark:text-violet-400">
+                              Ring-fenced Reserve
+                            </div>
+                          </>
+                        ) : (
+                          <>
+                            <p className="text-[11px] text-gray-500 dark:text-gray-400">Safe-to-Spend</p>
+                            <div className={`text-base font-bold font-mono tabular-nums ${isOverdraftRisk ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                              {fmtFixed(safeToSpend, 2)}{' '}
+                              <span className="text-[10px] font-medium text-gray-400">{wallet.currency || 'MAD'}</span>
+                            </div>
+                          </>
+                        )}
                       </div>
                     </div>
 
@@ -1318,7 +1358,7 @@ export const WalletsManager: React.FC<WalletsManagerProps> = ({
                   .filter((w) => w.id !== deletingWallet.id)
                   .map((w) => (
                     <option key={w.id} value={w.id}>
-                      {w.name} ({w.type})
+                      {w.name} ({getAccountSubtypeMeta(w.accountSubtype, w.type).shortLabel})
                     </option>
                   ))}
               </Select>

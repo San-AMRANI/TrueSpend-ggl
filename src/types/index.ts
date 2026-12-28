@@ -200,20 +200,26 @@ export interface Forecast {
   spendingPacePercent: number;
 }
 
-export type WalletAccountSubtype =
+export type CanonicalWalletAccountSubtype =
   | 'Checking'
-  | 'PayrollHub'
   | 'DigitalWallet'
   | 'Cash'
   | 'Savings'
-  | 'EmergencyVault'
-  | 'GoalVault'
   | 'Brokerage'
   | 'CryptoExchange'
+  | 'CreditCard';
+
+export type LegacyWalletAccountSubtype =
+  | 'PayrollHub'
+  | 'EmergencyVault'
+  | 'GoalVault'
   | 'Retirement'
-  | 'CreditCard'
   | 'Overdraft'
   | 'BNPL';
+
+export type WalletAccountSubtype =
+  | CanonicalWalletAccountSubtype
+  | LegacyWalletAccountSubtype;
 
 export interface Wallet {
   id: string;

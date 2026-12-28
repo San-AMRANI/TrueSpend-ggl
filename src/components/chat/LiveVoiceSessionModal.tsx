@@ -8,8 +8,12 @@ import {
   RefreshCw,
   Square,
   AlertCircle,
-  AudioLines,
   Send,
+  Video,
+  VideoOff,
+  MessageSquareText,
+  X,
+  SwitchCamera,
 } from 'lucide-react';
 import { SpexAvatar } from '../common/SpexAvatar';
 import { cn } from '../../lib/utils';
@@ -24,27 +28,29 @@ import {
   LiveCapabilitiesResponse,
   LiveSseEvent,
   LiveTransportMode,
+  appendLiveTranscriptFragment,
   bytesToBase64,
   compactLiveContext,
   concatUint8Arrays,
   decodeBase64AudioToPcmFloat32,
   float32ToPcm16Bytes,
+  formatCallDuration,
   isJwtTokenExpiringSoon,
   parseSseEventChunk,
   selectLiveTransport,
   shouldFallbackFromWebSocketToSse,
 } from '../../lib/liveVoiceHelpers';
 import { useVoiceSettings } from '../../hooks/useVoiceSettings';
-import { MESM_VOICES, getMesmVoiceById, type MesmVoiceId } from '../../lib/voiceSettings';
 import { speakText, stopAllSpeech } from '../../lib/speechEngine';
-import { mesmTts } from '../../lib/mesmTtsEngine';
 
 export const GEMINI_LIVE_VOICES = [
   { id: 'Zephyr', label: 'Zephyr', tone: 'Bright & Clear' },
-  { id: 'Puck', label: 'Puck', tone: 'Upbeat & Crisp' },
   { id: 'Kore', label: 'Kore', tone: 'Calm & Composed' },
+  { id: 'Puck', label: 'Puck', tone: 'Upbeat & Crisp' },
   { id: 'Fenrir', label: 'Fenrir', tone: 'Deep & Direct' },
   { id: 'Charon', label: 'Charon', tone: 'Warm & Steady' },
+  { id: 'Aoede', label: 'Aoede', tone: 'Natural & Expressive' },
+  { id: 'Orus', label: 'Orus', tone: 'Firm & Analytical' },
 ] as const;
 
 export type GeminiLiveVoiceId = (typeof GEMINI_LIVE_VOICES)[number]['id'];
@@ -87,18 +93,28 @@ function downsampleTo16kHz(samples: Float32Array, inputSampleRate: number): Floa
   return result;
 }
 
-// Audio chunk decoding lives in liveVoiceHelpers.decodeBase64AudioToPcmFloat32
-
 const LIVE_QUICK_PROMPTS = [
-  'Brief me on what I can safely spend today, my Data Game streak, and any variable bills due soon.',
-  'Walk me through my Unified Net Worth across wallets, Binance/stocks, and external assets.',
-  'Where did I spend the most this cycle, and which days do I burn the fastest?',
+  'What can I safely spend today, and are any bills due soon?',
+  'Give me a quick rundown of my net worth across all accounts.',
+  'How are my budgets and spending pace looking this cycle?',
 ];
 
 const VAD_SPEECH_RMS_THRESHOLD = 0.022;
 const VAD_SILENCE_MS = 950;
 const VAD_MAX_UTTERANCE_MS = 16_000;
 const VAD_PRE_ROLL_CHUNKS = 5;
+
+function computeAnalyserEnergy(analyser: AnalyserNode | null, scratch: Uint8Array<ArrayBuffer>): number {
+  if (!analyser) return 0;
+  analyser.getByteTimeDomainData(scratch);
+  let sumSq = 0;
+  for (let i = 0; i < scratch.length; i++) {
+    const normalized = (scratch[i] - 128) / 128;
+    sumSq += normalized * normalized;
+  }
+  const rms = Math.sqrt(sumSq / scratch.length);
+  return Math.min(1, rms * 4.2);
+}
 
 export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
   isOpen,
@@ -112,16 +128,23 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
     'connecting',
   );
   const [transportMode, setTransportMode] = useState<LiveTransportMode>('websocket');
+  const [activeModel, setActiveModel] = useState<string>('gemini-4-live');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [micWarning, setMicWarning] = useState<string | null>(null);
   const [isMuted, setIsMuted] = useState(false);
   const [isSpeakerMuted, setIsSpeakerMuted] = useState(false);
   const [isVadSpeaking, setIsVadSpeaking] = useState(false);
+  const [isCameraOn, setIsCameraOn] = useState(false);
+  const [cameraFacingMode, setCameraFacingMode] = useState<'environment' | 'user'>('environment');
+  const [showTranscriptDrawer, setShowTranscriptDrawer] = useState(false);
+  const [callSeconds, setCallSeconds] = useState(0);
   const [typedPrompt, setTypedPrompt] = useState('');
-  const { voiceSettings, updateVoiceSettings } = useVoiceSettings();
+  const { voiceSettings } = useVoiceSettings();
   const [selectedVoice, setSelectedVoice] = useState<GeminiLiveVoiceId>(() => {
-    const saved = localStorage.getItem('truespend_live_voice') as GeminiLiveVoiceId | null;
-    if (saved && GEMINI_LIVE_VOICES.some((v) => v.id === saved)) return saved;
+    try {
+      const saved = localStorage.getItem('truespend_live_voice') as GeminiLiveVoiceId | null;
+      if (saved && GEMINI_LIVE_VOICES.some((v) => v.id === saved)) return saved;
+    } catch {}
     return 'Zephyr';
   });
   const [liveUserTranscript, setLiveUserTranscript] = useState('');
@@ -129,7 +152,7 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
   const [history, setHistory] = useState<LiveTurnEntry[]>([]);
   const [micLevel, setMicLevel] = useState(0);
 
-  // Refs for real-time audio & WebSocket/SSE callbacks (prevent stale closures & StrictMode races)
+  // Refs for real-time audio, video, canvas, & WebSocket/SSE callbacks
   const attemptIdRef = useRef<number>(0);
   const wsRef = useRef<WebSocket | null>(null);
   const sseAbortRef = useRef<AbortController | null>(null);
@@ -140,8 +163,10 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
   const capabilitiesRef = useRef<LiveCapabilitiesResponse | null>(null);
 
   const inputAudioCtxRef = useRef<AudioContext | null>(null);
+  const inputAnalyserRef = useRef<AnalyserNode | null>(null);
   const outputAudioCtxRef = useRef<AudioContext | null>(null);
   const outputGainRef = useRef<GainNode | null>(null);
+  const outputAnalyserRef = useRef<AnalyserNode | null>(null);
   const audioScheduleChainRef = useRef<Promise<void>>(Promise.resolve());
   const audioGenerationRef = useRef<number>(0);
   const receivedAudioForTurnRef = useRef<boolean>(false);
@@ -149,11 +174,13 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const processorRef = useRef<ScriptProcessorNode | null>(null);
   const sourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const silentSinkGainRef = useRef<GainNode | null>(null);
   const nextStartTimeRef = useRef<number>(0);
   const activeSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
   const isMutedRef = useRef<boolean>(false);
   const isSpeakerMutedRef = useRef<boolean>(false);
   const isTurnBusyRef = useRef<boolean>(false);
+  const statusRef = useRef<typeof status>(status);
   const userTranscriptAccRef = useRef<string>('');
   const assistantTranscriptAccRef = useRef<string>('');
   const historyRef = useRef<LiveTurnEntry[]>([]);
@@ -161,12 +188,26 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
   const aiContextRef = useRef(aiContext);
   const focusScopesRef = useRef(focusScopes);
 
+  // Camera vision streaming refs (1 FPS JPEG to Gemini 4 Live)
+  const videoStreamRef = useRef<MediaStream | null>(null);
+  const videoElRef = useRef<HTMLVideoElement | null>(null);
+  const videoCaptureCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const videoIntervalRef = useRef<number | null>(null);
+
+  // Acoustic canvas & transcript auto-scroll refs
+  const visualizerCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const transcriptEndRef = useRef<HTMLDivElement | null>(null);
+
   // VAD buffers for SSE voice turn capture
   const preRollChunksRef = useRef<Uint8Array[]>([]);
   const speechChunksRef = useRef<Uint8Array[]>([]);
   const vadActiveRef = useRef<boolean>(false);
   const vadSpeechStartedAtRef = useRef<number>(0);
   const vadLastVoiceAtRef = useRef<number>(0);
+
+  useEffect(() => {
+    statusRef.current = status;
+  }, [status]);
 
   useEffect(() => {
     onTurnCommittedRef.current = onTurnCommitted;
@@ -180,6 +221,25 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
   useEffect(() => {
     historyRef.current = history;
   }, [history]);
+
+  // Call duration timer
+  useEffect(() => {
+    if (!isOpen || (status !== 'ready' && status !== 'speaking' && status !== 'processing')) {
+      if (!isOpen) setCallSeconds(0);
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setCallSeconds((prev) => prev + 1);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isOpen, status]);
+
+  // Auto-scroll transcript drawer when open
+  useEffect(() => {
+    if (showTranscriptDrawer) {
+      transcriptEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }
+  }, [history, liveUserTranscript, liveAssistantTranscript, showTranscriptDrawer]);
 
   const resolveFreshToken = useCallback(async (): Promise<string | null> => {
     let candidate = getApiAccessToken() || token || activeTokenRef.current;
@@ -198,18 +258,35 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
     let outCtx = outputAudioCtxRef.current;
     if (!outCtx || outCtx.state === 'closed') {
       const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-      // Use browser/OS native sample rate; AudioBuffer at 24kHz resamples cleanly on all hardware
-      outCtx = new AudioCtx();
+      // Prefer 24kHz for Gemini Live native audio output; fall back to browser default if rejected
+      try {
+        outCtx = new AudioCtx({ sampleRate: 24000 });
+      } catch {
+        outCtx = new AudioCtx();
+      }
       outputAudioCtxRef.current = outCtx;
+
       const gain = outCtx.createGain();
       gain.gain.value = isSpeakerMutedRef.current ? 0 : 1;
-      gain.connect(outCtx.destination);
+
+      const analyser = outCtx.createAnalyser();
+      analyser.fftSize = 256;
+      analyser.smoothingTimeConstant = 0.78;
+
+      gain.connect(analyser);
+      analyser.connect(outCtx.destination);
       outputGainRef.current = gain;
+      outputAnalyserRef.current = analyser;
     } else if (!outputGainRef.current) {
       const gain = outCtx.createGain();
       gain.gain.value = isSpeakerMutedRef.current ? 0 : 1;
-      gain.connect(outCtx.destination);
+      const analyser = outCtx.createAnalyser();
+      analyser.fftSize = 256;
+      analyser.smoothingTimeConstant = 0.78;
+      gain.connect(analyser);
+      analyser.connect(outCtx.destination);
       outputGainRef.current = gain;
+      outputAnalyserRef.current = analyser;
     }
     return outCtx;
   }, []);
@@ -220,7 +297,6 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
       if (outCtx.state === 'suspended') {
         outCtx.resume().catch(() => {});
       }
-      // Play a silent 1-sample buffer inside user gesture to satisfy strict autoplay policies
       const silent = outCtx.createBuffer(1, 1, outCtx.sampleRate);
       const src = outCtx.createBufferSource();
       src.buffer = silent;
@@ -253,6 +329,99 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
     stopAllSpeech();
     speechSynthesisActiveRef.current = false;
   }, []);
+
+  const stopCameraStream = useCallback(() => {
+    if (videoIntervalRef.current !== null) {
+      window.clearInterval(videoIntervalRef.current);
+      videoIntervalRef.current = null;
+    }
+    if (videoStreamRef.current) {
+      videoStreamRef.current.getTracks().forEach((track) => {
+        try {
+          track.stop();
+        } catch {}
+      });
+      videoStreamRef.current = null;
+    }
+    if (videoElRef.current) {
+      videoElRef.current.srcObject = null;
+    }
+    setIsCameraOn(false);
+  }, []);
+
+  const startCameraStream = useCallback(
+    async (facing: 'environment' | 'user' = cameraFacingMode) => {
+      stopCameraStream();
+      if (transportModeRef.current !== 'websocket' || !navigator.mediaDevices?.getUserMedia) {
+        return;
+      }
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: facing },
+            width: { ideal: 640 },
+            height: { ideal: 480 },
+          },
+          audio: false,
+        });
+        videoStreamRef.current = stream;
+        setIsCameraOn(true);
+
+        // Attach to <video> element once mounted
+        requestAnimationFrame(() => {
+          if (videoElRef.current && videoStreamRef.current === stream) {
+            videoElRef.current.srcObject = stream;
+            videoElRef.current.play().catch(() => {});
+          }
+        });
+
+        // Stream 1 FPS JPEG frames to Gemini 4 Live per Live API guidelines
+        if (!videoCaptureCanvasRef.current) {
+          videoCaptureCanvasRef.current = document.createElement('canvas');
+        }
+        videoIntervalRef.current = window.setInterval(() => {
+          const videoEl = videoElRef.current;
+          const ws = wsRef.current;
+          if (
+            !videoEl ||
+            videoEl.readyState < 2 ||
+            !ws ||
+            ws.readyState !== WebSocket.OPEN ||
+            !isSessionReadyRef.current
+          ) {
+            return;
+          }
+          const canvas = videoCaptureCanvasRef.current!;
+          const maxDim = 640;
+          const vw = videoEl.videoWidth || 640;
+          const vh = videoEl.videoHeight || 480;
+          const scale = Math.min(1, maxDim / Math.max(vw, vh));
+          canvas.width = Math.max(160, Math.round(vw * scale));
+          canvas.height = Math.max(120, Math.round(vh * scale));
+          const ctx = canvas.getContext('2d');
+          if (!ctx) return;
+          ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+          const dataUrl = canvas.toDataURL('image/jpeg', 0.72);
+          const base64 = dataUrl.split(',')[1];
+          if (base64) {
+            ws.send(JSON.stringify({ type: 'video', data: base64 }));
+          }
+        }, 1000);
+      } catch {
+        setMicWarning('Camera access was denied or unavailable on this device.');
+        stopCameraStream();
+      }
+    },
+    [cameraFacingMode, stopCameraStream],
+  );
+
+  // Sync camera stream to video element whenever isCameraOn mounts the element
+  useEffect(() => {
+    if (isCameraOn && videoElRef.current && videoStreamRef.current) {
+      videoElRef.current.srcObject = videoStreamRef.current;
+      videoElRef.current.play().catch(() => {});
+    }
+  }, [isCameraOn]);
 
   const speakWithBrowserFallback = useCallback((text: string) => {
     const cleanText = text.trim();
@@ -315,7 +484,7 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
           text: assistantTxt,
         });
       }
-      return next.slice(-16);
+      return next.slice(-24);
     });
 
     if (onTurnCommittedRef.current && (userTxt || assistantTxt)) {
@@ -393,51 +562,62 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
           transportModeRef.current = msg.transport;
           setTransportMode(msg.transport);
         }
+        if (msg.model) {
+          setActiveModel(msg.model);
+        }
         setStatus((prev) => (prev === 'speaking' ? 'speaking' : 'ready'));
         return;
       }
 
-      if (msg.type === 'setup_complete' || msg.type === 'pong' || msg.type === 'audio_status') {
+      if (msg.type === 'setup_complete') {
+        isSessionReadyRef.current = true;
+        if (msg.model) setActiveModel(msg.model);
+        setStatus((prev) => (prev === 'connecting' ? 'ready' : prev));
+        return;
+      }
+
+      if (msg.type === 'pong' || msg.type === 'audio_status') {
         return;
       }
 
       if (msg.type === 'input_transcript' && msg.text) {
+        if (assistantTranscriptAccRef.current.trim()) {
+          flushCompletedTurn();
+        }
         receivedAudioForTurnRef.current = false;
-        userTranscriptAccRef.current = msg.text;
-        setLiveUserTranscript(msg.text.trim());
+        userTranscriptAccRef.current = appendLiveTranscriptFragment(
+          userTranscriptAccRef.current,
+          msg.text,
+        );
+        setLiveUserTranscript(userTranscriptAccRef.current.trim());
         return;
       }
 
       if (msg.type === 'output_transcript' && msg.text) {
-        if (!assistantTranscriptAccRef.current) {
-          receivedAudioForTurnRef.current = false;
-        }
-        assistantTranscriptAccRef.current +=
-          (assistantTranscriptAccRef.current && !assistantTranscriptAccRef.current.endsWith(' ')
-            ? ' '
-            : '') + msg.text.trim();
+        assistantTranscriptAccRef.current = appendLiveTranscriptFragment(
+          assistantTranscriptAccRef.current,
+          msg.text,
+        );
         setLiveAssistantTranscript(assistantTranscriptAccRef.current.trim());
         return;
       }
 
       if (msg.type === 'text' && msg.text && !assistantTranscriptAccRef.current) {
-        receivedAudioForTurnRef.current = false;
-        assistantTranscriptAccRef.current += msg.text;
+        assistantTranscriptAccRef.current = appendLiveTranscriptFragment(
+          assistantTranscriptAccRef.current,
+          msg.text,
+        );
         setLiveAssistantTranscript(assistantTranscriptAccRef.current.trim());
       }
 
       if (msg.audio) {
-        const preferLocal =
-          transportModeRef.current === 'sse' &&
-          voiceSettingsRef.current.preferLocalLiveVoice &&
-          voiceSettingsRef.current.engine === 'mesm-tts';
-        if (!preferLocal) {
-          scheduleOutputPcmChunk(msg.audio, msg.mimeType);
-        }
+        // Always play the original native Gemini Live audio stream immediately as chunks arrive
+        scheduleOutputPcmChunk(msg.audio, msg.mimeType);
       }
 
       if (msg.interrupted) {
         stopQueuedOutputAudio();
+        flushCompletedTurn();
         if (!isTurnBusyRef.current) {
           setStatus('ready');
         }
@@ -454,6 +634,11 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
         } else if (activeSourcesRef.current.size === 0 && !speechSynthesisActiveRef.current) {
           setStatus('ready');
         }
+      }
+
+      if (msg.type === 'session_closed') {
+        setStatus((prev) => (prev === 'error' ? 'error' : 'closed'));
+        return;
       }
 
       if (msg.type === 'error') {
@@ -489,9 +674,11 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
       }
       isSessionReadyRef.current = false;
       isTurnBusyRef.current = false;
+      receivedAudioForTurnRef.current = false;
       resetVadState();
       flushCompletedTurn();
       stopQueuedOutputAudio();
+      stopCameraStream();
 
       if (sseAbortRef.current) {
         try {
@@ -506,6 +693,20 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
           processorRef.current.disconnect();
         } catch {}
         processorRef.current = null;
+      }
+
+      if (silentSinkGainRef.current) {
+        try {
+          silentSinkGainRef.current.disconnect();
+        } catch {}
+        silentSinkGainRef.current = null;
+      }
+
+      if (inputAnalyserRef.current) {
+        try {
+          inputAnalyserRef.current.disconnect();
+        } catch {}
+        inputAnalyserRef.current = null;
       }
 
       if (sourceNodeRef.current) {
@@ -529,6 +730,13 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
           inputAudioCtxRef.current.close();
         } catch {}
         inputAudioCtxRef.current = null;
+      }
+
+      if (outputAnalyserRef.current) {
+        try {
+          outputAnalyserRef.current.disconnect();
+        } catch {}
+        outputAnalyserRef.current = null;
       }
 
       if (outputGainRef.current) {
@@ -563,7 +771,7 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
 
       setMicLevel(0);
     },
-    [flushCompletedTurn, resetVadState, stopQueuedOutputAudio],
+    [flushCompletedTurn, resetVadState, stopCameraStream, stopQueuedOutputAudio],
   );
 
   const sendSseVoiceTurn = useCallback(
@@ -572,6 +780,7 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
       if (isTurnBusyRef.current) return;
 
       isTurnBusyRef.current = true;
+      receivedAudioForTurnRef.current = false;
       setErrorMessage(null);
       setStatus('processing');
 
@@ -597,7 +806,7 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
           headers['X-Client-Platform'] = 'capacitor';
         }
 
-        const compactContext = compactLiveContext(aiContextRef.current, 32_000);
+        const compactContext = compactLiveContext(aiContextRef.current, 28_000);
         const turnPath = capabilitiesRef.current?.sseTurnPath || '/api/chat/live-turn';
 
         const response = await fetch(getApiUrl(turnPath), {
@@ -682,8 +891,18 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
       const source = inCtx.createMediaStreamSource(stream);
       sourceNodeRef.current = source;
 
+      const analyser = inCtx.createAnalyser();
+      analyser.fftSize = 256;
+      analyser.smoothingTimeConstant = 0.78;
+      inputAnalyserRef.current = analyser;
+
       const processor = inCtx.createScriptProcessor(4096, 1, 1);
       processorRef.current = processor;
+
+      // Silent 0-gain sink keeps ScriptProcessorNode active with zero acoustic speaker feedback
+      const zeroGain = inCtx.createGain();
+      zeroGain.gain.value = 0;
+      silentSinkGainRef.current = zeroGain;
 
       processor.onaudioprocess = (e) => {
         if (attemptIdRef.current !== attemptId) return;
@@ -758,8 +977,10 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
         }
       };
 
-      source.connect(processor);
-      processor.connect(inCtx.destination);
+      source.connect(analyser);
+      analyser.connect(processor);
+      processor.connect(zeroGain);
+      zeroGain.connect(inCtx.destination);
     },
     [resetVadState, sendSseVoiceTurn],
   );
@@ -784,18 +1005,16 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
       setStatus('connecting');
       setErrorMessage(null);
       setMicWarning(null);
+      setCallSeconds(0);
 
       try {
         unlockOutputAudio();
-        if (voiceSettingsRef.current.engine === 'mesm-tts') {
-          void mesmTts.warmUp(voiceSettingsRef.current.voiceId);
-        }
 
         // 1. Ensure a non-expired access token before opening WebSocket or SSE
         const freshToken = await resolveFreshToken();
         if (attemptIdRef.current !== myAttemptId) return;
 
-        // 2. Discover backend live transport capabilities (Vercel Serverless vs Node WebSocket)
+        // 2. Discover backend live transport capabilities (Node WebSocket vs Vercel Serverless SSE)
         let capabilities: LiveCapabilitiesResponse | null = null;
         if (!forceSse) {
           try {
@@ -836,13 +1055,13 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
               micErr?.name === 'NotAllowedError' || micErr?.name === 'PermissionDeniedError';
             setMicWarning(
               isPermDenied
-                ? 'Microphone access is blocked. You can still tap starters or type below to talk with Spex.'
-                : 'No active microphone detected. Use the quick starters or message box below to converse by voice.',
+                ? 'Microphone access is blocked. Tap Captions to type or choose a starter.'
+                : 'No microphone detected. Tap Captions to ask Spex by text.',
             );
           }
         } else {
           setMicWarning(
-            'Microphone capture is unavailable in this browser context. Tap a starter or type below.',
+            'Microphone unavailable in this browser context. Open Captions to type a question.',
           );
         }
 
@@ -854,12 +1073,17 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
         if (micStream) {
           const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
           mediaStreamRef.current = micStream;
-          const inCtx = new AudioCtx({ sampleRate: 16000 });
+          let inCtx: AudioContext;
+          try {
+            inCtx = new AudioCtx({ sampleRate: 16000 });
+          } catch {
+            inCtx = new AudioCtx();
+          }
           inputAudioCtxRef.current = inCtx;
           wireMicrophonePipeline(micStream, inCtx, myAttemptId);
         }
 
-        // 4. Connect chosen transport (WebSocket on Node/Cloud Run, or SSE on Vercel Serverless)
+        // 4. Connect chosen transport (WebSocket Gemini 4 Live on Node/Cloud Run, SSE on Serverless)
         const chosenTransport = selectLiveTransport(capabilities, forceSse);
 
         if (chosenTransport === 'sse') {
@@ -928,7 +1152,7 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
             JSON.stringify({
               type: 'init',
               voiceName: voiceToUse,
-              contextData: compactLiveContext(aiContextRef.current, 32_000),
+              contextData: compactLiveContext(aiContextRef.current, 28_000),
               focusScopes: focusScopesRef.current,
             }),
           );
@@ -938,7 +1162,7 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
           if (attemptIdRef.current !== myAttemptId) return;
           try {
             const msg = JSON.parse(event.data) as LiveSseEvent;
-            if (msg.type === 'ready') {
+            if (msg.type === 'ready' || msg.type === 'setup_complete') {
               wasEverReady = true;
             }
             if (msg.type === 'fallback_to_sse') {
@@ -1023,17 +1247,170 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
     };
   }, [isOpen]);
 
-  const handleToggleMute = () => {
+  // 60fps real-time dual-analyser acoustic ring & waveform canvas
+  useEffect(() => {
+    if (!isOpen) return;
+    const canvas = visualizerCanvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+    const inputScratch = new Uint8Array(new ArrayBuffer(128));
+    const outputScratch = new Uint8Array(new ArrayBuffer(128));
+    const freqScratch = new Uint8Array(new ArrayBuffer(64));
+
+    let rafId = 0;
+    let smoothedEnergy = 0;
+    let phase = 0;
+
+    const renderFrame = () => {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const cssSize = 260;
+      if (canvas.width !== cssSize * dpr || canvas.height !== cssSize * dpr) {
+        canvas.width = cssSize * dpr;
+        canvas.height = cssSize * dpr;
+      }
+
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      ctx.clearRect(0, 0, cssSize, cssSize);
+
+      const cx = cssSize / 2;
+      const cy = cssSize / 2;
+      const currentStatus = statusRef.current;
+
+      const outEnergy = computeAnalyserEnergy(outputAnalyserRef.current, outputScratch);
+      const inEnergy = isMutedRef.current
+        ? 0
+        : computeAnalyserEnergy(inputAnalyserRef.current, inputScratch);
+
+      const isAiActive = currentStatus === 'speaking' || outEnergy > 0.03;
+      const isThinking = currentStatus === 'connecting' || currentStatus === 'processing';
+      const targetEnergy = isAiActive
+        ? Math.max(0.22, outEnergy)
+        : isThinking
+          ? 0.25
+          : Math.max(0.04, inEnergy);
+
+      smoothedEnergy += (targetEnergy - smoothedEnergy) * 0.16;
+      if (!prefersReducedMotion) {
+        phase += isAiActive ? 0.055 : isThinking ? 0.045 : 0.02;
+      }
+
+      // Color system aligned to real audio state (Cobalt = Spex speaking, Teal = Listening, Amber = Connecting/Thinking)
+      const rgb = isAiActive
+        ? '79, 70, 229' // Indigo 600
+        : isThinking
+          ? '217, 119, 6' // Amber 600
+          : inEnergy > 0.05
+            ? '16, 185, 129' // Emerald 500
+            : '100, 116, 139'; // Slate 500
+
+      // Soft acoustic ambient glow driven solely by real energy
+      const glowRadius = 78 + smoothedEnergy * 42;
+      const glow = ctx.createRadialGradient(cx, cy, 38, cx, cy, glowRadius);
+      glow.addColorStop(0, `rgba(${rgb}, ${0.14 + smoothedEnergy * 0.22})`);
+      glow.addColorStop(0.65, `rgba(${rgb}, ${0.05 + smoothedEnergy * 0.08})`);
+      glow.addColorStop(1, `rgba(${rgb}, 0)`);
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(cx, cy, glowRadius, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Concentric harmonic rings
+      const activeAnalyser = isAiActive ? outputAnalyserRef.current : inputAnalyserRef.current;
+      if (activeAnalyser && !isMutedRef.current) {
+        activeAnalyser.getByteFrequencyData(freqScratch);
+      } else {
+        freqScratch.fill(0);
+      }
+
+      const ringCount = 2;
+      for (let r = 0; r < ringCount; r++) {
+        const baseRadius = 60 + r * 14 + smoothedEnergy * (10 + r * 8);
+        const points = 64;
+        ctx.beginPath();
+        for (let i = 0; i <= points; i++) {
+          const angle = (i / points) * Math.PI * 2;
+          const binIndex = Math.floor(((i % points) / points) * 24);
+          const freqAmp = (freqScratch[binIndex] || 0) / 255;
+          const harmonic =
+            Math.sin(angle * (3 + r * 2) + phase * (r === 0 ? 1 : -1.3)) *
+              (2 + smoothedEnergy * 6) +
+            freqAmp * (12 + r * 5);
+          const radius = baseRadius + harmonic;
+          const x = cx + Math.cos(angle) * radius;
+          const y = cy + Math.sin(angle) * radius;
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.closePath();
+        ctx.strokeStyle = `rgba(${rgb}, ${r === 0 ? 0.48 + smoothedEnergy * 0.35 : 0.18 + smoothedEnergy * 0.2})`;
+        ctx.lineWidth = r === 0 ? 1.75 : 1;
+        ctx.stroke();
+      }
+
+      // Precision radial equalizer ticks around the outer perimeter
+      const barCount = 40;
+      const innerTickR = 84;
+      for (let i = 0; i < barCount; i++) {
+        const angle = (i / barCount) * Math.PI * 2 - Math.PI / 2;
+        const binIndex = Math.floor((i / barCount) * 28);
+        const freqVal = (freqScratch[binIndex] || 0) / 255;
+        const waveVal =
+          0.5 + 0.5 * Math.sin(angle * 4 + phase * 1.4);
+        const barLen =
+          3 +
+          (freqVal > 0.02
+            ? freqVal * 20
+            : smoothedEnergy * 10 * waveVal);
+
+        const x1 = cx + Math.cos(angle) * innerTickR;
+        const y1 = cy + Math.sin(angle) * innerTickR;
+        const x2 = cx + Math.cos(angle) * (innerTickR + barLen);
+        const y2 = cy + Math.sin(angle) * (innerTickR + barLen);
+
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x2, y2);
+        ctx.strokeStyle = `rgba(${rgb}, ${0.22 + Math.min(0.65, freqVal * 0.7 + smoothedEnergy * 0.3)})`;
+        ctx.lineWidth = 2;
+        ctx.lineCap = 'round';
+        ctx.stroke();
+      }
+
+      ctx.restore();
+      rafId = window.requestAnimationFrame(renderFrame);
+    };
+
+    rafId = window.requestAnimationFrame(renderFrame);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [isOpen]);
+
+  const handleToggleMute = useCallback(() => {
     setIsMuted((prev) => {
       const next = !prev;
       isMutedRef.current = next;
       if (next) {
         setMicLevel(0);
         resetVadState();
+        // Signal end-of-speech to Gemini Live so it replies immediately instead of waiting on silence
+        if (
+          transportModeRef.current === 'websocket' &&
+          wsRef.current &&
+          wsRef.current.readyState === WebSocket.OPEN &&
+          isSessionReadyRef.current
+        ) {
+          wsRef.current.send(JSON.stringify({ type: 'audio_stream_end' }));
+        }
       }
       return next;
     });
-  };
+  }, [resetVadState]);
 
   const handleToggleSpeaker = () => {
     setIsSpeakerMuted((prev) => {
@@ -1049,6 +1426,22 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
       }
       return next;
     });
+  };
+
+  const handleToggleCamera = () => {
+    if (isCameraOn) {
+      stopCameraStream();
+    } else {
+      void startCameraStream(cameraFacingMode);
+    }
+  };
+
+  const handleFlipCamera = () => {
+    const nextFacing = cameraFacingMode === 'environment' ? 'user' : 'environment';
+    setCameraFacingMode(nextFacing);
+    if (isCameraOn) {
+      void startCameraStream(nextFacing);
+    }
   };
 
   const handleVoiceChange = (voiceId: GeminiLiveVoiceId) => {
@@ -1087,95 +1480,189 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
       sseAbortRef.current = null;
     }
     isTurnBusyRef.current = false;
+    receivedAudioForTurnRef.current = false;
     stopQueuedOutputAudio();
     setStatus('ready');
   };
 
-  const handleClose = () => {
+  const handleClose = useCallback(() => {
     cleanupSession(true);
     onClose();
-  };
+  }, [cleanupSession, onClose]);
+
+  // Keyboard shortcuts: Esc to end call, Space to mute/unmute when not typing
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        handleClose();
+        return;
+      }
+      if (
+        e.code === 'Space' &&
+        document.activeElement?.tagName !== 'INPUT' &&
+        document.activeElement?.tagName !== 'TEXTAREA' &&
+        document.activeElement?.tagName !== 'SELECT'
+      ) {
+        e.preventDefault();
+        handleToggleMute();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleClose, handleToggleMute, isOpen]);
 
   if (!isOpen) return null;
 
   const isSpeaking = status === 'speaking';
   const isProcessing = status === 'processing';
+  const isConnected = status === 'ready' || status === 'speaking' || status === 'processing';
   const isListeningActive =
     status === 'ready' && !isMuted && (isVadSpeaking || micLevel > 0.04);
 
+  const activeCaptionSpeaker = liveAssistantTranscript
+    ? 'Spex'
+    : liveUserTranscript
+      ? 'You'
+      : history.length > 0
+        ? history[history.length - 1].role === 'assistant'
+          ? 'Spex'
+          : 'You'
+        : null;
+
+  const activeCaptionText =
+    liveAssistantTranscript ||
+    liveUserTranscript ||
+    (history.length > 0 ? history[history.length - 1].text : '');
+
+  const statusHeadline =
+    status === 'connecting'
+      ? 'Connecting to Gemini Live…'
+      : status === 'processing'
+        ? 'Spex is thinking…'
+        : status === 'speaking'
+          ? 'Spex is speaking'
+          : status === 'error'
+            ? 'Connection interrupted'
+            : status === 'closed'
+              ? 'Call ended'
+              : isMuted
+                ? 'Microphone muted'
+                : isListeningActive
+                  ? 'Listening…'
+                  : 'Listening — speak naturally';
+
   return (
-    <div className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/65 backdrop-blur-xs animate-fadeIn">
-      <div className="relative w-full max-w-lg rounded-2xl bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-800 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
-        {/* Top bar */}
-        <div className="flex items-center justify-between gap-2 px-5 py-3.5 border-b border-gray-200 dark:border-gray-800">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <AudioLines className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
-            <div className="min-w-0">
-              <h3 className="text-sm font-semibold text-gray-900 dark:text-white leading-tight truncate">
-                Spex Live Voice Conversation
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Spex Live Voice Call"
+      className="fixed inset-0 z-[110] flex items-center justify-center p-3 sm:p-6 bg-slate-950/75 backdrop-blur-md animate-fadeIn"
+    >
+      <div className="relative w-full max-w-xl rounded-3xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
+        {/* Top Call Bar — Clean 2-zone header with quiet unboxed metadata */}
+        <div className="flex items-center justify-between gap-3 px-5 py-4 border-b border-slate-200/80 dark:border-slate-800/80">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <h3 className="text-sm font-semibold tracking-tight text-slate-900 dark:text-slate-50 truncate">
+                Spex Live
               </h3>
-              <p className="text-[11px] text-gray-500 dark:text-gray-400 truncate">
-                {transportMode === 'sse'
-                  ? `On-device ${getMesmVoiceById(voiceSettings.voiceId).name} voice · HTTPS Live`
-                  : 'Real-time bidirectional voice powered by Gemini Live'}
-              </p>
+              {isConnected && (
+                <span
+                  aria-label="Live stream connected"
+                  className="w-2 h-2 rounded-full bg-emerald-500 shrink-0"
+                />
+              )}
+            </div>
+            <div className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              <span className="truncate">
+                {transportMode === 'websocket'
+                  ? `Gemini Live (${activeModel})`
+                  : `Gemini Live Stream (${activeModel})`}
+              </span>
+              {isConnected && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                    {formatCallDuration(callSeconds)}
+                  </span>
+                </>
+              )}
             </div>
           </div>
 
-          <div className="flex items-center gap-1 shrink-0">
-            {transportMode === 'sse' || voiceSettings.preferLocalLiveVoice ? (
-              <select
-                aria-label="Select AI voice"
-                value={voiceSettings.voiceId}
-                onChange={(e) => {
-                  const nextId = e.target.value as MesmVoiceId;
-                  updateVoiceSettings({ voiceId: nextId, engine: 'mesm-tts' });
-                  void mesmTts.warmUp(nextId);
-                }}
-                className="px-2 py-1 rounded-md text-[11px] font-medium border bg-gray-50 dark:bg-gray-800 text-gray-700 dark:text-gray-200 border-gray-200 dark:border-gray-700 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-              >
-                {MESM_VOICES.map((voice) => (
-                  <option key={voice.id} value={voice.id}>
-                    {voice.name} ({voice.accent.toUpperCase()} · {voice.tag})
-                  </option>
-                ))}
-              </select>
-            ) : (
-              GEMINI_LIVE_VOICES.map((voice) => (
-                <button
-                  key={voice.id}
-                  type="button"
-                  onClick={() => handleVoiceChange(voice.id)}
-                  title={`${voice.label} (${voice.tone})`}
-                  className={cn(
-                    'px-2 py-1 rounded-md text-[11px] font-medium transition-colors border',
-                    selectedVoice === voice.id
-                      ? 'bg-indigo-600 text-white border-indigo-600'
-                      : 'bg-gray-50 dark:bg-gray-800 text-gray-600 dark:text-gray-300 border-gray-200 dark:border-gray-700 hover:text-gray-900 dark:hover:text-white',
-                  )}
-                >
-                  {voice.label}
-                </button>
-              ))
-            )}
+          <div className="flex items-center gap-2 shrink-0">
+            <select
+              aria-label="Select Gemini Live voice"
+              value={selectedVoice}
+              onChange={(e) => handleVoiceChange(e.target.value as GeminiLiveVoiceId)}
+              className="h-9 px-2.5 rounded-xl text-xs font-medium border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer"
+            >
+              {GEMINI_LIVE_VOICES.map((voice) => (
+                <option key={voice.id} value={voice.id}>
+                  {voice.label} — {voice.tone}
+                </option>
+              ))}
+            </select>
+
+            <button
+              type="button"
+              onClick={handleClose}
+              aria-label="Close live voice modal"
+              className="h-9 w-9 rounded-xl inline-flex items-center justify-center text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-900 transition-colors"
+            >
+              <X className="w-4 h-4" />
+            </button>
           </div>
         </div>
 
-        {/* Center Visualizer & Avatar Stage */}
-        <div className="px-6 pt-5 pb-4 flex flex-col items-center text-center bg-gray-50/60 dark:bg-gray-950/60 border-b border-gray-200 dark:border-gray-800">
-          <div className="relative flex items-center justify-center">
+        {/* Center Acoustic Call Stage — Single Dominant Focal Anchor */}
+        <div className="relative flex-1 flex flex-col items-center justify-center px-6 py-6 bg-slate-50/70 dark:bg-slate-950 overflow-y-auto">
+          {/* Optional Live Camera Feed (1 FPS Gemini 4 Live Vision for receipts/screens) */}
+          {isCameraOn && (
+            <div className="relative w-full max-w-xs mb-4 rounded-2xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-black aspect-video shadow-md">
+              <video
+                ref={videoElRef}
+                autoPlay
+                playsInline
+                muted
+                className="w-full h-full object-cover"
+              />
+              <div className="absolute inset-x-0 bottom-0 px-3 py-2 bg-gradient-to-t from-black/80 via-black/40 to-transparent flex items-center justify-between text-[11px] text-white">
+                <span className="font-medium">Sharing camera with Spex</span>
+                <button
+                  type="button"
+                  onClick={handleFlipCamera}
+                  aria-label="Switch camera"
+                  className="p-1.5 rounded-lg bg-white/15 hover:bg-white/25 transition-colors"
+                >
+                  <SwitchCamera className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Real-Time Dual-Analyser Acoustic Halo + Spex Avatar */}
+          <div className="relative flex items-center justify-center w-[260px] h-[260px] shrink-0">
+            <canvas
+              ref={visualizerCanvasRef}
+              aria-hidden="true"
+              className="absolute inset-0 w-[260px] h-[260px] pointer-events-none"
+            />
             <div
               className={cn(
-                'rounded-full p-2 transition-transform duration-150 border',
+                'relative z-10 rounded-full p-2.5 border transition-transform duration-200 bg-white dark:bg-slate-900 shadow-lg',
                 isSpeaking
-                  ? 'border-indigo-400 dark:border-indigo-500 bg-indigo-50/70 dark:bg-indigo-950/40 scale-105'
+                  ? 'border-indigo-500/70 scale-[1.04]'
                   : isListeningActive
-                    ? 'border-emerald-400 dark:border-emerald-500 bg-emerald-50/70 dark:bg-emerald-950/40 scale-105'
-                    : 'border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900',
+                    ? 'border-emerald-500/70 scale-[1.03]'
+                    : isProcessing
+                      ? 'border-amber-500/60'
+                      : 'border-slate-200 dark:border-slate-800',
               )}
             >
               <SpexAvatar
-                className="h-20 w-20"
+                className="h-24 w-24"
                 animated
                 clickable={false}
                 state={
@@ -1191,61 +1678,47 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
             </div>
           </div>
 
-          {/* Live Audio Waveform Bars */}
-          <div className="mt-3.5 h-7 flex items-center justify-center gap-1">
-            {[0, 1, 2, 3, 4, 5, 6, 7, 8].map((barIdx) => {
-              const centerDist = Math.abs(4 - barIdx);
-              const baseHeight = 6;
-              const dynamicBoost = isSpeaking
-                ? 14 - centerDist * 2
-                : isProcessing
-                  ? 10 - centerDist * 1.5
-                  : isMuted
-                    ? 0
-                    : Math.max(0, micLevel * 22 - centerDist * 2.5);
-              const heightPx = Math.min(26, Math.max(baseHeight, baseHeight + dynamicBoost));
-
-              return (
-                <span
-                  key={barIdx}
-                  className={cn(
-                    'w-1 rounded-full transition-all duration-100',
-                    isSpeaking
-                      ? 'bg-indigo-600 dark:bg-indigo-400'
-                      : isProcessing
-                        ? 'bg-amber-500 dark:bg-amber-400'
-                        : isListeningActive
-                          ? 'bg-emerald-500 dark:bg-emerald-400'
-                          : 'bg-gray-300 dark:bg-gray-700',
-                  )}
-                  style={{ height: `${heightPx}px` }}
-                />
-              );
-            })}
-          </div>
-
-          <p className="mt-2 text-xs font-medium text-gray-700 dark:text-gray-200">
-            {status === 'connecting' && 'Bringing Spex Live voice telemetry online…'}
-            {status === 'processing' && 'Spex is analyzing & synthesizing voice…'}
-            {status === 'ready' &&
-              (isMuted
-                ? 'Microphone muted — tap the mic icon or pick a briefing'
-                : isVadSpeaking
-                  ? 'Listening, sir — pause briefly when finished'
-                  : 'At your service, sir — speak naturally with Spex')}
-            {status === 'speaking' && 'Spex is briefing you'}
-            {status === 'error' && 'Voice connection interrupted'}
-            {status === 'closed' && 'Voice session ended'}
+          {/* Crisp Call State Label */}
+          <p className="mt-1 text-sm font-semibold tracking-tight text-slate-900 dark:text-slate-100">
+            {statusHeadline}
           </p>
 
+          {/* Live Real-Time Subtitle / Caption Line */}
+          <div className="mt-3 w-full max-w-md min-h-[56px] flex flex-col items-center justify-center text-center px-2">
+            {activeCaptionText ? (
+              <div className="space-y-1">
+                <span className="text-[11px] font-medium text-slate-400 dark:text-slate-500">
+                  {activeCaptionSpeaker}
+                </span>
+                <p className="text-sm leading-relaxed text-slate-700 dark:text-slate-200 line-clamp-3">
+                  {activeCaptionText}
+                </p>
+              </div>
+            ) : (
+              <div className="w-full space-y-1.5 pt-1">
+                {LIVE_QUICK_PROMPTS.map((prompt) => (
+                  <button
+                    key={prompt}
+                    type="button"
+                    disabled={status !== 'ready' && status !== 'speaking'}
+                    onClick={() => handleSendTextTurn(prompt)}
+                    className="w-full text-left rounded-xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900/80 hover:border-indigo-400 dark:hover:border-indigo-600 px-3.5 py-2 text-xs text-slate-700 dark:text-slate-200 transition-colors disabled:opacity-45 cursor-pointer"
+                  >
+                    {prompt}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
           {micWarning && !errorMessage && (
-            <p className="mt-2 text-[11px] text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 rounded-lg px-3 py-1.5">
+            <p className="mt-3 max-w-md text-xs text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 rounded-xl px-3.5 py-2 text-center">
               {micWarning}
             </p>
           )}
 
           {errorMessage && (
-            <div className="mt-3 w-full rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/40 px-3.5 py-2.5 text-left flex items-center gap-2.5 text-xs text-rose-700 dark:text-rose-300">
+            <div className="mt-3 w-full max-w-md rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/40 px-3.5 py-2.5 text-left flex items-center gap-2.5 text-xs text-rose-700 dark:text-rose-300">
               <AlertCircle className="w-4 h-4 shrink-0" />
               <p className="flex-1 leading-snug">{errorMessage}</p>
               <button
@@ -1253,7 +1726,7 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
                 onClick={() => startLiveSession(selectedVoice)}
                 aria-label="Reconnect live session"
                 title="Reconnect live session"
-                className="h-9 w-9 shrink-0 rounded-full inline-flex items-center justify-center bg-rose-600 hover:bg-rose-700 text-white transition-colors shadow-2xs"
+                className="h-9 w-9 shrink-0 rounded-full inline-flex items-center justify-center bg-rose-600 hover:bg-rose-700 text-white transition-colors"
               >
                 <RefreshCw className="w-4 h-4" />
               </button>
@@ -1261,110 +1734,97 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
           )}
         </div>
 
-        {/* Live Transcript & Quick Starters Stream */}
-        <div className="flex-1 overflow-y-auto px-5 py-3.5 space-y-2.5 min-h-[140px] max-h-[220px]">
-          {history.length === 0 && !liveUserTranscript && !liveAssistantTranscript ? (
-            <div className="space-y-2">
-              <p className="text-[11px] font-medium text-gray-400 dark:text-gray-500 uppercase tracking-wider">
-                Say anything or tap a starter
-              </p>
-              <div className="space-y-1.5">
-                {LIVE_QUICK_PROMPTS.map((prompt) => (
-                  <button
-                    key={prompt}
-                    type="button"
-                    disabled={status !== 'ready' && status !== 'speaking'}
-                    onClick={() => handleSendTextTurn(prompt)}
-                    className="w-full text-left rounded-xl border border-gray-200 dark:border-gray-800 bg-gray-50 dark:bg-gray-800/60 hover:border-indigo-300 dark:hover:border-indigo-700 px-3 py-2 text-xs text-gray-700 dark:text-gray-200 transition-colors disabled:opacity-50"
-                  >
-                    {prompt}
-                  </button>
-                ))}
-              </div>
-            </div>
-          ) : (
-            <>
-              {history.map((item) => (
-                <div
-                  key={item.id}
-                  className={cn(
-                    'rounded-xl px-3 py-2 text-xs leading-relaxed',
-                    item.role === 'user'
-                      ? 'bg-indigo-600 text-white ml-8'
-                      : 'bg-gray-100 dark:bg-gray-800 text-gray-800 dark:text-gray-100 mr-8',
+        {/* Collapsible Transcript & Silent Input Drawer */}
+        {showTranscriptDrawer && (
+          <div className="border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 flex flex-col">
+            <div className="overflow-y-auto px-5 py-3 space-y-2.5 max-h-[190px]">
+              {history.length === 0 && !liveUserTranscript && !liveAssistantTranscript ? (
+                <p className="text-xs text-slate-400 dark:text-slate-500 text-center py-4">
+                  Live captions will appear here as you speak with Spex.
+                </p>
+              ) : (
+                <>
+                  {history.map((item) => (
+                    <div
+                      key={item.id}
+                      className={cn(
+                        'rounded-2xl px-3.5 py-2 text-xs leading-relaxed max-w-[88%]',
+                        item.role === 'user'
+                          ? 'bg-indigo-600 text-white ml-auto'
+                          : 'bg-slate-100 dark:bg-slate-900 text-slate-800 dark:text-slate-100 mr-auto border border-slate-200/70 dark:border-slate-800',
+                      )}
+                    >
+                      <span className="block text-[10px] font-semibold opacity-70 mb-0.5">
+                        {item.role === 'user' ? 'You' : 'Spex'}
+                      </span>
+                      {item.text}
+                    </div>
+                  ))}
+                  {liveUserTranscript && (
+                    <div className="rounded-2xl px-3.5 py-2 text-xs leading-relaxed max-w-[88%] bg-indigo-600/90 text-white ml-auto">
+                      <span className="block text-[10px] font-semibold opacity-75 mb-0.5">
+                        You
+                      </span>
+                      {liveUserTranscript}
+                    </div>
                   )}
-                >
-                  <span className="block text-[10px] font-semibold opacity-75 mb-0.5">
-                    {item.role === 'user' ? 'You' : 'Spex'}
-                  </span>
-                  {item.text}
-                </div>
-              ))}
-
-              {liveUserTranscript && (
-                <div className="rounded-xl px-3 py-2 text-xs leading-relaxed bg-indigo-600/90 text-white ml-8">
-                  <span className="block text-[10px] font-semibold opacity-75 mb-0.5">
-                    You (speaking…)
-                  </span>
-                  {liveUserTranscript}
-                </div>
+                  {liveAssistantTranscript && (
+                    <div className="rounded-2xl px-3.5 py-2 text-xs leading-relaxed max-w-[88%] bg-slate-100 dark:bg-slate-900 text-slate-800 dark:text-slate-100 mr-auto border border-indigo-300/60 dark:border-indigo-700/60">
+                      <span className="block text-[10px] font-semibold text-indigo-600 dark:text-indigo-400 mb-0.5">
+                        Spex
+                      </span>
+                      {liveAssistantTranscript}
+                    </div>
+                  )}
+                  <div ref={transcriptEndRef} />
+                </>
               )}
+            </div>
 
-              {liveAssistantTranscript && (
-                <div className="rounded-xl px-3 py-2 text-xs leading-relaxed bg-gray-100 dark:bg-gray-800 text-gray-800 dark:text-gray-100 mr-8 border border-indigo-200/60 dark:border-indigo-800/60">
-                  <span className="block text-[10px] font-semibold text-indigo-600 dark:text-indigo-400 mb-0.5">
-                    Spex (live)
-                  </span>
-                  {liveAssistantTranscript}
-                </div>
-              )}
-            </>
-          )}
-        </div>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!typedPrompt.trim()) return;
+                handleSendTextTurn(typedPrompt);
+                setTypedPrompt('');
+              }}
+              className="px-4 py-2.5 border-t border-slate-100 dark:border-slate-800/80 flex items-center gap-2"
+            >
+              <input
+                type="text"
+                value={typedPrompt}
+                onChange={(e) => setTypedPrompt(e.target.value)}
+                placeholder="Type a question for Spex to answer aloud…"
+                disabled={status !== 'ready' && status !== 'speaking'}
+                className="flex-1 h-10 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 px-3.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 disabled:opacity-50"
+              />
+              <button
+                type="submit"
+                disabled={!typedPrompt.trim() || (status !== 'ready' && status !== 'speaking')}
+                aria-label="Send voice prompt"
+                className="h-10 w-10 rounded-xl inline-flex items-center justify-center bg-indigo-600 hover:bg-indigo-700 text-white disabled:opacity-40 transition-colors cursor-pointer"
+              >
+                <Send className="w-4 h-4" />
+              </button>
+            </form>
+          </div>
+        )}
 
-        {/* Inline text prompt bar for silent environments / mic-off */}
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (!typedPrompt.trim()) return;
-            handleSendTextTurn(typedPrompt);
-            setTypedPrompt('');
-          }}
-          className="px-5 py-2.5 border-t border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 flex items-center gap-2"
-        >
-          <input
-            type="text"
-            value={typedPrompt}
-            onChange={(e) => setTypedPrompt(e.target.value)}
-            placeholder="Or type a quick question for Spex to answer aloud…"
-            disabled={status !== 'ready' && status !== 'speaking'}
-            className="flex-1 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 px-3 py-1.5 text-xs text-gray-800 dark:text-gray-100 placeholder:text-gray-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 disabled:opacity-50"
-          />
-          <button
-            type="submit"
-            disabled={!typedPrompt.trim() || (status !== 'ready' && status !== 'speaking')}
-            aria-label="Send voice prompt"
-            className="p-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white disabled:opacity-40 transition-colors"
-          >
-            <Send className="w-3.5 h-3.5" />
-          </button>
-        </form>
-
-        {/* Bottom Control Bar — Pure Icon-Only Dock */}
+        {/* Bottom Call Control Dock */}
         <div
           data-testid="live-voice-controls"
-          className="px-5 py-4 bg-gray-50 dark:bg-gray-900 border-t border-gray-200 dark:border-gray-800 flex items-center justify-center gap-4"
+          className="px-5 py-4 bg-white dark:bg-slate-950 border-t border-slate-200 dark:border-slate-800 flex items-center justify-center gap-3 sm:gap-4"
         >
           <button
             type="button"
             onClick={handleToggleMute}
             aria-label={isMuted ? 'Unmute microphone' : 'Mute microphone'}
-            title={isMuted ? 'Unmute microphone' : 'Mute microphone'}
+            title={isMuted ? 'Unmute microphone (Space)' : 'Mute microphone (Space)'}
             className={cn(
-              'h-12 w-12 rounded-full inline-flex items-center justify-center border transition-all active:scale-95',
+              'h-12 w-12 rounded-full inline-flex items-center justify-center border transition-all active:scale-95 cursor-pointer',
               isMuted
                 ? 'bg-amber-100 dark:bg-amber-950/70 border-amber-300 dark:border-amber-700 text-amber-700 dark:text-amber-300'
-                : 'bg-white dark:bg-gray-800 border-gray-200 dark:border-gray-700 text-gray-800 dark:text-gray-100 hover:bg-gray-100 dark:hover:bg-gray-700 shadow-2xs',
+                : 'bg-slate-100 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-100 hover:bg-slate-200 dark:hover:bg-slate-800',
             )}
           >
             {isMuted ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
@@ -1376,13 +1836,46 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
             aria-label={isSpeakerMuted ? 'Unmute speaker' : 'Mute speaker'}
             title={isSpeakerMuted ? 'Unmute speaker' : 'Mute speaker'}
             className={cn(
-              'h-12 w-12 rounded-full inline-flex items-center justify-center border transition-all active:scale-95',
+              'h-12 w-12 rounded-full inline-flex items-center justify-center border transition-all active:scale-95 cursor-pointer',
               isSpeakerMuted
                 ? 'bg-rose-100 dark:bg-rose-950/60 border-rose-300 dark:border-rose-800 text-rose-600 dark:text-rose-300'
-                : 'bg-white dark:bg-gray-800 border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-700 shadow-2xs',
+                : 'bg-slate-100 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-100 hover:bg-slate-200 dark:hover:bg-slate-800',
             )}
           >
             {isSpeakerMuted ? <VolumeX className="w-5 h-5" /> : <Volume2 className="w-5 h-5" />}
+          </button>
+
+          {transportMode === 'websocket' && (
+            <button
+              type="button"
+              onClick={handleToggleCamera}
+              disabled={!isConnected}
+              aria-label={isCameraOn ? 'Turn off camera' : 'Show camera to Spex'}
+              title={isCameraOn ? 'Turn off camera' : 'Show receipt or screen to Spex'}
+              className={cn(
+                'h-12 w-12 rounded-full inline-flex items-center justify-center border transition-all active:scale-95 disabled:opacity-40 cursor-pointer',
+                isCameraOn
+                  ? 'bg-indigo-600 border-indigo-600 text-white'
+                  : 'bg-slate-100 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-100 hover:bg-slate-200 dark:hover:bg-slate-800',
+              )}
+            >
+              {isCameraOn ? <VideoOff className="w-5 h-5" /> : <Video className="w-5 h-5" />}
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setShowTranscriptDrawer((prev) => !prev)}
+            aria-label={showTranscriptDrawer ? 'Hide captions and keyboard' : 'Show captions and keyboard'}
+            title={showTranscriptDrawer ? 'Hide transcript & keyboard' : 'Transcript & keyboard'}
+            className={cn(
+              'relative h-12 w-12 rounded-full inline-flex items-center justify-center border transition-all active:scale-95 cursor-pointer',
+              showTranscriptDrawer
+                ? 'bg-indigo-600 border-indigo-600 text-white'
+                : 'bg-slate-100 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-100 hover:bg-slate-200 dark:hover:bg-slate-800',
+            )}
+          >
+            <MessageSquareText className="w-5 h-5" />
           </button>
 
           {(isSpeaking || isProcessing) && (
@@ -1391,7 +1884,7 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
               onClick={handleInterrupt}
               aria-label="Interrupt Spex"
               title="Interrupt Spex"
-              className="h-12 w-12 rounded-full inline-flex items-center justify-center bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-700 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/70 transition-all active:scale-95 shadow-2xs"
+              className="h-12 w-12 rounded-full inline-flex items-center justify-center bg-indigo-50 dark:bg-indigo-950/70 border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/70 transition-all active:scale-95 cursor-pointer"
             >
               <Square className="w-4 h-4 fill-current" />
             </button>
@@ -1403,7 +1896,7 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
               onClick={() => startLiveSession(selectedVoice)}
               aria-label="Reconnect live session"
               title="Reconnect live session"
-              className="h-12 w-12 rounded-full inline-flex items-center justify-center bg-indigo-600 hover:bg-indigo-700 text-white transition-all active:scale-95 shadow-xs"
+              className="h-12 w-12 rounded-full inline-flex items-center justify-center bg-indigo-600 hover:bg-indigo-700 text-white transition-all active:scale-95 cursor-pointer"
             >
               <RefreshCw className="w-5 h-5" />
             </button>
@@ -1413,8 +1906,8 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
             type="button"
             onClick={handleClose}
             aria-label="End live voice session"
-            title="End live voice session"
-            className="h-12 w-12 rounded-full inline-flex items-center justify-center bg-rose-600 hover:bg-rose-700 text-white transition-all active:scale-95 shadow-sm"
+            title="End call (Esc)"
+            className="h-12 w-14 rounded-full inline-flex items-center justify-center bg-rose-600 hover:bg-rose-700 text-white transition-all active:scale-95 shadow-sm cursor-pointer"
           >
             <PhoneOff className="w-5 h-5" />
           </button>

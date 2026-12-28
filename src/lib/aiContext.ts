@@ -294,8 +294,8 @@ export function buildAiContextSnapshot({
 
   const creditCardLiabilitiesMad = amountOf(
     (kpis?.accounts || []).reduce((sum, w) => {
-      const subtype = (w as any).accountSubtype;
-      if (subtype === 'CreditCard' || subtype === 'Overdraft') {
+      const subtypeMeta = getAccountSubtypeMeta((w as any).accountSubtype, w.type);
+      if (subtypeMeta.isLiability) {
         return sum + Math.max(0, amountOf((w as any).liabilityBalance));
       }
       return sum;
@@ -611,7 +611,7 @@ export function buildAiContextSnapshot({
     systemArchitectureGuide: {
       navigationTabs: [
         'Overview (12-KPI Matrix, Financial Data Game, Safe-to-Spend Waterfall, Daily Allowance)',
-        'Accounts & Wallets (13 Accounting Subtypes, GL Codes 10xx/11xx/12xx/20xx, Per-Wallet Analytics Charts, Statement Import, Review Inbox, Journal Audit, External Wealth & FX)',
+        'Accounts & Wallets (7 Canonical Real-Life Account Types across 4 Accounting Classes — Spendable Cash, Protected Savings, Investments & Growth, Credit & Liabilities; GL 10xx/11xx/12xx/20xx, Per-Wallet Analytics Charts, Statement Import, Review Inbox, Journal Audit, External Wealth & FX)',
         'Transactions (Full Ledger, Split-Bills & Reimbursements, Partial Payments, Context Tagging)',
         'Budgets (Routine Monthly vs Combined View, Bank-as-Savings Retained in Bank, Spex Pattern Auto-Budget Plan)',
         'Subscriptions (Fixed & Variable Utility Bills, Seasonal Min/Max Ranges, Rolling-Average Baseline Learning, Inline Pay Prompts, Auto-Detection)',

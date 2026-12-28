@@ -52,6 +52,7 @@ import { useVoiceSettings } from '../../hooks/useVoiceSettings';
 import { formatFinancialFactForSpeech } from '../../lib/voiceSettings';
 import { speakText, stopAllSpeech } from '../../lib/speechEngine';
 import { mesmTts } from '../../lib/mesmTtsEngine';
+import { isCreditLiabilityWallet } from '../../lib/accountTaxonomy';
 import {
   generateFacts,
   pickRandomFact,
@@ -832,7 +833,7 @@ export const SpexCompanionPet: React.FC<SpexCompanionPetProps> = ({
     const score = (w: WalletModel) =>
       (w.type === 'Bank' ? 4 : 0) + (w.isMain ? 2 : 0) + (w.type === 'Cash' ? 1 : 0);
     return [...wallets]
-      .filter((w) => w.type !== 'Investment' && w.accountSubtype !== 'CreditCard' && w.accountSubtype !== 'Overdraft')
+      .filter((w) => w.type !== 'Investment' && !isCreditLiabilityWallet(w))
       .sort((a, b) => score(b) - score(a) || a.name.localeCompare(b.name));
   }, [wallets]);
 

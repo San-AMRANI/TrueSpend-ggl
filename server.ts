@@ -179,23 +179,25 @@ async function startServer() {
     console.error('[Server Startup] HTTP server error:', err);
   });
 
-  // Bind port immediately before heavy DB/Vite/route/WebSocket warmup
+  // Attach Live Voice WebSocket gateway eagerly so capabilities are immediately ready
+  const liveGatewayWarmup = import('./server/services/LiveVoiceGateway.js')
+    .then(({ attachLiveVoiceGateway }) => {
+      attachLiveVoiceGateway(httpServer);
+    })
+    .catch((err) => {
+      console.error('[Server Startup] LiveVoiceGateway initialization notice:', err?.message || err);
+    });
+
+  // Bind port immediately before heavy DB/Vite/route warmup
   httpServer.listen(PORT, HOST, () => {
     console.log(`Server running on http://localhost:${PORT}`);
 
-    // Pre-warm Vite, API routes, Live Voice WebSocket gateway, DB schema, and scheduler in background
+    // Pre-warm Vite, API routes, DB schema, and scheduler in background
     if (process.env.NODE_ENV !== 'production') {
       void getViteServer().catch(() => undefined);
     }
     void getApiRouter().catch(() => undefined);
-
-    void import('./server/services/LiveVoiceGateway.js')
-      .then(({ attachLiveVoiceGateway }) => {
-        attachLiveVoiceGateway(httpServer);
-      })
-      .catch((err) => {
-        console.error('[Server Startup] LiveVoiceGateway initialization notice:', err?.message || err);
-      });
+    void liveGatewayWarmup;
 
     void Promise.all([
       import('./src/db/index.js'),

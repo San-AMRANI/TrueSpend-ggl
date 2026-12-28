@@ -1325,11 +1325,17 @@ export const ReconcileModal: React.FC<ReconcileModalProps> = ({ draft, onClose, 
  * ============================================================================ */
 interface NewBrokerageModalProps {
   onClose: () => void;
-  onCreate: (payload: { name: string; type: 'Investment'; initialBalance: number }) => Promise<void>;
+  onCreate: (payload: {
+    name: string;
+    type: 'Investment';
+    accountSubtype: 'Brokerage' | 'CryptoExchange';
+    initialBalance: number;
+  }) => Promise<void>;
 }
 
 export const NewBrokerageModal: React.FC<NewBrokerageModalProps> = ({ onClose, onCreate }) => {
   const [name, setName] = useState('');
+  const [accountSubtype, setAccountSubtype] = useState<'Brokerage' | 'CryptoExchange'>('Brokerage');
   const [opening, setOpening] = useState('0');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -1348,10 +1354,15 @@ export const NewBrokerageModal: React.FC<NewBrokerageModalProps> = ({ onClose, o
     }
     setSubmitting(true);
     try {
-      await onCreate({ name: name.trim(), type: 'Investment', initialBalance: bal });
+      await onCreate({
+        name: name.trim(),
+        type: 'Investment',
+        accountSubtype,
+        initialBalance: bal,
+      });
       onClose();
     } catch (err) {
-      setError(extractErrorMessage(err, 'Failed to create brokerage account.'));
+      setError(extractErrorMessage(err, 'Failed to create investment account.'));
     } finally {
       setSubmitting(false);
     }
@@ -1359,8 +1370,8 @@ export const NewBrokerageModal: React.FC<NewBrokerageModalProps> = ({ onClose, o
 
   return (
     <ModalShell
-      title="New Brokerage Account"
-      subtitle="Creates an Investment wallet linked to your double-entry ledger."
+      title="New Investment Account"
+      subtitle="Excluded from daily Safe-to-Spend; linked directly to your portfolio and ledger."
       onClose={onClose}
     >
       <form onSubmit={handleSubmit} className="space-y-4">
@@ -1378,10 +1389,30 @@ export const NewBrokerageModal: React.FC<NewBrokerageModalProps> = ({ onClose, o
             type="text"
             required
             value={name}
-            onChange={(e) => setName(e.target.value)}
+            onChange={(e) => {
+              const nextName = e.target.value;
+              setName(nextName);
+              if (/binance|crypto|usdt|ledger|coinbase|kraken|bybit/i.test(nextName)) {
+                setAccountSubtype('CryptoExchange');
+              }
+            }}
             placeholder="Interactive Brokers, Attijari Bourse, Binance Spot..."
             className={fieldCls}
           />
+        </div>
+        <div>
+          <label htmlFor="nb-subtype" className={lblCls}>
+            Investment Account Type
+          </label>
+          <select
+            id="nb-subtype"
+            value={accountSubtype}
+            onChange={(e) => setAccountSubtype(e.target.value as 'Brokerage' | 'CryptoExchange')}
+            className={fieldCls}
+          >
+            <option value="Brokerage">Investment &amp; Brokerage (Stocks, ETFs, Funds)</option>
+            <option value="CryptoExchange">Crypto Exchange / Wallet (Binance, Stablecoins)</option>
+          </select>
         </div>
         <div>
           <label htmlFor="nb-open" className={lblCls}>

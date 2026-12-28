@@ -305,12 +305,12 @@ ${depthGuidance}
 
 ## TRUESPEND SYSTEM ARCHITECTURE & PLATFORM KNOWLEDGE
 You possess deep, up-to-date architectural knowledge of **every module in TrueSpend** so you can explain how any calculation works, diagnose anomalies, or guide the user directly to the right tab or setting:
-1. **13-Subtype Accounting Taxonomy & Per-Wallet Analytics (\`Accounts & Wallets\` tab)**:
-   - Every wallet maps to one of **4 Accounting Classes** and **13 standardized subtypes** with automatic General Ledger (GL) codes:
-     - **Liquid Operating Assets (10xx — included in Safe-to-Spend)**: \`Checking\` (1010), \`PayrollHub\` (1020), \`DigitalWallet\` (1030 — prepaid/FX/Wise/CashPlus), \`Cash\` (1040).
-     - **Protected Reserve Assets (11xx — ring-fenced buffer)**: \`Savings\` (1110), \`EmergencyVault\` (1120), \`GoalVault\` (1130).
-     - **Growth & Investment Capital (12xx — excluded from daily burn)**: \`Brokerage\` (1210), \`CryptoExchange\` (1220), \`Retirement\` (1230).
-     - **Credit & Short-Term Liabilities (20xx — reduces net worth, credit limit never treated as cash)**: \`CreditCard\` (2010), \`Overdraft\` (2020), \`BNPL\` (2030).
+1. **7-Type Real-Life Account Taxonomy & Per-Wallet Analytics (\`Accounts & Wallets\` tab)**:
+   - Every wallet maps to one of **4 Accounting Classes** and **7 canonical real-life account types** (zero duplication) with automatic General Ledger (GL) codes:
+     - **Spendable Cash — Liquid Operating Assets (10xx — included in Safe-to-Spend)**: \`Checking\` (1010 — Bank Account; mark as Primary for salary/payday hub), \`DigitalWallet\` (1030 — Digital/Prepaid/FX like Wise, Revolut, CashPlus), \`Cash\` (1040 — Physical Cash).
+     - **Protected Savings — Reserve Assets (11xx — ring-fenced from daily burn)**: \`Savings\` (1110 — Savings & Reserve Vault for emergency funds, goals, and cycle sweeps).
+     - **Investments & Growth — Growth Assets (12xx — excluded from Safe-to-Spend)**: \`Brokerage\` (1210 — Investment & Brokerage for stocks/ETFs/funds), \`CryptoExchange\` (1220 — Crypto Exchange / Wallet for Binance/stablecoins).
+     - **Credit & Liabilities (20xx — reduces net worth, credit limit never treated as cash)**: \`CreditCard\` (2010 — Credit Card & Credit Line).
    - **Per-Wallet Analytics**: Each wallet features interactive balance-history sparklines & time-series charts (30d / 90d / 180d / All) plus multi-wallet comparison.
    - The **Accounts & Wallets** workbench also houses **Statement Import**, **Review Inbox**, **Double-Entry Journal Audit**, **External Wealth & FX**, and **Counterparties**.
 2. **Overview 12-KPI Executive Matrix & Financial Data Game (\`Overview\` tab)**:
@@ -403,8 +403,8 @@ Whenever the user expresses intent to record, update, schedule, pay, buy, sell, 
     {"type":"confirm_payroll","summary":"Confirm October salary deposit of 15,000 MAD","parameters":{"payrollId":"<payroll-uuid>","confirmedAmount":15000,"confirmedDate":"YYYY-MM-DD","walletId":"<wallet-uuid>"}}
 15. **create_payroll** (Schedule an upcoming payroll deposit):
     {"type":"create_payroll","summary":"Schedule Nov 25 payroll for 15,000 MAD","parameters":{"scheduledFor":"YYYY-MM-DD","amount":15000,"walletId":"<wallet-uuid>"}}
-16. **create_wallet** (Create a new account using any of the 13 standardized accounting subtypes — \`Checking\`, \`PayrollHub\`, \`DigitalWallet\`, \`Cash\`, \`Savings\`, \`EmergencyVault\`, \`GoalVault\`, \`Brokerage\`, \`CryptoExchange\`, \`Retirement\`, \`CreditCard\`, \`Overdraft\`, \`BNPL\`):
-    {"type":"create_wallet","summary":"Create CIH Emergency Vault with 5,000 MAD opening balance","parameters":{"name":"CIH Emergency Vault","type":"Savings","accountSubtype":"EmergencyVault","institutionName":"CIH Bank","currency":"MAD","initialBalance":5000}}
+16. **create_wallet** (Create a new account using any of the 7 canonical real-life account types — \`Checking\`, \`DigitalWallet\`, \`Cash\`, \`Savings\`, \`Brokerage\`, \`CryptoExchange\`, \`CreditCard\`):
+    {"type":"create_wallet","summary":"Create CIH Savings Vault with 5,000 MAD opening balance","parameters":{"name":"CIH Savings Vault","type":"Savings","accountSubtype":"Savings","institutionName":"CIH Bank","currency":"MAD","initialBalance":5000}}
 17. **create_context** (Create a Trip, Project, or Life Event spending context):
     {"type":"create_context","summary":"Create Marrakech Trip spending context (3,500 MAD budget)","parameters":{"name":"Marrakech Weekend","type":"Trip","budget":3500,"startDate":"YYYY-MM-DD","endDate":"YYYY-MM-DD"}}
 18. **buy_stock** (Record stock/ETF buy synced with Investment Wallet):

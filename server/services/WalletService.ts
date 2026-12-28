@@ -3,7 +3,13 @@ import { db } from '../../src/db/index.js';
 import { wallets } from '../../src/db/schema.js';
 import { walletRepository } from '../repositories/WalletRepository.js';
 import type { WalletAccountSubtype } from '../../src/types/index.js';
-import { getAccountSubtypeMeta, isCreditLiabilitySubtype } from '../../src/lib/accountTaxonomy.js';
+import {
+  findPrimaryOperatingWallet,
+  isCreditLiabilityWallet,
+  isLiquidOperatingWallet,
+  isSpendableBankWallet,
+  resolveWalletClassification,
+} from '../../src/lib/accountTaxonomy.js';
 
 export interface CreateWalletDTO {
   name: string;
@@ -49,12 +55,9 @@ export class WalletService {
       userWallets = await walletRepository.findAllByUserId(userId);
     }
 
-    // Ensure at least one wallet is marked isMain
-    if (userWallets.length > 0 && !userWallets.some((w) => w.isMain)) {
-      const candidate =
-        userWallets.find((w) => w.type === 'Bank') ||
-        userWallets.find((w) => w.type === 'Cash') ||
-        userWallets[0];
+    // Ensure at least one non-liability operating wallet is marked isMain
+    if (userWallets.length > 0 && !userWallets.some((w) => w.isMain && !isCreditLiabilityWallet(w))) {
+      const candidate = findPrimaryOperatingWallet(userWallets);
       if (candidate) {
         await walletRepository.update(candidate.id, userId, { isMain: true });
         userWallets = await walletRepository.findAllByUserId(userId);
@@ -70,16 +73,20 @@ export class WalletService {
       throw new Error('Wallet name is required');
     }
 
-    const subtypeMeta = getAccountSubtypeMeta(dto.accountSubtype, dto.type || 'Bank');
-    const type = dto.type || subtypeMeta.parentType;
-    if (!['Bank', 'Cash', 'Savings', 'Investment'].includes(type)) {
+    if (dto.type && !['Bank', 'Cash', 'Savings', 'Investment'].includes(dto.type)) {
       throw new Error('Invalid wallet type. Allowed types: Bank, Cash, Savings, Investment');
     }
 
+    const resolved = resolveWalletClassification(dto.accountSubtype, dto.type || 'Bank');
+    const type = resolved.type;
+
     const existingWallets = await walletRepository.findAllByUserId(userId);
-    const isFirst = existingWallets.length === 0;
-    const isCredit = isCreditLiabilitySubtype(dto.accountSubtype);
-    const isMain = isCredit ? false : isFirst ? true : Boolean(dto.isMain);
+    const hasPrimary = existingWallets.some((w) => w.isMain && !isCreditLiabilityWallet(w));
+    const isMain = resolved.meta.canBePrimary
+      ? !hasPrimary
+        ? true
+        : Boolean(dto.isMain)
+      : false;
     const initialBalance = String(dto.initialBalance ?? 0);
 
     const created = await walletRepository.create({
@@ -91,7 +98,7 @@ export class WalletService {
     });
 
     const extraPatch: Record<string, any> = {
-      accountSubtype: dto.accountSubtype || subtypeMeta.subtype,
+      accountSubtype: resolved.accountSubtype,
       institutionName: dto.institutionName?.trim() || null,
       accountReference: dto.accountReference?.trim() || null,
       currency: (dto.currency || 'MAD').toUpperCase().trim(),
@@ -135,15 +142,32 @@ export class WalletService {
       updateData.type = dto.type;
     }
 
+    if (dto.accountSubtype !== undefined) {
+      const resolved = resolveWalletClassification(dto.accountSubtype, dto.type || wallet.type);
+      updateData.accountSubtype = resolved.accountSubtype;
+      updateData.type = resolved.type;
+    } else if (dto.type !== undefined && dto.type !== wallet.type) {
+      // Keep accountSubtype in sync when caller only passes type
+      const resolved = resolveWalletClassification(undefined, dto.type);
+      updateData.accountSubtype = resolved.accountSubtype;
+    }
+
+    const effectiveClassification = resolveWalletClassification(
+      updateData.accountSubtype ?? wallet.accountSubtype,
+      updateData.type ?? wallet.type
+    );
+
     if (dto.isMain !== undefined) {
-      updateData.isMain = Boolean(dto.isMain);
+      updateData.isMain = effectiveClassification.meta.isLiability ? false : Boolean(dto.isMain);
+    }
+    if (effectiveClassification.meta.isLiability) {
+      updateData.isMain = false;
     }
 
     if (dto.initialBalance !== undefined) {
       updateData.initialBalance = String(dto.initialBalance);
       updateData.lastReconciledAt = new Date();
     }
-    if (dto.accountSubtype !== undefined) updateData.accountSubtype = dto.accountSubtype;
     if (dto.institutionName !== undefined) updateData.institutionName = dto.institutionName?.trim() || null;
     if (dto.accountReference !== undefined) updateData.accountReference = dto.accountReference?.trim() || null;
     if (dto.currency !== undefined) updateData.currency = dto.currency.toUpperCase().trim();
@@ -162,15 +186,17 @@ export class WalletService {
 
     // Smart Primary Wallet Switching:
     // When promoting a non-main wallet to Primary (isMain: true):
-    const isPromotingToMain = Boolean(dto.isMain) && !wallet.isMain;
+    const isPromotingToMain = Boolean(updateData.isMain) && !wallet.isMain && !effectiveClassification.meta.isLiability;
     if (isPromotingToMain) {
       // If a Savings wallet is promoted to Primary without an explicit type override,
       // promote it to a liquid 'Bank' spending account and swap the previous Primary 'Bank' wallet to 'Savings'.
       if (wallet.type === 'Savings' && (dto.type === undefined || dto.type === 'Bank')) {
         updateData.type = 'Bank';
-        if (previousMain && previousMain.type === 'Bank') {
+        updateData.accountSubtype = 'Checking';
+        if (previousMain && isSpendableBankWallet(previousMain)) {
           await walletRepository.update(previousMain.id, userId, {
             type: 'Savings',
+            accountSubtype: 'Savings',
             isMain: false,
           });
           // Keep auto-synced savings goals attached to the new Savings wallet
@@ -182,21 +208,31 @@ export class WalletService {
       if (previousMain) {
         await walletRepository.reassignSubscriptions(userId, previousMain.id, walletId);
       }
-    } else if (wallet.isMain && updateData.type === 'Savings' && updateData.isMain !== true) {
-      // If user manually changes the current Primary wallet's type to 'Savings',
-      // promote another Bank wallet (or the first Savings wallet) to Primary so the app always has a liquid Primary wallet.
+    } else if (
+      wallet.isMain &&
+      (updateData.type === 'Savings' ||
+        updateData.type === 'Investment' ||
+        effectiveClassification.meta.isLiability) &&
+      updateData.isMain !== true
+    ) {
+      // If user moves the current Primary wallet to Savings, Investment, or Credit Liability,
+      // promote another liquid operating wallet to Primary so the app always has a safe liquid Primary wallet.
+      const otherWallets = allWallets.filter((w) => w.id !== walletId && !isCreditLiabilityWallet(w));
       const nextPrimary =
-        allWallets.find((w) => w.id !== walletId && w.type === 'Bank') ||
-        allWallets.find((w) => w.id !== walletId && w.type === 'Savings') ||
-        allWallets.find((w) => w.id !== walletId && w.type === 'Cash');
+        otherWallets.find((w) => isSpendableBankWallet(w)) ||
+        otherWallets.find((w) => isLiquidOperatingWallet(w)) ||
+        otherWallets.find((w) => w.type === 'Savings');
       if (nextPrimary) {
         updateData.isMain = false;
+        const promotedToBank = nextPrimary.type === 'Savings';
         await walletRepository.update(nextPrimary.id, userId, {
           isMain: true,
-          type: nextPrimary.type === 'Savings' ? 'Bank' : nextPrimary.type,
+          ...(promotedToBank ? { type: 'Bank', accountSubtype: 'Checking' } : {}),
         });
         await walletRepository.reassignSubscriptions(userId, walletId, nextPrimary.id);
-        await walletRepository.reassignAutoSyncGoals(userId, nextPrimary.id, walletId);
+        if (updateData.type === 'Savings') {
+          await walletRepository.reassignAutoSyncGoals(userId, nextPrimary.id, walletId);
+        }
       }
     }
 
