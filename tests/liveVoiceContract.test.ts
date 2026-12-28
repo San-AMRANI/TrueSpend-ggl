@@ -276,4 +276,59 @@ test('Live Voice Calls always play native streamed Gemini Live audio instead of 
     modalSource.includes('scheduleOutputPcmChunk(msg.audio, msg.mimeType)'),
     'LiveVoiceSessionModal must immediately schedule incoming Gemini Live audio chunks',
   );
+  assert.equal(
+    modalSource.includes('line-clamp-3'),
+    false,
+    'LiveVoiceSessionModal must not clip live captions to 3 lines',
+  );
+});
+
+test('Live Voice allows thorough uninterrupted answers with executive briefing and resetting inactivity watchdog', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { buildLiveVoiceSystemInstruction } = await import('../server/services/LiveVoiceGateway.js');
+
+  const sampleContext = {
+    asOf: '2026-12-28',
+    currency: 'MAD',
+    kpis: {
+      safeToSpendMad: 4250,
+      dailyAllowanceMad: 310,
+      dailySpentMad: 50,
+      dailyRemainingMad: 260,
+      daysUntilPayroll: 14,
+      totalLiquidityMad: 18500,
+      emergencyBufferMad: 10000,
+      investmentReserveMad: 3000,
+      pendingPayablesMad: 1250,
+    },
+    budgetOverview: { currentTotalAllocatedMad: 6200 },
+    medicalInsurance: { insurer: 'CNOPS', pendingReimbursementsMad: 225 },
+    wishlist: { summary: { activeCount: 3 } },
+  };
+
+  // Must parse stringified context cleanly too (client sends compact JSON string)
+  const prompt = buildLiveVoiceSystemInstruction(JSON.stringify(sampleContext), ['all']);
+  assert.ok(prompt.includes('## EXECUTIVE BRIEFING'));
+  assert.ok(prompt.includes('Safe-to-Spend=4250 MAD'));
+  assert.ok(prompt.includes('medicalInsurance'));
+  assert.ok(prompt.includes('budgetOverview'));
+  assert.ok(prompt.includes('wishlist'));
+  assert.equal(
+    prompt.includes('typically 2 to 4 spoken sentences'),
+    false,
+    'Live Voice prompt must not cap answers at 2-4 sentences',
+  );
+
+  const httpServicePath = path.resolve(process.cwd(), 'server/services/LiveVoiceHttpService.ts');
+  const httpSource = fs.readFileSync(httpServicePath, 'utf8');
+  assert.ok(
+    httpSource.includes('resetInactivityTimer'),
+    'LiveVoiceHttpService must reset inactivity timer on incoming chunks instead of hard-killing at 18s',
+  );
+  assert.equal(
+    httpSource.includes('(2-4 sentences)'),
+    false,
+    'LiveVoiceHttpService fallback prompt must not restrict replies to 2-4 sentences',
+  );
 });
