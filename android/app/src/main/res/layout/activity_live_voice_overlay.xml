@@ -68,6 +68,17 @@
                 android:textStyle="bold" />
         </LinearLayout>
 
+        <!-- Live Mic Level Meter -->
+        <ProgressBar
+            android:id="@+id/live_mic_meter"
+            style="@android:style/Widget.ProgressBar.Horizontal"
+            android:layout_width="match_parent"
+            android:layout_height="4dp"
+            android:layout_marginTop="10dp"
+            android:max="100"
+            android:progress="0"
+            android:progressDrawable="@drawable/widget_progress_emerald" />
+
         <!-- Voice & Full Call Row -->
         <LinearLayout
             android:layout_width="match_parent"
@@ -225,10 +236,23 @@
             android:orientation="horizontal">
 
             <TextView
+                android:id="@+id/btn_live_talk"
+                android:layout_width="0dp"
+                android:layout_height="42dp"
+                android:layout_weight="1.15"
+                android:background="@drawable/widget_live_btn_bg"
+                android:gravity="center"
+                android:text="Talk"
+                android:textColor="#FFFFFF"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
+            <TextView
                 android:id="@+id/btn_live_mute"
                 android:layout_width="0dp"
                 android:layout_height="42dp"
-                android:layout_weight="1"
+                android:layout_marginStart="6dp"
+                android:layout_weight="0.9"
                 android:background="@drawable/widget_pill_subtle"
                 android:gravity="center"
                 android:text="Mute"
@@ -240,8 +264,8 @@
                 android:id="@+id/btn_live_interrupt"
                 android:layout_width="0dp"
                 android:layout_height="42dp"
-                android:layout_marginStart="8dp"
-                android:layout_weight="1"
+                android:layout_marginStart="6dp"
+                android:layout_weight="0.9"
                 android:background="@drawable/widget_pill_indigo"
                 android:gravity="center"
                 android:text="Stop"
@@ -254,11 +278,11 @@
                 android:id="@+id/btn_live_minimize"
                 android:layout_width="0dp"
                 android:layout_height="42dp"
-                android:layout_marginStart="8dp"
-                android:layout_weight="1"
+                android:layout_marginStart="6dp"
+                android:layout_weight="0.9"
                 android:background="@drawable/widget_pill_subtle"
                 android:gravity="center"
-                android:text="Minimize"
+                android:text="Hide"
                 android:textColor="@color/widget_text_secondary"
                 android:textSize="12sp"
                 android:textStyle="bold" />
@@ -267,11 +291,11 @@
                 android:id="@+id/btn_live_end"
                 android:layout_width="0dp"
                 android:layout_height="42dp"
-                android:layout_marginStart="8dp"
-                android:layout_weight="1.15"
+                android:layout_marginStart="6dp"
+                android:layout_weight="1"
                 android:background="@drawable/widget_live_end_bg"
                 android:gravity="center"
-                android:text="End Call"
+                android:text="End"
                 android:textColor="#FFFFFF"
                 android:textSize="12sp"
                 android:textStyle="bold" />

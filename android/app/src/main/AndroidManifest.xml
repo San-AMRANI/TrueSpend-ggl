@@ -33,7 +33,8 @@
             android:name=".live.LiveVoiceOverlayActivity"
             android:excludeFromRecents="true"
             android:exported="false"
-            android:launchMode="singleTop"
+            android:launchMode="singleInstance"
+            android:taskAffinity=""
             android:theme="@style/AppTheme.LiveOverlay"
             android:windowSoftInputMode="adjustResize" />
 

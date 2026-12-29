@@ -428,9 +428,25 @@ test('Android Spex Live floating overlay, microphone FGS, and home screen widget
   );
   assert.ok(manifest.includes('android.permission.FOREGROUND_SERVICE_MICROPHONE'));
   assert.ok(manifest.includes('android:name=".live.LiveVoiceOverlayActivity"'));
+  assert.ok(manifest.includes('android:taskAffinity=""'));
+  assert.ok(manifest.includes('android:launchMode="singleInstance"'));
   assert.ok(manifest.includes('android:name=".live.SpexLiveCallService"'));
   assert.ok(manifest.includes('android:foregroundServiceType="microphone"'));
   assert.ok(manifest.includes('android:name=".widget.SpexLiveCallWidgetProvider"'));
+
+  const liveService = fs.readFileSync(
+    path.resolve(process.cwd(), 'android/app/src/main/java/com/truespend/app/live/SpexLiveCallService.java'),
+    'utf8',
+  );
+  assert.ok(liveService.includes('AudioSource.VOICE_RECOGNITION'));
+  assert.ok(liveService.includes('normalizePcm16'));
+  assert.ok(liveService.includes('ACTION_TOGGLE_MANUAL_RECORD'));
+
+  const httpService = fs.readFileSync(
+    path.resolve(process.cwd(), 'server/services/LiveVoiceHttpService.ts'),
+    'utf8',
+  );
+  assert.ok(httpService.includes('trailingSilence'));
 
   const styles = fs.readFileSync(
     path.resolve(process.cwd(), 'android/app/src/main/res/values/styles.xml'),

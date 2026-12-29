@@ -267,7 +267,7 @@ async function tryGeminiLiveBurstTurn(
         activeSession = session;
 
         if (params.pcmBuffer && params.pcmBuffer.length > 0) {
-          // Stream 16kHz PCM chunks cleanly (~16KB each), then signal end-of-speech
+          // Stream 16kHz PCM chunks cleanly (~16KB each), then pad 400ms silence + end-of-speech
           const CHUNK_BYTES = 16_384;
           for (let offset = 0; offset < params.pcmBuffer.length; offset += CHUNK_BYTES) {
             const slice = params.pcmBuffer.subarray(
@@ -281,6 +281,14 @@ async function tryGeminiLiveBurstTurn(
               },
             });
           }
+          // 400ms of 16kHz 16-bit mono silence (12,800 bytes) ensures server VAD finalizes cleanly
+          const trailingSilence = Buffer.alloc(12_800);
+          session.sendRealtimeInput({
+            audio: {
+              data: trailingSilence.toString('base64'),
+              mimeType: 'audio/pcm;rate=16000',
+            },
+          });
           session.sendRealtimeInput({ audioStreamEnd: true });
         } else if (params.textPrompt) {
           session.sendRealtimeInput({ text: params.textPrompt });

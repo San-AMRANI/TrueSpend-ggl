@@ -453,7 +453,7 @@ public final class WidgetUpdater {
     private static PendingIntent liveOverlayPendingIntent(Context context, int requestCode) {
         Intent intent = new Intent(context, LiveVoiceOverlayActivity.class);
         intent.setAction("com.truespend.app.LIVE_OVERLAY");
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION);
         return PendingIntent.getActivity(
             context,
             requestCode,
@@ -515,6 +515,10 @@ public final class WidgetUpdater {
                     badgeText = "THINKING";
                     badgeBg = R.drawable.widget_pill_amber;
                     badgeColor = ContextCompat.getColor(context, R.color.widget_amber);
+                } else if ("hearing".equals(liveState.status) || liveState.manualRecording) {
+                    badgeText = "HEARING";
+                    badgeBg = R.drawable.widget_pill_emerald;
+                    badgeColor = ContextCompat.getColor(context, R.color.widget_emerald);
                 } else if ("muted".equals(liveState.status) || liveState.muted) {
                     badgeText = "MUTED";
                     badgeBg = R.drawable.widget_pill_amber;

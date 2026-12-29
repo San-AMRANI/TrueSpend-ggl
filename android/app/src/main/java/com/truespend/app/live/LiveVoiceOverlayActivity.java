@@ -9,6 +9,7 @@ import android.text.TextUtils;
 import android.view.View;
 import android.view.inputmethod.EditorInfo;
 import android.widget.EditText;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -27,12 +28,14 @@ public class LiveVoiceOverlayActivity extends AppCompatActivity implements SpexL
 
     private TextView statusBadge;
     private TextView statusHeadline;
+    private ProgressBar micMeter;
     private TextView voiceChip;
     private TextView captionSpeaker;
     private TextView captionBody;
     private ScrollView captionScroll;
     private TextView actionBanner;
     private TextView errorBanner;
+    private TextView btnTalk;
     private TextView btnMute;
     private TextView btnInterrupt;
     private EditText promptInput;
@@ -40,16 +43,19 @@ public class LiveVoiceOverlayActivity extends AppCompatActivity implements SpexL
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        overridePendingTransition(0, 0);
         setContentView(R.layout.activity_live_voice_overlay);
 
         statusBadge = findViewById(R.id.live_status_badge);
         statusHeadline = findViewById(R.id.live_status_headline);
+        micMeter = findViewById(R.id.live_mic_meter);
         voiceChip = findViewById(R.id.live_voice_chip);
         captionSpeaker = findViewById(R.id.live_caption_speaker);
         captionBody = findViewById(R.id.live_caption_body);
         captionScroll = findViewById(R.id.live_caption_scroll);
         actionBanner = findViewById(R.id.live_action_banner);
         errorBanner = findViewById(R.id.live_error_banner);
+        btnTalk = findViewById(R.id.btn_live_talk);
         btnMute = findViewById(R.id.btn_live_mute);
         btnInterrupt = findViewById(R.id.btn_live_interrupt);
         promptInput = findViewById(R.id.live_prompt_input);
@@ -72,6 +78,8 @@ public class LiveVoiceOverlayActivity extends AppCompatActivity implements SpexL
         });
 
         voiceChip.setOnClickListener(v -> sendServiceAction(SpexLiveCallService.ACTION_CYCLE_VOICE, null));
+
+        btnTalk.setOnClickListener(v -> sendServiceAction(SpexLiveCallService.ACTION_TOGGLE_MANUAL_RECORD, null));
 
         btnMute.setOnClickListener(v -> sendServiceAction(SpexLiveCallService.ACTION_TOGGLE_MUTE, null));
 
@@ -104,6 +112,12 @@ public class LiveVoiceOverlayActivity extends AppCompatActivity implements SpexL
     protected void onStop() {
         SpexLiveCallService.setStateListener(null);
         super.onStop();
+    }
+
+    @Override
+    public void finish() {
+        super.finish();
+        overridePendingTransition(0, 0);
     }
 
     private void submitTypedPrompt() {
@@ -153,7 +167,9 @@ public class LiveVoiceOverlayActivity extends AppCompatActivity implements SpexL
         }
         try {
             if (SpexLiveCallService.ACTION_START.equals(action)
-                || (SpexLiveCallService.ACTION_SEND_TEXT.equals(action) && !SpexLiveCallService.isCallActive())) {
+                || ((SpexLiveCallService.ACTION_SEND_TEXT.equals(action)
+                    || SpexLiveCallService.ACTION_TOGGLE_MANUAL_RECORD.equals(action))
+                    && !SpexLiveCallService.isCallActive())) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     startForegroundService(svc);
                 } else {
@@ -163,6 +179,13 @@ public class LiveVoiceOverlayActivity extends AppCompatActivity implements SpexL
                 startService(svc);
             }
         } catch (Exception ignored) {}
+    }
+
+    @Override
+    public void onMicLevelChanged(int levelPercent) {
+        if (micMeter != null) {
+            micMeter.setProgress(Math.max(0, Math.min(100, levelPercent)));
+        }
     }
 
     @Override
@@ -184,6 +207,11 @@ public class LiveVoiceOverlayActivity extends AppCompatActivity implements SpexL
             badgeBg = R.drawable.widget_pill_amber;
             badgeColor = ContextCompat.getColor(this, R.color.widget_amber);
             headline = "Spex is checking your finances…";
+        } else if ("hearing".equals(state.status) || state.manualRecording) {
+            badgeText = "HEARING";
+            badgeBg = R.drawable.widget_pill_emerald;
+            badgeColor = ContextCompat.getColor(this, R.color.widget_emerald);
+            headline = state.manualRecording ? "Recording — tap Send when done" : "Hearing you…";
         } else if ("muted".equals(state.status) || state.muted) {
             badgeText = "MUTED";
             badgeBg = R.drawable.widget_pill_amber;
@@ -198,13 +226,18 @@ public class LiveVoiceOverlayActivity extends AppCompatActivity implements SpexL
             badgeText = "NOTICE";
             badgeBg = R.drawable.widget_pill_rose;
             badgeColor = ContextCompat.getColor(this, R.color.widget_rose);
-            headline = "Speak again or type below";
+            headline = "Speak again or tap Talk";
         }
 
         statusBadge.setText(badgeText);
         statusBadge.setBackgroundResource(badgeBg);
         statusBadge.setTextColor(badgeColor);
         statusHeadline.setText(headline);
+
+        boolean isHearing = "hearing".equals(state.status) || state.manualRecording;
+        btnTalk.setText(isHearing ? "Send" : "Talk");
+        btnTalk.setBackgroundResource(isHearing ? R.drawable.widget_pill_emerald : R.drawable.widget_live_btn_bg);
+        btnTalk.setTextColor(isHearing ? ContextCompat.getColor(this, R.color.widget_emerald) : 0xFFFFFFFF);
 
         btnMute.setText(state.muted ? "Unmute" : "Mute");
         boolean showInterrupt = "speaking".equals(state.status) || "thinking".equals(state.status);
