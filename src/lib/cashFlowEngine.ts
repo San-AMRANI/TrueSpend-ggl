@@ -1,11 +1,11 @@
 import { format, parseISO } from 'date-fns';
-import { Transaction, Payroll, Wallet } from '../types';
+import type { Transaction, Payroll, Wallet } from '../types/index.js';
 import {
   getFinancialPeriods,
   financialPeriodLabel,
   financialMonthLabel,
   type PayrollLike,
-} from './financialMonth';
+} from './financialMonth.js';
 import {
   netExpenseOf,
   reimbursedAmountOf,
@@ -13,7 +13,7 @@ import {
   isInvestmentTransaction,
   getCategoryPillar,
   isSavingsRetentionCategory,
-} from './finance';
+} from './finance.js';
 
 export interface HistoricalCashFlowDay {
   date: string;

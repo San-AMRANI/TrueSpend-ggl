@@ -454,3 +454,61 @@ test('Android Spex Live floating overlay, microphone FGS, and home screen widget
   assert.ok(updater.includes('ACTION_OPEN_LIVE_CALL'));
 });
 
+test('All runtime relative imports reachable from api/index.ts and server.ts end in .js for Vercel Node ESM', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+
+  const visited = new Set<string>();
+  const missing: string[] = [];
+
+  const resolveFile = (fromFile: string, spec: string): string | null => {
+    const raw = path.resolve(path.dirname(fromFile), spec);
+    const candidates = [
+      raw,
+      raw.replace(/\.js$/, '.ts'),
+      raw.replace(/\.js$/, '.tsx'),
+      `${raw}.ts`,
+      `${raw}.tsx`,
+      `${raw}.js`,
+      path.join(raw, 'index.ts'),
+      path.join(raw, 'index.js'),
+    ];
+    for (const c of candidates) {
+      if (fs.existsSync(c) && fs.statSync(c).isFile()) return c;
+    }
+    return null;
+  };
+
+  const scan = (file: string) => {
+    if (visited.has(file)) return;
+    visited.add(file);
+    const src = fs.readFileSync(file, 'utf8');
+    const re = /(?:from|import\s*\(|import)\s*['"](\.\.?\/[^'"]+)['"]/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(src))) {
+      const spec = m[1];
+      const lineStart = src.lastIndexOf('\n', m.index) + 1;
+      const lineEnd = src.indexOf('\n', m.index);
+      const line = src.slice(lineStart, lineEnd === -1 ? src.length : lineEnd);
+      const isTypeOnly = /^\s*(?:import|export)\s+type\b/.test(line);
+      if (!spec.endsWith('.js') && !spec.endsWith('.json') && !isTypeOnly) {
+        missing.push(`${path.relative(process.cwd(), file)} -> ${spec}`);
+      }
+      const target = resolveFile(file, spec);
+      if (target) scan(target);
+    }
+  };
+
+  for (const entry of ['api/index.ts', 'server.ts']) {
+    const abs = path.resolve(process.cwd(), entry);
+    if (fs.existsSync(abs)) scan(abs);
+  }
+
+  assert.deepEqual(
+    missing,
+    [],
+    `Found extensionless relative imports reachable from Vercel/Node server:\n${missing.join('\n')}`,
+  );
+});
+
+

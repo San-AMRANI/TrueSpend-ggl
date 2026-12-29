@@ -1,4 +1,4 @@
-import {
+import type {
   CategoryBudget,
   Debt,
   FinancialContext,
@@ -8,16 +8,16 @@ import {
   Payroll,
   Subscription,
   Transaction,
-} from '../types';
-import { getCurrentFinancialMonth, getFinancialPeriods } from './financialMonth';
+} from '../types/index.js';
+import { getCurrentFinancialMonth, getFinancialPeriods } from './financialMonth.js';
 import {
   getProjectContextIds,
   isInMonth,
   isLivingExpense,
   isWealthAllocationCategory,
   netExpenseOf,
-} from './finance';
-import { normalizeCategory } from './categories';
+} from './finance.js';
+import { normalizeCategory } from './categories.js';
 
 export interface WhatIfScenarioParams {
   discretionaryCutPercent: number; // 0 to 50
