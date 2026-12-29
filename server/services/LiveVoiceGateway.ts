@@ -12,6 +12,11 @@ import { db } from '../../src/db/index.js';
 import { authSessions, users } from '../../src/db/schema.js';
 import { hasFeatureAccess, normalizeExperienceTier } from '../../src/lib/entitlements.js';
 import { resolveUserPermissions } from './UserManagementService.js';
+import {
+  LIVE_VOICE_FUNCTION_DECLARATIONS,
+  buildServerLiveFinancialContext,
+  executeLiveVoiceToolCall,
+} from './LiveVoiceActionTools.js';
 
 export const LIVE_VOICE_OPTIONS = [
   'Zephyr',
@@ -125,6 +130,11 @@ You are speaking directly with the user in a live, bidirectional voice call (and
    - Understand TrueSpend's 7 account types (Checking, Digital Wallet, Physical Cash, Savings, Brokerage, Crypto Exchange, Credit Card), Routine Monthly vs Combined Budgets and historical periods, Medical Insurance claims & delayed reimbursements (full amount leaves wallet today while only the net out-of-pocket share hits the Health budget), Binance/stock positions, Wishlist affordability, and upcoming bills.
    - If the user shows a receipt, invoice, or document on camera, describe the key merchant, total, and how it affects their current budget or Safe-to-Spend.
    - Active Data Focus Scope: [${scopesLabel.toUpperCase()}].
+6. LIVE FINANCIAL ACTIONS (FUNCTION CALLING):
+   - You have real tools to execute TrueSpend actions when the user asks you to log an expense/income/transfer, set or update a budget, create or settle a debt/reimbursement, contribute to a goal, pay a subscription, add a wishlist item, or update settings.
+   - ONLY invoke an action tool when the user explicitly requests making a change or logging something (never mutate data speculatively for pure questions).
+   - If the user asks to log an expense without specifying a wallet, default cleanly to their primary checking/operating wallet (the tool resolves it automatically).
+   - Once a tool returns its result, immediately confirm aloud what you completed using the exact numbers and wallet/category names returned.
 
 ## EXECUTIVE BRIEFING
 ${executiveBriefing}
@@ -216,7 +226,8 @@ export function attachLiveVoiceGateway(server: HttpServer): WebSocketServer {
     }
   });
 
-  wss.on('connection', (clientWs: WebSocket) => {
+  wss.on('connection', (clientWs: WebSocket, _req?: IncomingMessage, auth?: { userId: string }) => {
+    const connectedUserId = auth?.userId || '';
     let sessionPromise: Promise<any> | null = null;
     let activeSession: any = null;
     let isClosed = false;
@@ -282,6 +293,7 @@ export function attachLiveVoiceGateway(server: HttpServer): WebSocketServer {
       voiceName?: string;
       contextData?: unknown;
       focusScopes?: string[];
+      enableActions?: boolean;
     }) => {
       closeGeminiSession();
 
@@ -298,11 +310,7 @@ export function attachLiveVoiceGateway(server: HttpServer): WebSocketServer {
       const validVoice: LiveVoiceName = LIVE_VOICE_OPTIONS.includes(requestedVoice as LiveVoiceName)
         ? (requestedVoice as LiveVoiceName)
         : 'Zephyr';
-
-      const systemInstruction = buildLiveVoiceSystemInstruction(
-        opts?.contextData,
-        opts?.focusScopes,
-      );
+      const actionsEnabled = opts?.enableActions !== false && Boolean(connectedUserId);
 
       let geminiLiveOpened = false;
 
@@ -317,8 +325,19 @@ export function attachLiveVoiceGateway(server: HttpServer): WebSocketServer {
         });
       };
 
-      sessionPromise = liveAi.live
-        .connect({
+      const startConnect = async () => {
+        let resolvedContext = opts?.contextData;
+        if (!resolvedContext && connectedUserId) {
+          try {
+            resolvedContext = await buildServerLiveFinancialContext(connectedUserId);
+          } catch {}
+        }
+        const systemInstruction = buildLiveVoiceSystemInstruction(
+          resolvedContext,
+          opts?.focusScopes,
+        );
+
+        return liveAi.live.connect({
           model: MODEL_LIVE,
           config: {
             responseModalities: [Modality.AUDIO],
@@ -331,6 +350,9 @@ export function attachLiveVoiceGateway(server: HttpServer): WebSocketServer {
             },
             inputAudioTranscription: {},
             outputAudioTranscription: {},
+            ...(actionsEnabled
+              ? { tools: [{ functionDeclarations: LIVE_VOICE_FUNCTION_DECLARATIONS }] }
+              : {}),
             systemInstruction,
           },
           callbacks: {
@@ -347,6 +369,38 @@ export function attachLiveVoiceGateway(server: HttpServer): WebSocketServer {
                 if (activeSession) {
                   flushPendingActions(activeSession);
                 }
+              }
+
+              const functionCalls = message.toolCall?.functionCalls;
+              if (functionCalls && functionCalls.length > 0 && connectedUserId) {
+                void (async () => {
+                  const responses = [];
+                  for (const call of functionCalls) {
+                    const outcome = await executeLiveVoiceToolCall(connectedUserId, {
+                      name: call.name,
+                      args: (call.args || {}) as Record<string, unknown>,
+                    });
+                    safeSend({
+                      type: 'action_executed',
+                      actionType: outcome.actionType,
+                      summary: outcome.summary,
+                      ok: outcome.ok,
+                      error: outcome.error,
+                    });
+                    responses.push({
+                      id: call.id,
+                      name: call.name,
+                      response: outcome,
+                    });
+                  }
+                  if (!isClosed && activeSession) {
+                    try {
+                      activeSession.sendToolResponse({ functionResponses: responses });
+                    } catch (e: any) {
+                      console.warn('[LiveVoiceGateway] sendToolResponse error:', e?.message);
+                    }
+                  }
+                })();
               }
 
               const content = message.serverContent;
@@ -437,7 +491,10 @@ export function attachLiveVoiceGateway(server: HttpServer): WebSocketServer {
               }
             },
           },
-        })
+        });
+      };
+
+      sessionPromise = startConnect()
         .then((session) => {
           if (isClosed) {
             try {
@@ -491,6 +548,7 @@ export function attachLiveVoiceGateway(server: HttpServer): WebSocketServer {
             voiceName: msg.voiceName,
             contextData: msg.contextData,
             focusScopes: msg.focusScopes,
+            enableActions: msg.enableActions !== false,
           });
           return;
         }

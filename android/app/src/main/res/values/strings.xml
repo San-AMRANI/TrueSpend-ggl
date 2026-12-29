@@ -12,4 +12,6 @@
     <string name="widget_spend_insights_desc">Top category burn, active budget bars, upcoming bill alert, and latest transactions.</string>
     <string name="widget_quick_glance_name">Quick Glance</string>
     <string name="widget_quick_glance_desc">Compact 2x2 tile showing daily safe balance, health score, and quick expense shortcut.</string>
+    <string name="widget_spex_live_name">Spex Live Voice &amp; Actions</string>
+    <string name="widget_spex_live_desc">1-tap hands-free Gemini Live call from your home screen to ask questions or log expenses, budgets, and goals without opening the app.</string>
 </resources>

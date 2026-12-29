@@ -332,3 +332,125 @@ test('Live Voice allows thorough uninterrupted answers with executive briefing a
     'LiveVoiceHttpService fallback prompt must not restrict replies to 2-4 sentences',
   );
 });
+
+test('Live Voice exposes all 8 executable TrueSpend action tools and wires toolCall -> sendToolResponse in WS & SSE', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { LIVE_VOICE_FUNCTION_DECLARATIONS, executeLiveVoiceToolCall } = await import(
+    '../server/services/LiveVoiceActionTools.js'
+  );
+
+  const declaredNames = LIVE_VOICE_FUNCTION_DECLARATIONS.map((fn) => fn.name);
+  for (const requiredTool of [
+    'log_transaction',
+    'upsert_budget',
+    'create_debt',
+    'settle_debt',
+    'contribute_goal',
+    'pay_subscription',
+    'create_wishlist_item',
+    'update_settings',
+  ]) {
+    assert.ok(
+      declaredNames.includes(requiredTool),
+      `Missing Live Voice action declaration: ${requiredTool}`,
+    );
+  }
+
+  const unknownResult = await executeLiveVoiceToolCall('test-user-id', {
+    name: 'non_existent_tool',
+    args: {},
+  });
+  assert.equal(unknownResult.ok, false);
+
+  const gatewaySource = fs.readFileSync(
+    path.resolve(process.cwd(), 'server/services/LiveVoiceGateway.ts'),
+    'utf8',
+  );
+  const httpSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'server/services/LiveVoiceHttpService.ts'),
+    'utf8',
+  );
+  const modalSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/chat/LiveVoiceSessionModal.tsx'),
+    'utf8',
+  );
+
+  for (const [label, src] of [
+    ['LiveVoiceGateway', gatewaySource],
+    ['LiveVoiceHttpService', httpSource],
+  ] as const) {
+    assert.ok(src.includes('LIVE_VOICE_FUNCTION_DECLARATIONS'), `${label} must register live action tools`);
+    assert.ok(src.includes('executeLiveVoiceToolCall'), `${label} must execute live tool calls`);
+    assert.ok(src.includes('sendToolResponse'), `${label} must return tool responses to Gemini Live`);
+    assert.ok(src.includes('action_executed'), `${label} must emit action_executed events to clients`);
+    assert.ok(src.includes('buildServerLiveFinancialContext'), `${label} must hydrate server financial context`);
+  }
+
+  assert.ok(modalSource.includes("msg.type === 'action_executed'"), 'LiveVoiceSessionModal must handle action_executed');
+  assert.ok(modalSource.includes('enableActions: true'), 'LiveVoiceSessionModal must request voice actions');
+});
+
+test('Android Spex Live floating overlay, microphone FGS, and home screen widget resources are wired cleanly', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { ANDROID_WIDGET_DEFINITIONS } = await import('../src/lib/androidWidgets.js');
+
+  assert.ok(
+    ANDROID_WIDGET_DEFINITIONS.some((w) => w.id === 'spex_live'),
+    'ANDROID_WIDGET_DEFINITIONS must include spex_live',
+  );
+
+  const requiredFiles = [
+    'android/app/src/main/java/com/truespend/app/live/SpexLiveCallService.java',
+    'android/app/src/main/java/com/truespend/app/live/LiveVoiceOverlayActivity.java',
+    'android/app/src/main/java/com/truespend/app/widget/SpexLiveCallWidgetProvider.java',
+    'android/app/src/main/res/layout/activity_live_voice_overlay.xml',
+    'android/app/src/main/res/layout/widget_spex_live.xml',
+    'android/app/src/main/res/xml/widget_spex_live_info.xml',
+    'android/app/src/main/res/xml-v31/widget_spex_live_info.xml',
+    'android/app/src/main/res/drawable/widget_live_btn_bg.xml',
+    'android/app/src/main/res/drawable/widget_live_end_bg.xml',
+    'android/app/src/main/res/drawable/ic_widget_mic.xml',
+    'android/app/src/main/res/drawable/ic_widget_stop.xml',
+  ];
+
+  for (const relPath of requiredFiles) {
+    assert.ok(
+      fs.existsSync(path.resolve(process.cwd(), relPath)),
+      `Missing expected Android Live Call asset: ${relPath}`,
+    );
+  }
+
+  const manifest = fs.readFileSync(
+    path.resolve(process.cwd(), 'android/app/src/main/AndroidManifest.xml'),
+    'utf8',
+  );
+  assert.ok(manifest.includes('android.permission.FOREGROUND_SERVICE_MICROPHONE'));
+  assert.ok(manifest.includes('android:name=".live.LiveVoiceOverlayActivity"'));
+  assert.ok(manifest.includes('android:name=".live.SpexLiveCallService"'));
+  assert.ok(manifest.includes('android:foregroundServiceType="microphone"'));
+  assert.ok(manifest.includes('android:name=".widget.SpexLiveCallWidgetProvider"'));
+
+  const styles = fs.readFileSync(
+    path.resolve(process.cwd(), 'android/app/src/main/res/values/styles.xml'),
+    'utf8',
+  );
+  assert.ok(styles.includes('name="AppTheme.LiveOverlay"'));
+
+  const strings = fs.readFileSync(
+    path.resolve(process.cwd(), 'android/app/src/main/res/values/strings.xml'),
+    'utf8',
+  );
+  assert.ok(strings.includes('name="widget_spex_live_name"'));
+  assert.ok(strings.includes('name="widget_spex_live_desc"'));
+
+  const updater = fs.readFileSync(
+    path.resolve(process.cwd(), 'android/app/src/main/java/com/truespend/app/widget/WidgetUpdater.java'),
+    'utf8',
+  );
+  assert.ok(updater.includes('SpexLiveCallWidgetProvider.class'));
+  assert.ok(updater.includes('case "spex_live":'));
+  assert.ok(updater.includes('ACTION_OPEN_LIVE_CALL'));
+});
+

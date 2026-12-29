@@ -237,6 +237,7 @@ export const streamLiveVoiceTurnHandler = async (req: Request, res: Response) =>
   };
 
   try {
+    const userId = (req as any).dbUser?.id || (req as any).userId;
     const {
       audioBase64,
       audioMimeType,
@@ -245,10 +246,13 @@ export const streamLiveVoiceTurnHandler = async (req: Request, res: Response) =>
       contextData,
       focusScopes,
       history,
+      enableActions,
+      hydrateServerContext,
     } = req.body || {};
 
     await streamLiveVoiceTurn(
       {
+        userId: userId ? String(userId) : undefined,
         audioBase64,
         audioMimeType,
         text,
@@ -256,6 +260,8 @@ export const streamLiveVoiceTurnHandler = async (req: Request, res: Response) =>
         contextData,
         focusScopes,
         history,
+        enableActions: enableActions !== false,
+        hydrateServerContext: Boolean(hydrateServerContext),
         signal: abortController.signal,
       },
       writeSse,

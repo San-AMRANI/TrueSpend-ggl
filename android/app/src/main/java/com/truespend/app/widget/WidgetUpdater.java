@@ -14,6 +14,8 @@ import androidx.core.content.ContextCompat;
 
 import com.truespend.app.MainActivity;
 import com.truespend.app.R;
+import com.truespend.app.live.LiveVoiceOverlayActivity;
+import com.truespend.app.live.SpexLiveCallService;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -27,6 +29,7 @@ public final class WidgetUpdater {
     public static final String ACTION_OPEN_BUDGETS = "open_budgets";
     public static final String ACTION_OPEN_INVESTMENTS = "open_investments";
     public static final String ACTION_OPEN_AI = "open_chat";
+    public static final String ACTION_OPEN_LIVE_CALL = "open_live_call";
     public static final String ACTION_OPEN_QUICK_LOG = "open_quick_log";
     public static final String ACTION_QUICK_EXPENSE = "quick_expense";
     public static final String ACTION_QUICK_INCOME = "quick_income";
@@ -57,6 +60,11 @@ public final class WidgetUpdater {
         if (glanceIds != null && glanceIds.length > 0) {
             updateQuickGlance(appContext, manager, glanceIds, snapshot);
         }
+
+        int[] spexLiveIds = manager.getAppWidgetIds(new ComponentName(appContext, SpexLiveCallWidgetProvider.class));
+        if (spexLiveIds != null && spexLiveIds.length > 0) {
+            updateSpexLive(appContext, manager, spexLiveIds, snapshot);
+        }
     }
 
     public static boolean hasAnyActiveWidgets(Context context) {
@@ -66,7 +74,8 @@ public final class WidgetUpdater {
             DailyPulseWidgetProvider.class,
             WealthCashflowWidgetProvider.class,
             SpendInsightsWidgetProvider.class,
-            QuickGlanceWidgetProvider.class
+            QuickGlanceWidgetProvider.class,
+            SpexLiveCallWidgetProvider.class
         };
         for (Class<?> cls : providers) {
             int[] ids = manager.getAppWidgetIds(new ComponentName(appContext, cls));
@@ -89,6 +98,7 @@ public final class WidgetUpdater {
             counts.put("wealth_cashflow", manager.getAppWidgetIds(new ComponentName(appContext, WealthCashflowWidgetProvider.class)).length);
             counts.put("spend_insights", manager.getAppWidgetIds(new ComponentName(appContext, SpendInsightsWidgetProvider.class)).length);
             counts.put("quick_glance", manager.getAppWidgetIds(new ComponentName(appContext, QuickGlanceWidgetProvider.class)).length);
+            counts.put("spex_live", manager.getAppWidgetIds(new ComponentName(appContext, SpexLiveCallWidgetProvider.class)).length);
             out.put("pinnedCounts", counts);
 
             JSONObject snap = WidgetSnapshotStore.loadSnapshot(appContext);
@@ -114,6 +124,9 @@ public final class WidgetUpdater {
                 break;
             case "quick_glance":
                 cls = QuickGlanceWidgetProvider.class;
+                break;
+            case "spex_live":
+                cls = SpexLiveCallWidgetProvider.class;
                 break;
             case "daily_pulse":
             default:
@@ -432,6 +445,119 @@ public final class WidgetUpdater {
                     : (health + " pts · " + (daysPayday > 0 ? daysPayday + "d payday" : "Payday"));
                 views.setTextViewText(R.id.qg_footer, footerText);
                 views.setTextColor(R.id.qg_footer, footerColor);
+            }
+            manager.updateAppWidget(id, views);
+        }
+    }
+
+    private static PendingIntent liveOverlayPendingIntent(Context context, int requestCode) {
+        Intent intent = new Intent(context, LiveVoiceOverlayActivity.class);
+        intent.setAction("com.truespend.app.LIVE_OVERLAY");
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        return PendingIntent.getActivity(
+            context,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+        );
+    }
+
+    private static PendingIntent liveStopServicePendingIntent(Context context, int requestCode) {
+        Intent intent = new Intent(context, SpexLiveCallService.class);
+        intent.setAction(SpexLiveCallService.ACTION_STOP);
+        return PendingIntent.getService(
+            context,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+        );
+    }
+
+    private static void updateSpexLive(Context context, AppWidgetManager manager, int[] ids, JSONObject snap) {
+        boolean signedIn = snap != null && snap.optBoolean("signedIn", false);
+        SpexLiveCallService.LiveCallState liveState = SpexLiveCallService.getCurrentState();
+        boolean callActive = liveState != null && liveState.active;
+
+        for (int id : ids) {
+            RemoteViews views = new RemoteViews(context.getPackageName(), R.layout.widget_spex_live);
+            PendingIntent openOverlayPi = liveOverlayPendingIntent(context, 501);
+            PendingIntent stopCallPi = liveStopServicePendingIntent(context, 502);
+
+            if (!signedIn && !callActive) {
+                views.setOnClickPendingIntent(R.id.widget_root, launchPendingIntent(context, ACTION_OPEN_OVERVIEW, 503));
+                applySignedOutToggle(views, false);
+                views.setTextViewText(R.id.sl_status_pill, "OFFLINE");
+                views.setInt(R.id.sl_status_pill, "setBackgroundResource", R.drawable.widget_pill_subtle);
+                views.setTextColor(R.id.sl_status_pill, ContextCompat.getColor(context, R.color.widget_text_muted));
+                manager.updateAppWidget(id, views);
+                continue;
+            }
+
+            applySignedOutToggle(views, true);
+            views.setOnClickPendingIntent(R.id.widget_root, openOverlayPi);
+            views.setOnClickPendingIntent(R.id.btn_spex_talk, openOverlayPi);
+            views.setOnClickPendingIntent(R.id.btn_spex_open, openOverlayPi);
+            views.setOnClickPendingIntent(R.id.btn_spex_end, stopCallPi);
+
+            if (callActive) {
+                views.setViewVisibility(R.id.sl_idle_container, View.GONE);
+                views.setViewVisibility(R.id.sl_active_container, View.VISIBLE);
+
+                String badgeText = "LIVE";
+                int badgeBg = R.drawable.widget_pill_emerald;
+                int badgeColor = ContextCompat.getColor(context, R.color.widget_emerald);
+
+                if ("speaking".equals(liveState.status)) {
+                    badgeText = "SPEAKING";
+                    badgeBg = R.drawable.widget_pill_indigo;
+                    badgeColor = ContextCompat.getColor(context, R.color.widget_indigo);
+                } else if ("thinking".equals(liveState.status)) {
+                    badgeText = "THINKING";
+                    badgeBg = R.drawable.widget_pill_amber;
+                    badgeColor = ContextCompat.getColor(context, R.color.widget_amber);
+                } else if ("muted".equals(liveState.status) || liveState.muted) {
+                    badgeText = "MUTED";
+                    badgeBg = R.drawable.widget_pill_amber;
+                    badgeColor = ContextCompat.getColor(context, R.color.widget_amber);
+                } else if ("error".equals(liveState.status)) {
+                    badgeText = "NOTICE";
+                    badgeBg = R.drawable.widget_pill_rose;
+                    badgeColor = ContextCompat.getColor(context, R.color.widget_rose);
+                }
+
+                views.setTextViewText(R.id.sl_status_pill, badgeText);
+                views.setInt(R.id.sl_status_pill, "setBackgroundResource", badgeBg);
+                views.setTextColor(R.id.sl_status_pill, badgeColor);
+
+                String caption = "Listening — speak to Spex";
+                if (!TextUtils.isEmpty(liveState.lastActionSummary)) {
+                    caption = (liveState.lastActionOk ? "✓ " : "✕ ") + liveState.lastActionSummary;
+                } else if (!TextUtils.isEmpty(liveState.assistantCaption)) {
+                    caption = liveState.assistantCaption;
+                } else if (!TextUtils.isEmpty(liveState.userCaption)) {
+                    caption = "You: " + liveState.userCaption;
+                }
+                views.setTextViewText(R.id.sl_active_caption, caption);
+            } else {
+                views.setViewVisibility(R.id.sl_idle_container, View.VISIBLE);
+                views.setViewVisibility(R.id.sl_active_container, View.GONE);
+
+                views.setTextViewText(R.id.sl_status_pill, "READY");
+                views.setInt(R.id.sl_status_pill, "setBackgroundResource", R.drawable.widget_pill_indigo);
+                views.setTextColor(R.id.sl_status_pill, ContextCompat.getColor(context, R.color.widget_indigo));
+
+                if (snap != null) {
+                    String currency = snap.optString("currency", "MAD");
+                    double remaining = snap.optDouble("dailyRemaining", 0);
+                    String footer = remaining >= 0
+                        ? WidgetSnapshotStore.formatWhole(remaining) + " " + currency + " left today"
+                        : "-" + WidgetSnapshotStore.formatWhole(Math.abs(remaining)) + " " + currency + " over today";
+                    views.setTextViewText(R.id.sl_idle_footer, footer);
+                    views.setTextColor(
+                        R.id.sl_idle_footer,
+                        ContextCompat.getColor(context, remaining >= 0 ? R.color.widget_emerald : R.color.widget_rose)
+                    );
+                }
             }
             manager.updateAppWidget(id, views);
         }

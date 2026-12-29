@@ -14,6 +14,7 @@ import {
   MessageSquareText,
   X,
   SwitchCamera,
+  CheckCircle2,
 } from 'lucide-react';
 import { SpexAvatar } from '../common/SpexAvatar';
 import { cn } from '../../lib/utils';
@@ -68,6 +69,7 @@ interface LiveVoiceSessionModalProps {
   aiContext: unknown;
   focusScopes: string[];
   onTurnCommitted?: (userTranscript: string, assistantTranscript: string) => void;
+  onActionExecuted?: (summary: string, ok: boolean) => void;
 }
 
 function downsampleTo16kHz(samples: Float32Array, inputSampleRate: number): Float32Array {
@@ -123,6 +125,7 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
   aiContext,
   focusScopes,
   onTurnCommitted,
+  onActionExecuted,
 }) => {
   const [status, setStatus] = useState<'connecting' | 'ready' | 'processing' | 'speaking' | 'error' | 'closed'>(
     'connecting',
@@ -130,6 +133,7 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
   const [transportMode, setTransportMode] = useState<LiveTransportMode>('websocket');
   const [activeModel, setActiveModel] = useState<string>('gemini-4-live');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<{ summary: string; ok: boolean } | null>(null);
   const [micWarning, setMicWarning] = useState<string | null>(null);
   const [isMuted, setIsMuted] = useState(false);
   const [isSpeakerMuted, setIsSpeakerMuted] = useState(false);
@@ -189,6 +193,7 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
   const assistantTranscriptAccRef = useRef<string>('');
   const historyRef = useRef<LiveTurnEntry[]>([]);
   const onTurnCommittedRef = useRef(onTurnCommitted);
+  const onActionExecutedRef = useRef(onActionExecuted);
   const aiContextRef = useRef(aiContext);
   const focusScopesRef = useRef(focusScopes);
 
@@ -216,7 +221,8 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
 
   useEffect(() => {
     onTurnCommittedRef.current = onTurnCommitted;
-  }, [onTurnCommitted]);
+    onActionExecutedRef.current = onActionExecuted;
+  }, [onTurnCommitted, onActionExecuted]);
 
   useEffect(() => {
     aiContextRef.current = aiContext;
@@ -598,6 +604,14 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
         return;
       }
 
+      if (msg.type === 'action_executed') {
+        const ok = msg.ok !== false;
+        const summary = msg.summary || (ok ? 'Action completed in TrueSpend' : msg.error || 'Action failed');
+        setActionNotice({ summary, ok });
+        onActionExecutedRef.current?.(summary, ok);
+        return;
+      }
+
       if (msg.type === 'input_transcript' && msg.text) {
         if (assistantTranscriptAccRef.current.trim()) {
           flushCompletedTurn();
@@ -850,6 +864,7 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
             contextData: compactContext,
             focusScopes: focusScopesRef.current,
             history: historyRef.current.slice(-6).map((h) => ({ role: h.role, text: h.text })),
+            enableActions: true,
           }),
         });
 
@@ -1205,6 +1220,7 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
               voiceName: voiceToUse,
               contextData: compactLiveContext(aiContextRef.current, 85_000),
               focusScopes: focusScopesRef.current,
+              enableActions: true,
             }),
           );
         };
@@ -1765,6 +1781,24 @@ export const LiveVoiceSessionModal: React.FC<LiveVoiceSessionModalProps> = ({
               </div>
             )}
           </div>
+
+          {actionNotice && (
+            <div
+              className={cn(
+                'mt-3 w-full max-w-md rounded-xl border px-3.5 py-2 text-left flex items-center gap-2 text-xs',
+                actionNotice.ok
+                  ? 'border-emerald-200 dark:border-emerald-800/60 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200'
+                  : 'border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300',
+              )}
+            >
+              {actionNotice.ok ? (
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+              ) : (
+                <AlertCircle className="w-4 h-4 shrink-0" />
+              )}
+              <span className="flex-1 leading-snug">{actionNotice.summary}</span>
+            </div>
+          )}
 
           {micWarning && !errorMessage && (
             <p className="mt-3 max-w-md text-xs text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 rounded-xl px-3.5 py-2 text-center">

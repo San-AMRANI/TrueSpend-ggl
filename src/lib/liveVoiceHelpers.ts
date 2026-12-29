@@ -20,6 +20,7 @@ export interface LiveSseEvent {
     | 'text'
     | 'audio'
     | 'audio_status'
+    | 'action_executed'
     | 'interrupted'
     | 'turn_complete'
     | 'session_closed'
@@ -36,6 +37,9 @@ export interface LiveSseEvent {
   transport?: LiveTransportMode;
   interrupted?: boolean;
   turnComplete?: boolean;
+  actionType?: string;
+  summary?: string;
+  ok?: boolean;
 }
 
 export function selectLiveTransport(
