@@ -404,6 +404,8 @@ test('Android Spex Live floating overlay, microphone FGS, and home screen widget
   const requiredFiles = [
     'android/app/src/main/java/com/truespend/app/live/SpexLiveCallService.java',
     'android/app/src/main/java/com/truespend/app/live/LiveVoiceOverlayActivity.java',
+    'android/app/src/main/java/com/truespend/app/live/SpexSpriteLoader.java',
+    'android/app/src/main/java/com/truespend/app/live/SpexLiveStageView.java',
     'android/app/src/main/java/com/truespend/app/widget/SpexLiveCallWidgetProvider.java',
     'android/app/src/main/res/layout/activity_live_voice_overlay.xml',
     'android/app/src/main/res/layout/widget_spex_live.xml',
@@ -411,8 +413,10 @@ test('Android Spex Live floating overlay, microphone FGS, and home screen widget
     'android/app/src/main/res/xml-v31/widget_spex_live_info.xml',
     'android/app/src/main/res/drawable/widget_live_btn_bg.xml',
     'android/app/src/main/res/drawable/widget_live_end_bg.xml',
+    'android/app/src/main/res/drawable/widget_spex_orb_bg.xml',
     'android/app/src/main/res/drawable/ic_widget_mic.xml',
     'android/app/src/main/res/drawable/ic_widget_stop.xml',
+    'android/app/src/main/res/drawable-nodpi/spex_pet_still.png',
   ];
 
   for (const relPath of requiredFiles) {

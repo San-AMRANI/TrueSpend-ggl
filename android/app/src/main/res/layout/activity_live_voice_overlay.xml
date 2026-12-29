@@ -3,8 +3,8 @@
     android:id="@+id/live_overlay_backdrop"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#66020617"
-    android:padding="16dp">
+    android:background="#73020617"
+    android:padding="14dp">
 
     <LinearLayout
         android:id="@+id/live_overlay_card"
@@ -12,112 +12,115 @@
         android:layout_height="wrap_content"
         android:layout_gravity="bottom"
         android:background="@drawable/widget_card_bg"
-        android:elevation="12dp"
+        android:elevation="16dp"
         android:orientation="vertical"
-        android:padding="18dp">
+        android:padding="16dp">
 
-        <!-- Header -->
+        <!-- Top Call Header (matches in-app LiveVoiceSessionModal) -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:gravity="center_vertical"
             android:orientation="horizontal">
-
-            <ImageView
-                android:layout_width="22dp"
-                android:layout_height="22dp"
-                android:contentDescription="TrueSpend"
-                android:src="@drawable/ic_widget_logo" />
 
             <LinearLayout
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
-                android:layout_marginStart="10dp"
                 android:layout_weight="1"
                 android:orientation="vertical">
 
-                <TextView
+                <LinearLayout
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="Spex Live"
-                    android:textColor="@color/widget_text_primary"
-                    android:textSize="15sp"
-                    android:textStyle="bold" />
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Spex Live"
+                        android:textColor="@color/widget_text_primary"
+                        android:textSize="15sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/live_status_badge"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:background="@drawable/widget_pill_emerald"
+                        android:paddingStart="7dp"
+                        android:paddingTop="2dp"
+                        android:paddingEnd="7dp"
+                        android:paddingBottom="2dp"
+                        android:text="LIVE"
+                        android:textColor="@color/widget_emerald"
+                        android:textSize="9sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
 
                 <TextView
-                    android:id="@+id/live_status_headline"
+                    android:id="@+id/live_call_meta"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="Listening — ask or run actions"
+                    android:layout_marginTop="2dp"
+                    android:text="Gemini Live · 00:00"
                     android:textColor="@color/widget_text_muted"
                     android:textSize="11sp" />
             </LinearLayout>
-
-            <TextView
-                android:id="@+id/live_status_badge"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:background="@drawable/widget_pill_emerald"
-                android:paddingStart="9dp"
-                android:paddingTop="4dp"
-                android:paddingEnd="9dp"
-                android:paddingBottom="4dp"
-                android:text="LIVE"
-                android:textColor="@color/widget_emerald"
-                android:textSize="10sp"
-                android:textStyle="bold" />
-        </LinearLayout>
-
-        <!-- Live Mic Level Meter -->
-        <ProgressBar
-            android:id="@+id/live_mic_meter"
-            style="@android:style/Widget.ProgressBar.Horizontal"
-            android:layout_width="match_parent"
-            android:layout_height="4dp"
-            android:layout_marginTop="10dp"
-            android:max="100"
-            android:progress="0"
-            android:progressDrawable="@drawable/widget_progress_emerald" />
-
-        <!-- Voice & Full Call Row -->
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
-            android:gravity="center_vertical"
-            android:orientation="horizontal">
 
             <TextView
                 android:id="@+id/live_voice_chip"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:background="@drawable/widget_pill_subtle"
-                android:paddingStart="10dp"
+                android:paddingStart="9dp"
                 android:paddingTop="5dp"
-                android:paddingEnd="10dp"
+                android:paddingEnd="9dp"
                 android:paddingBottom="5dp"
-                android:text="Voice: Zephyr"
+                android:text="Zephyr"
                 android:textColor="@color/widget_text_secondary"
                 android:textSize="11sp"
                 android:textStyle="bold" />
-
-            <View
-                android:layout_width="0dp"
-                android:layout_height="1dp"
-                android:layout_weight="1" />
 
             <TextView
                 android:id="@+id/btn_live_open_app"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
                 android:background="@drawable/widget_pill_indigo"
-                android:paddingStart="10dp"
+                android:paddingStart="9dp"
                 android:paddingTop="5dp"
-                android:paddingEnd="10dp"
+                android:paddingEnd="9dp"
                 android:paddingBottom="5dp"
-                android:text="Open Full Call"
+                android:text="Full"
                 android:textColor="@color/widget_indigo"
                 android:textSize="11sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <!-- Dominant Center Stage: Reactive Acoustic Halo + Animated Spex Pet Sprite -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:gravity="center"
+            android:orientation="vertical">
+
+            <com.truespend.app.live.SpexLiveStageView
+                android:id="@+id/live_spex_stage"
+                android:layout_width="178dp"
+                android:layout_height="178dp" />
+
+            <TextView
+                android:id="@+id/live_status_headline"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:gravity="center"
+                android:text="Listening — speak naturally"
+                android:textColor="@color/widget_text_primary"
+                android:textSize="13sp"
                 android:textStyle="bold" />
         </LinearLayout>
 
@@ -126,14 +129,14 @@
             android:id="@+id/live_action_banner"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
+            android:layout_marginTop="8dp"
             android:background="@drawable/widget_pill_emerald"
             android:paddingStart="12dp"
-            android:paddingTop="8dp"
+            android:paddingTop="7dp"
             android:paddingEnd="12dp"
-            android:paddingBottom="8dp"
+            android:paddingBottom="7dp"
             android:textColor="@color/widget_emerald"
-            android:textSize="12sp"
+            android:textSize="11sp"
             android:textStyle="bold"
             android:visibility="gone" />
 
@@ -142,12 +145,12 @@
             android:id="@+id/live_error_banner"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
+            android:layout_marginTop="6dp"
             android:background="@drawable/widget_pill_rose"
             android:paddingStart="12dp"
-            android:paddingTop="7dp"
+            android:paddingTop="6dp"
             android:paddingEnd="12dp"
-            android:paddingBottom="7dp"
+            android:paddingBottom="6dp"
             android:textColor="@color/widget_rose"
             android:textSize="11sp"
             android:visibility="gone" />
@@ -156,10 +159,10 @@
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
+            android:layout_marginTop="10dp"
             android:background="@drawable/widget_inner_card_bg"
             android:orientation="vertical"
-            android:padding="12dp">
+            android:padding="11dp">
 
             <TextView
                 android:id="@+id/live_caption_speaker"
@@ -173,8 +176,8 @@
             <ScrollView
                 android:id="@+id/live_caption_scroll"
                 android:layout_width="match_parent"
-                android:layout_height="112dp"
-                android:layout_marginTop="4dp"
+                android:layout_height="84dp"
+                android:layout_marginTop="3dp"
                 android:scrollbars="vertical">
 
                 <TextView
@@ -184,7 +187,7 @@
                     android:lineSpacingExtra="2dp"
                     android:text="“Log 120 dirhams groceries” · “What can I safely spend today?” · “Set dining budget to 1,200”"
                     android:textColor="@color/widget_text_primary"
-                    android:textSize="13sp" />
+                    android:textSize="12sp" />
             </ScrollView>
         </LinearLayout>
 
@@ -192,14 +195,14 @@
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
+            android:layout_marginTop="8dp"
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
             <EditText
                 android:id="@+id/live_prompt_input"
                 android:layout_width="0dp"
-                android:layout_height="40dp"
+                android:layout_height="38dp"
                 android:layout_weight="1"
                 android:background="@drawable/widget_inner_card_bg"
                 android:hint="Type a command or question…"
@@ -215,7 +218,7 @@
             <TextView
                 android:id="@+id/btn_live_send"
                 android:layout_width="wrap_content"
-                android:layout_height="40dp"
+                android:layout_height="38dp"
                 android:layout_marginStart="8dp"
                 android:background="@drawable/widget_live_btn_bg"
                 android:gravity="center"
@@ -231,14 +234,14 @@
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="14dp"
+            android:layout_marginTop="12dp"
             android:gravity="center"
             android:orientation="horizontal">
 
             <TextView
                 android:id="@+id/btn_live_talk"
                 android:layout_width="0dp"
-                android:layout_height="42dp"
+                android:layout_height="40dp"
                 android:layout_weight="1.15"
                 android:background="@drawable/widget_live_btn_bg"
                 android:gravity="center"
@@ -250,7 +253,7 @@
             <TextView
                 android:id="@+id/btn_live_mute"
                 android:layout_width="0dp"
-                android:layout_height="42dp"
+                android:layout_height="40dp"
                 android:layout_marginStart="6dp"
                 android:layout_weight="0.9"
                 android:background="@drawable/widget_pill_subtle"
@@ -263,7 +266,7 @@
             <TextView
                 android:id="@+id/btn_live_interrupt"
                 android:layout_width="0dp"
-                android:layout_height="42dp"
+                android:layout_height="40dp"
                 android:layout_marginStart="6dp"
                 android:layout_weight="0.9"
                 android:background="@drawable/widget_pill_indigo"
@@ -277,7 +280,7 @@
             <TextView
                 android:id="@+id/btn_live_minimize"
                 android:layout_width="0dp"
-                android:layout_height="42dp"
+                android:layout_height="40dp"
                 android:layout_marginStart="6dp"
                 android:layout_weight="0.9"
                 android:background="@drawable/widget_pill_subtle"
@@ -290,7 +293,7 @@
             <TextView
                 android:id="@+id/btn_live_end"
                 android:layout_width="0dp"
-                android:layout_height="42dp"
+                android:layout_height="40dp"
                 android:layout_marginStart="6dp"
                 android:layout_weight="1"
                 android:background="@drawable/widget_live_end_bg"

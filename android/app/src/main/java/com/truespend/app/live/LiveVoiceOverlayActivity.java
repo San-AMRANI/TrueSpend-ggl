@@ -5,11 +5,12 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.TextUtils;
 import android.view.View;
 import android.view.inputmethod.EditorInfo;
 import android.widget.EditText;
-import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -23,12 +24,15 @@ import com.truespend.app.MainActivity;
 import com.truespend.app.R;
 import com.truespend.app.widget.WidgetUpdater;
 
+import java.util.Locale;
+
 public class LiveVoiceOverlayActivity extends AppCompatActivity implements SpexLiveCallService.StateListener {
     private static final int REQ_RECORD_AUDIO = 9411;
 
     private TextView statusBadge;
     private TextView statusHeadline;
-    private ProgressBar micMeter;
+    private TextView callMeta;
+    private SpexLiveStageView spexStage;
     private TextView voiceChip;
     private TextView captionSpeaker;
     private TextView captionBody;
@@ -40,6 +44,18 @@ public class LiveVoiceOverlayActivity extends AppCompatActivity implements SpexL
     private TextView btnInterrupt;
     private EditText promptInput;
 
+    private final Handler timerHandler = new Handler(Looper.getMainLooper());
+    private long activeCallStartedAtMs = 0L;
+    private String lastCelebratedAction = "";
+
+    private final Runnable durationTicker = new Runnable() {
+        @Override
+        public void run() {
+            updateCallDurationLabel();
+            timerHandler.postDelayed(this, 1000L);
+        }
+    };
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -48,7 +64,8 @@ public class LiveVoiceOverlayActivity extends AppCompatActivity implements SpexL
 
         statusBadge = findViewById(R.id.live_status_badge);
         statusHeadline = findViewById(R.id.live_status_headline);
-        micMeter = findViewById(R.id.live_mic_meter);
+        callMeta = findViewById(R.id.live_call_meta);
+        spexStage = findViewById(R.id.live_spex_stage);
         voiceChip = findViewById(R.id.live_voice_chip);
         captionSpeaker = findViewById(R.id.live_caption_speaker);
         captionBody = findViewById(R.id.live_caption_body);
@@ -106,10 +123,13 @@ public class LiveVoiceOverlayActivity extends AppCompatActivity implements SpexL
     protected void onStart() {
         super.onStart();
         SpexLiveCallService.setStateListener(this);
+        timerHandler.removeCallbacks(durationTicker);
+        timerHandler.post(durationTicker);
     }
 
     @Override
     protected void onStop() {
+        timerHandler.removeCallbacks(durationTicker);
         SpexLiveCallService.setStateListener(null);
         super.onStop();
     }
@@ -118,6 +138,19 @@ public class LiveVoiceOverlayActivity extends AppCompatActivity implements SpexL
     public void finish() {
         super.finish();
         overridePendingTransition(0, 0);
+    }
+
+    private void updateCallDurationLabel() {
+        if (callMeta == null) return;
+        long startMs = activeCallStartedAtMs;
+        if (startMs <= 0L) {
+            callMeta.setText("Gemini Live · Ready");
+            return;
+        }
+        long elapsedSec = Math.max(0L, (System.currentTimeMillis() - startMs) / 1000L);
+        long mins = elapsedSec / 60L;
+        long secs = elapsedSec % 60L;
+        callMeta.setText(String.format(Locale.US, "Gemini Live · %02d:%02d", mins, secs));
     }
 
     private void submitTypedPrompt() {
@@ -183,14 +216,26 @@ public class LiveVoiceOverlayActivity extends AppCompatActivity implements SpexL
 
     @Override
     public void onMicLevelChanged(int levelPercent) {
-        if (micMeter != null) {
-            micMeter.setProgress(Math.max(0, Math.min(100, levelPercent)));
+        if (spexStage != null) {
+            spexStage.setMicLevelPercent(levelPercent);
         }
     }
 
     @Override
     public void onStateChanged(SpexLiveCallService.LiveCallState state) {
-        voiceChip.setText("Voice: " + state.voiceName);
+        activeCallStartedAtMs = state.callStartedAtMs;
+        updateCallDurationLabel();
+        voiceChip.setText(state.voiceName);
+
+        String stageStatus = state.status;
+        if (state.manualRecording && !"thinking".equals(state.status) && !"speaking".equals(state.status)) {
+            stageStatus = "hearing";
+        } else if (state.muted && !"thinking".equals(state.status) && !"speaking".equals(state.status)) {
+            stageStatus = "muted";
+        }
+        if (spexStage != null) {
+            spexStage.setCallStatus(stageStatus);
+        }
 
         String badgeText = "READY";
         int badgeBg = R.drawable.widget_pill_indigo;
@@ -221,7 +266,7 @@ public class LiveVoiceOverlayActivity extends AppCompatActivity implements SpexL
             badgeText = "LIVE";
             badgeBg = R.drawable.widget_pill_emerald;
             badgeColor = ContextCompat.getColor(this, R.color.widget_emerald);
-            headline = "Listening — ask or run actions";
+            headline = "Listening — speak naturally";
         } else if ("error".equals(state.status)) {
             badgeText = "NOTICE";
             badgeBg = R.drawable.widget_pill_rose;
@@ -264,6 +309,12 @@ public class LiveVoiceOverlayActivity extends AppCompatActivity implements SpexL
             actionBanner.setTextColor(
                 ContextCompat.getColor(this, state.lastActionOk ? R.color.widget_emerald : R.color.widget_rose)
             );
+            if (state.lastActionOk && !state.lastActionSummary.equals(lastCelebratedAction)) {
+                lastCelebratedAction = state.lastActionSummary;
+                if (spexStage != null) {
+                    spexStage.triggerCelebrationJump(2200L);
+                }
+            }
         } else {
             actionBanner.setVisibility(View.GONE);
         }
