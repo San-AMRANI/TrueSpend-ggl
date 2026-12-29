@@ -29,8 +29,14 @@ import {
   buildLiveVoiceSystemInstruction,
 } from './LiveVoiceGateway.js';
 import { buildWavBytesFromPcm16, LiveSseEvent } from '../../src/lib/liveVoiceHelpers.js';
+import {
+  LIVE_VOICE_FUNCTION_DECLARATIONS,
+  buildServerLiveFinancialContext,
+  executeLiveVoiceToolCall,
+} from './LiveVoiceActionTools.js';
 
 export interface LiveVoiceTurnInput {
+  userId?: string;
   audioBase64?: string;
   audioMimeType?: string;
   text?: string;
@@ -38,6 +44,8 @@ export interface LiveVoiceTurnInput {
   contextData?: unknown;
   focusScopes?: string[];
   history?: Array<{ role: 'user' | 'assistant'; text: string }>;
+  enableActions?: boolean;
+  hydrateServerContext?: boolean;
   signal?: AbortSignal;
 }
 
@@ -76,6 +84,8 @@ function buildConversationTailInstruction(
 
 async function tryGeminiLiveBurstTurn(
   params: {
+    userId?: string;
+    enableActions?: boolean;
     pcmBuffer?: Buffer;
     textPrompt?: string;
     voiceName: LiveVoiceName;
@@ -135,6 +145,8 @@ async function tryGeminiLiveBurstTurn(
       finish(emittedAnyOutput);
     }, MAX_TURN_DURATION_MS);
 
+    const actionsEnabled = Boolean(params.userId) && params.enableActions !== false;
+
     liveAi.live
       .connect({
         model: params.liveModel || MODEL_LIVE,
@@ -149,12 +161,52 @@ async function tryGeminiLiveBurstTurn(
           },
           inputAudioTranscription: {},
           outputAudioTranscription: {},
+          ...(actionsEnabled
+            ? { tools: [{ functionDeclarations: LIVE_VOICE_FUNCTION_DECLARATIONS }] }
+            : {}),
           systemInstruction: params.systemInstruction,
         },
         callbacks: {
           onmessage: (message: LiveServerMessage) => {
             if (settled) return;
             resetInactivityTimer();
+
+            const functionCalls = message.toolCall?.functionCalls;
+            if (functionCalls && functionCalls.length > 0 && params.userId) {
+              const userId = params.userId;
+              void (async () => {
+                const responses = [];
+                for (const call of functionCalls) {
+                  resetInactivityTimer();
+                  const outcome = await executeLiveVoiceToolCall(userId, {
+                    name: call.name,
+                    args: (call.args || {}) as Record<string, unknown>,
+                  });
+                  emittedAnyOutput = true;
+                  onEvent({
+                    type: 'action_executed',
+                    actionType: outcome.actionType,
+                    summary: outcome.summary,
+                    ok: outcome.ok,
+                    error: outcome.error,
+                  });
+                  responses.push({
+                    id: call.id,
+                    name: call.name,
+                    response: outcome,
+                  });
+                }
+                if (!settled && activeSession) {
+                  resetInactivityTimer();
+                  try {
+                    activeSession.sendToolResponse({ functionResponses: responses });
+                  } catch (e: any) {
+                    console.warn('[LiveVoiceHttp] sendToolResponse error:', e?.message);
+                  }
+                }
+              })();
+            }
+
             const content = message.serverContent;
             if (!content) return;
 
@@ -534,7 +586,25 @@ export async function streamLiveVoiceTurn(
   }
 
   const voiceName = normalizeVoiceName(input.voiceName);
-  const baseInstruction = buildLiveVoiceSystemInstruction(input.contextData, input.focusScopes);
+  let resolvedContextData = input.contextData;
+  const shouldHydrate =
+    Boolean(input.userId) &&
+    (input.hydrateServerContext === true ||
+      !resolvedContextData ||
+      (typeof resolvedContextData === 'string' && !resolvedContextData.trim()));
+
+  if (shouldHydrate && input.userId) {
+    try {
+      const serverSnapshot = await buildServerLiveFinancialContext(input.userId);
+      if (serverSnapshot) {
+        resolvedContextData = serverSnapshot;
+      }
+    } catch (err: any) {
+      console.warn('[LiveVoiceHttp] Server context hydration fallback:', err?.message);
+    }
+  }
+
+  const baseInstruction = buildLiveVoiceSystemInstruction(resolvedContextData, input.focusScopes);
   const systemInstruction = buildConversationTailInstruction(baseInstruction, input.history);
 
   let pcmBuffer: Buffer | undefined;
@@ -554,11 +624,13 @@ export async function streamLiveVoiceTurn(
 
   onEvent({ type: 'ready', transport: 'sse', model: MODEL_LIVE, voiceName });
 
-  // 1. Primary: low-latency Gemini 4 Live burst session over SSE (when GEMINI_API_KEY is available)
+  // 1. Primary: low-latency Gemini 4 Live burst session over SSE (with real action tools)
   let liveOk = false;
   if (isGeminiConfigured()) {
     liveOk = await tryGeminiLiveBurstTurn(
       {
+        userId: input.userId,
+        enableActions: input.enableActions !== false,
         pcmBuffer,
         textPrompt,
         voiceName,

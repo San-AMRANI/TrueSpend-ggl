@@ -1265,6 +1265,16 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
   const [showLiveVoiceModal, setShowLiveVoiceModal] = useState(false);
 
   useEffect(() => {
+    const openFromWidget = () => setShowLiveVoiceModal(true);
+    if ((window as any).__truespendPendingOpenLiveCall) {
+      delete (window as any).__truespendPendingOpenLiveCall;
+      setShowLiveVoiceModal(true);
+    }
+    window.addEventListener('truespend:openLiveCall', openFromWidget);
+    return () => window.removeEventListener('truespend:openLiveCall', openFromWidget);
+  }, []);
+
+  useEffect(() => {
     if (voiceSettings.engine === 'mesm-tts') {
       const timer = window.setTimeout(() => {
         void mesmTts.warmUp(voiceSettings.voiceId);
@@ -1289,7 +1299,7 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
           next.push({
             role: 'assistant',
             content: assistantTranscript.trim(),
-            modelUsed: 'gemini-3.8-live',
+            modelUsed: 'gemini-4-live',
             timestamp: now,
           });
         }
@@ -4324,6 +4334,11 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
         aiContext={aiContext}
         focusScopes={focusScopes}
         onTurnCommitted={handleLiveTurnCommitted}
+        onActionExecuted={(_summary, ok) => {
+          if (ok) {
+            onDataChange?.();
+          }
+        }}
       />
 
       {/* ─── Gemini Quotas & Model Routing Modal ──────────────────────── */}

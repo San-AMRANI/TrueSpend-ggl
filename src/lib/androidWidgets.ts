@@ -5,6 +5,7 @@ import { getFinancialMonthRef } from './financialMonth';
 import type { CategoryBudget, KPI, Payroll, Transaction } from '../types';
 
 export type AndroidWidgetType =
+  | 'spex_live'
   | 'daily_pulse'
   | 'wealth_cashflow'
   | 'spend_insights'
@@ -18,6 +19,7 @@ export type AndroidWidgetAction =
   | 'open_investments'
   | 'open_settings'
   | 'open_chat'
+  | 'open_live_call'
   | 'open_quick_log'
   | 'quick_expense'
   | 'quick_income';
@@ -80,6 +82,14 @@ export interface AndroidWidgetDefinition {
 }
 
 export const ANDROID_WIDGET_DEFINITIONS: AndroidWidgetDefinition[] = [
+  {
+    id: 'spex_live',
+    title: 'Spex Live Voice & Actions',
+    sizeLabel: '2×2 · 4×1 Resizable',
+    description:
+      'Launch a floating Gemini Live voice call directly over your home screen without opening the full app—ask about finances or log expenses, budgets, debts, and goals hands-free.',
+    insights: ['Floating Call Overlay', 'Gemini Live Voice', 'Voice Actions', 'Background Call'],
+  },
   {
     id: 'daily_pulse',
     title: 'Daily Safe-to-Spend & Pulse',
@@ -292,6 +302,11 @@ export function dispatchWidgetAction(action: string | null | undefined): void {
       break;
     case 'open_chat':
       window.dispatchEvent(new CustomEvent('truespend:setTab', { detail: 'chat' }));
+      break;
+    case 'open_live_call':
+      (window as any).__truespendPendingOpenLiveCall = true;
+      window.dispatchEvent(new CustomEvent('truespend:setTab', { detail: 'chat' }));
+      window.dispatchEvent(new CustomEvent('truespend:openLiveCall'));
       break;
     case 'open_quick_log':
       window.dispatchEvent(new CustomEvent('truespend:openCommandPalette'));
