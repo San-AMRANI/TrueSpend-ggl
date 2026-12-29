@@ -16,7 +16,6 @@ import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.AudioTrack;
 import android.media.MediaRecorder;
-import android.media.audiofx.AcousticEchoCanceler;
 import android.media.audiofx.NoiseSuppressor;
 import android.os.Build;
 import android.os.Handler;
@@ -62,6 +61,7 @@ public class SpexLiveCallService extends Service {
     public static final String ACTION_START = "com.truespend.app.live.ACTION_START";
     public static final String ACTION_STOP = "com.truespend.app.live.ACTION_STOP";
     public static final String ACTION_TOGGLE_MUTE = "com.truespend.app.live.ACTION_TOGGLE_MUTE";
+    public static final String ACTION_TOGGLE_MANUAL_RECORD = "com.truespend.app.live.ACTION_TOGGLE_MANUAL_RECORD";
     public static final String ACTION_INTERRUPT = "com.truespend.app.live.ACTION_INTERRUPT";
     public static final String ACTION_SEND_TEXT = "com.truespend.app.live.ACTION_SEND_TEXT";
     public static final String ACTION_CYCLE_VOICE = "com.truespend.app.live.ACTION_CYCLE_VOICE";
@@ -76,10 +76,11 @@ public class SpexLiveCallService extends Service {
 
     private static final int INPUT_SAMPLE_RATE = 16000;
     private static final int OUTPUT_SAMPLE_RATE = 24000;
-    private static final double VAD_RMS_THRESHOLD = 0.024;
-    private static final long VAD_SILENCE_MS = 950L;
-    private static final long VAD_MAX_UTTERANCE_MS = 16_000L;
-    private static final int VAD_PRE_ROLL_FRAMES = 5;
+    private static final double VAD_MIN_START_RMS = 0.009;
+    private static final double VAD_MIN_KEEP_RMS = 0.006;
+    private static final long VAD_SILENCE_MS = 850L;
+    private static final long VAD_MAX_UTTERANCE_MS = 18_000L;
+    private static final int VAD_PRE_ROLL_FRAMES = 8;
 
     public static final String[] VOICES = new String[] {
         "Zephyr", "Kore", "Puck", "Fenrir", "Charon", "Aoede", "Orus"
@@ -87,8 +88,9 @@ public class SpexLiveCallService extends Service {
 
     public static final class LiveCallState {
         public final boolean active;
-        public final String status; // idle, listening, thinking, speaking, muted, error
+        public final String status; // idle, listening, hearing, thinking, speaking, muted, error
         public final boolean muted;
+        public final boolean manualRecording;
         public final String voiceName;
         public final String userCaption;
         public final String assistantCaption;
@@ -100,6 +102,7 @@ public class SpexLiveCallService extends Service {
             boolean active,
             String status,
             boolean muted,
+            boolean manualRecording,
             String voiceName,
             String userCaption,
             String assistantCaption,
@@ -110,6 +113,7 @@ public class SpexLiveCallService extends Service {
             this.active = active;
             this.status = status;
             this.muted = muted;
+            this.manualRecording = manualRecording;
             this.voiceName = voiceName;
             this.userCaption = userCaption;
             this.assistantCaption = assistantCaption;
@@ -121,10 +125,11 @@ public class SpexLiveCallService extends Service {
 
     public interface StateListener {
         void onStateChanged(LiveCallState state);
+        void onMicLevelChanged(int levelPercent);
     }
 
     private static volatile LiveCallState currentState = new LiveCallState(
-        false, "idle", false, "Zephyr", "", "", "", true, ""
+        false, "idle", false, false, "Zephyr", "", "", "", true, ""
     );
     private static volatile StateListener listener;
     private static final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -150,6 +155,8 @@ public class SpexLiveCallService extends Service {
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean muted = new AtomicBoolean(false);
+    private final AtomicBoolean manualCapturing = new AtomicBoolean(false);
+    private final AtomicBoolean manualFinishRequested = new AtomicBoolean(false);
     private final AtomicBoolean turnBusy = new AtomicBoolean(false);
     private final AtomicBoolean playingAudio = new AtomicBoolean(false);
     private volatile long lastPlaybackEndedAtMs = 0L;
@@ -157,7 +164,6 @@ public class SpexLiveCallService extends Service {
     private final Object trackLock = new Object();
     private AudioTrack audioTrack;
     private AudioRecord audioRecord;
-    private AcousticEchoCanceler echoCanceler;
     private NoiseSuppressor noiseSuppressor;
     private Thread micThread;
 
@@ -203,10 +209,37 @@ public class SpexLiveCallService extends Service {
         if (ACTION_TOGGLE_MUTE.equals(action)) {
             boolean nextMuted = !muted.get();
             muted.set(nextMuted);
+            if (nextMuted) {
+                manualCapturing.set(false);
+                manualFinishRequested.set(false);
+            }
             if (!turnBusy.get() && !playingAudio.get()) {
                 statusLabel = nextMuted ? "muted" : "listening";
             }
             publishStateAndNotification();
+            return START_STICKY;
+        }
+        if (ACTION_TOGGLE_MANUAL_RECORD.equals(action)) {
+            if (!running.get()) {
+                if (!startForegroundAndMic()) {
+                    return START_NOT_STICKY;
+                }
+            }
+            if (turnBusy.get() || playingAudio.get()) {
+                interruptActiveTurn();
+            }
+            if (muted.get()) {
+                muted.set(false);
+            }
+            if (manualCapturing.get() || "hearing".equals(statusLabel)) {
+                manualFinishRequested.set(true);
+            } else {
+                manualFinishRequested.set(false);
+                manualCapturing.set(true);
+                errorMessage = "";
+                statusLabel = "hearing";
+                publishStateAndNotification();
+            }
             return START_STICKY;
         }
         if (ACTION_INTERRUPT.equals(action)) {
@@ -290,12 +323,15 @@ public class SpexLiveCallService extends Service {
 
     private void stopLiveSession() {
         running.set(false);
+        manualCapturing.set(false);
+        manualFinishRequested.set(false);
         cancelActiveHttpCall();
         stopAndReleaseAudioTrack();
         stopAndReleaseAudioRecord();
         turnBusy.set(false);
         playingAudio.set(false);
         statusLabel = "idle";
+        publishMicLevel(0);
         publishState(false);
         try {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE);
@@ -303,6 +339,8 @@ public class SpexLiveCallService extends Service {
     }
 
     private void interruptActiveTurn() {
+        manualCapturing.set(false);
+        manualFinishRequested.set(false);
         cancelActiveHttpCall();
         flushAudioTrack();
         playingAudio.set(false);
@@ -325,6 +363,67 @@ public class SpexLiveCallService extends Service {
         publishStateAndNotification();
     }
 
+    private AudioRecord createBestAudioRecord(int bufferSize) throws SecurityException {
+        int[] sources = new int[] {
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC
+        };
+        for (int source : sources) {
+            AudioRecord candidate = null;
+            try {
+                candidate = new AudioRecord(
+                    source,
+                    INPUT_SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufferSize
+                );
+                if (candidate.getState() == AudioRecord.STATE_INITIALIZED) {
+                    return candidate;
+                }
+                candidate.release();
+            } catch (SecurityException se) {
+                if (candidate != null) {
+                    try { candidate.release(); } catch (Exception ignored) {}
+                }
+                throw se;
+            } catch (Exception ignored) {
+                if (candidate != null) {
+                    try { candidate.release(); } catch (Exception ignored2) {}
+                }
+            }
+        }
+        return null;
+    }
+
+    private static byte[] normalizePcm16(byte[] pcmBytes) {
+        if (pcmBytes == null || pcmBytes.length < 2) return pcmBytes;
+        int sampleCount = pcmBytes.length / 2;
+        int maxAbs = 0;
+        for (int i = 0; i < sampleCount; i++) {
+            int lo = pcmBytes[i * 2] & 0xFF;
+            int hi = pcmBytes[i * 2 + 1];
+            short s = (short) ((hi << 8) | lo);
+            int abs = Math.abs((int) s);
+            if (abs > maxAbs) maxAbs = abs;
+        }
+        // Only gently boost quiet handheld recordings (target peak ~18000, max gain 3.5x)
+        if (maxAbs <= 120 || maxAbs >= 13000) return pcmBytes;
+        double gain = Math.min(3.5, 18000.0 / (double) maxAbs);
+        byte[] out = new byte[pcmBytes.length];
+        for (int i = 0; i < sampleCount; i++) {
+            int lo = pcmBytes[i * 2] & 0xFF;
+            int hi = pcmBytes[i * 2 + 1];
+            short s = (short) ((hi << 8) | lo);
+            int boosted = (int) Math.round(s * gain);
+            if (boosted > 32767) boosted = 32767;
+            if (boosted < -32768) boosted = -32768;
+            out[i * 2] = (byte) (boosted & 0xFF);
+            out[i * 2 + 1] = (byte) ((boosted >> 8) & 0xFF);
+        }
+        return out;
+    }
+
     private void startMicCaptureLoop() {
         stopAndReleaseAudioRecord();
         micThread = new Thread(() -> {
@@ -336,13 +435,7 @@ public class SpexLiveCallService extends Service {
             int bufferSize = Math.max(minBuf * 2, 6400);
             AudioRecord record;
             try {
-                record = new AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                    INPUT_SAMPLE_RATE,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    bufferSize
-                );
+                record = createBestAudioRecord(bufferSize);
             } catch (SecurityException se) {
                 errorMessage = "Microphone access denied.";
                 statusLabel = "error";
@@ -351,22 +444,17 @@ public class SpexLiveCallService extends Service {
                 return;
             }
 
-            if (record.getState() != AudioRecord.STATE_INITIALIZED) {
+            if (record == null || record.getState() != AudioRecord.STATE_INITIALIZED) {
                 errorMessage = "Could not initialize device microphone.";
                 statusLabel = "error";
                 running.set(false);
                 publishState(false);
-                try { record.release(); } catch (Exception ignored) {}
                 return;
             }
 
             audioRecord = record;
             try {
                 int sessionId = record.getAudioSessionId();
-                if (AcousticEchoCanceler.isAvailable()) {
-                    echoCanceler = AcousticEchoCanceler.create(sessionId);
-                    if (echoCanceler != null) echoCanceler.setEnabled(true);
-                }
                 if (NoiseSuppressor.isAvailable()) {
                     noiseSuppressor = NoiseSuppressor.create(sessionId);
                     if (noiseSuppressor != null) noiseSuppressor.setEnabled(true);
@@ -391,6 +479,8 @@ public class SpexLiveCallService extends Service {
             boolean vadActive = false;
             long speechStartMs = 0L;
             long lastVoiceMs = 0L;
+            double noiseFloor = 0.004;
+            long lastMeterPushMs = 0L;
 
             while (running.get()) {
                 int read = record.read(frameShorts, 0, frameShorts.length);
@@ -399,14 +489,21 @@ public class SpexLiveCallService extends Service {
                 boolean isAudioBusy =
                     turnBusy.get()
                     || playingAudio.get()
-                    || (System.currentTimeMillis() - lastPlaybackEndedAtMs) < 420L;
+                    || (System.currentTimeMillis() - lastPlaybackEndedAtMs) < 350L;
 
                 if (muted.get() || isAudioBusy) {
                     if (vadActive) {
                         vadActive = false;
                         speechBuffer.reset();
                     }
+                    manualCapturing.set(false);
+                    manualFinishRequested.set(false);
                     preRoll.clear();
+                    long nowMuted = System.currentTimeMillis();
+                    if ((nowMuted - lastMeterPushMs) >= 120L) {
+                        lastMeterPushMs = nowMuted;
+                        publishMicLevel(0);
+                    }
                     continue;
                 }
 
@@ -422,38 +519,66 @@ public class SpexLiveCallService extends Service {
                 double rms = Math.sqrt(sumSq / read);
                 long now = System.currentTimeMillis();
 
-                if (rms >= VAD_RMS_THRESHOLD) {
-                    if (!vadActive) {
-                        vadActive = true;
-                        speechStartMs = now;
-                        speechBuffer.reset();
-                        for (byte[] chunk : preRoll) {
-                            speechBuffer.write(chunk, 0, chunk.length);
-                        }
-                        preRoll.clear();
-                    }
-                    lastVoiceMs = now;
-                    speechBuffer.write(frameBytes, 0, frameBytes.length);
+                if ((now - lastMeterPushMs) >= 90L) {
+                    lastMeterPushMs = now;
+                    int meterPct = Math.min(100, (int) Math.round(Math.sqrt(rms) * 270.0));
+                    publishMicLevel(meterPct);
+                }
 
-                    if ((now - speechStartMs) >= VAD_MAX_UTTERANCE_MS) {
+                double startThreshold = Math.max(VAD_MIN_START_RMS, noiseFloor * 2.5);
+                double keepThreshold = Math.max(VAD_MIN_KEEP_RMS, noiseFloor * 1.8);
+                boolean isManual = manualCapturing.get();
+
+                if (isManual && !vadActive) {
+                    vadActive = true;
+                    speechStartMs = now;
+                    lastVoiceMs = now;
+                    speechBuffer.reset();
+                    for (byte[] chunk : preRoll) {
+                        speechBuffer.write(chunk, 0, chunk.length);
+                    }
+                    preRoll.clear();
+                }
+
+                if (vadActive) {
+                    speechBuffer.write(frameBytes, 0, frameBytes.length);
+                    if (rms >= keepThreshold) {
+                        lastVoiceMs = now;
+                    }
+
+                    boolean forceSend = manualFinishRequested.getAndSet(false);
+                    boolean hitMaxLen = (now - speechStartMs) >= VAD_MAX_UTTERANCE_MS;
+                    boolean hitAutoSilence = !isManual && (now - lastVoiceMs) >= VAD_SILENCE_MS;
+
+                    if (forceSend || hitMaxLen || hitAutoSilence) {
                         byte[] pcm = speechBuffer.toByteArray();
                         vadActive = false;
+                        manualCapturing.set(false);
                         speechBuffer.reset();
-                        if (pcm.length > 3200) {
-                            dispatchAudioTurn(pcm);
+                        if (pcm.length >= 2400) {
+                            dispatchAudioTurn(normalizePcm16(pcm));
+                        } else {
+                            statusLabel = muted.get() ? "muted" : "listening";
+                            publishStateAndNotification();
                         }
                     }
-                } else if (vadActive) {
+                } else if (rms >= startThreshold) {
+                    vadActive = true;
+                    speechStartMs = now;
+                    lastVoiceMs = now;
+                    speechBuffer.reset();
+                    for (byte[] chunk : preRoll) {
+                        speechBuffer.write(chunk, 0, chunk.length);
+                    }
+                    preRoll.clear();
                     speechBuffer.write(frameBytes, 0, frameBytes.length);
-                    if ((now - lastVoiceMs) >= VAD_SILENCE_MS) {
-                        byte[] pcm = speechBuffer.toByteArray();
-                        vadActive = false;
-                        speechBuffer.reset();
-                        if (pcm.length > 3200) {
-                            dispatchAudioTurn(pcm);
-                        }
+                    if (!"hearing".equals(statusLabel)) {
+                        statusLabel = "hearing";
+                        publishStateAndNotification();
                     }
                 } else {
+                    // Adapt ambient noise floor gently during silence
+                    noiseFloor = Math.max(0.0015, Math.min(0.015, noiseFloor * 0.94 + rms * 0.06));
                     preRoll.addLast(frameBytes);
                     while (preRoll.size() > VAD_PRE_ROLL_FRAMES) {
                         preRoll.removeFirst();
@@ -461,6 +586,7 @@ public class SpexLiveCallService extends Service {
                 }
             }
 
+            publishMicLevel(0);
             stopAndReleaseAudioRecord();
         }, "SpexLiveMicThread");
         micThread.start();
@@ -769,10 +895,6 @@ public class SpexLiveCallService extends Service {
     }
 
     private void stopAndReleaseAudioRecord() {
-        if (echoCanceler != null) {
-            try { echoCanceler.release(); } catch (Exception ignored) {}
-            echoCanceler = null;
-        }
         if (noiseSuppressor != null) {
             try { noiseSuppressor.release(); } catch (Exception ignored) {}
             noiseSuppressor = null;
@@ -813,6 +935,15 @@ public class SpexLiveCallService extends Service {
         acc.append(incoming);
     }
 
+    private void publishMicLevel(final int levelPercent) {
+        StateListener current = listener;
+        if (current == null) return;
+        mainHandler.post(() -> {
+            StateListener active = listener;
+            if (active != null) active.onMicLevelChanged(levelPercent);
+        });
+    }
+
     private void publishStateAndNotification() {
         publishState(running.get());
         if (running.get()) {
@@ -828,6 +959,7 @@ public class SpexLiveCallService extends Service {
             isActive,
             statusLabel,
             muted.get(),
+            manualCapturing.get(),
             voiceName,
             userCaption,
             assistantCaption,
@@ -846,6 +978,7 @@ public class SpexLiveCallService extends Service {
     private String getNotificationSubtitle() {
         if ("speaking".equals(statusLabel)) return "Spex is speaking (" + voiceName + ")";
         if ("thinking".equals(statusLabel)) return "Spex is thinking…";
+        if ("hearing".equals(statusLabel)) return "Hearing you…";
         if ("muted".equals(statusLabel)) return "Microphone muted · Tap to open";
         if ("error".equals(statusLabel) && !TextUtils.isEmpty(errorMessage)) return errorMessage;
         return "Listening — speak or run actions (" + voiceName + ")";
@@ -869,7 +1002,7 @@ public class SpexLiveCallService extends Service {
 
     private Notification buildNotification(String subtitle) {
         Intent openIntent = new Intent(this, LiveVoiceOverlayActivity.class);
-        openIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        openIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION);
         PendingIntent openPi = PendingIntent.getActivity(
             this,
             5101,
