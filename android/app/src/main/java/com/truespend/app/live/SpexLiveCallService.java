@@ -91,6 +91,7 @@ public class SpexLiveCallService extends Service {
         public final String status; // idle, listening, hearing, thinking, speaking, muted, error
         public final boolean muted;
         public final boolean manualRecording;
+        public final long callStartedAtMs;
         public final String voiceName;
         public final String userCaption;
         public final String assistantCaption;
@@ -103,6 +104,7 @@ public class SpexLiveCallService extends Service {
             String status,
             boolean muted,
             boolean manualRecording,
+            long callStartedAtMs,
             String voiceName,
             String userCaption,
             String assistantCaption,
@@ -114,6 +116,7 @@ public class SpexLiveCallService extends Service {
             this.status = status;
             this.muted = muted;
             this.manualRecording = manualRecording;
+            this.callStartedAtMs = callStartedAtMs;
             this.voiceName = voiceName;
             this.userCaption = userCaption;
             this.assistantCaption = assistantCaption;
@@ -129,7 +132,7 @@ public class SpexLiveCallService extends Service {
     }
 
     private static volatile LiveCallState currentState = new LiveCallState(
-        false, "idle", false, false, "Zephyr", "", "", "", true, ""
+        false, "idle", false, false, 0L, "Zephyr", "", "", "", true, ""
     );
     private static volatile StateListener listener;
     private static final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -172,6 +175,7 @@ public class SpexLiveCallService extends Service {
     private volatile Call activeHttpCall;
 
     private final List<JSONObject> turnHistory = new ArrayList<>();
+    private volatile long callStartedAtMs = 0L;
     private volatile String voiceName = "Zephyr";
     private volatile String userCaption = "";
     private volatile String assistantCaption = "";
@@ -313,6 +317,7 @@ public class SpexLiveCallService extends Service {
         lastActionSummary = "";
         userCaption = "";
         assistantCaption = "";
+        callStartedAtMs = System.currentTimeMillis();
         muted.set(false);
         running.set(true);
         statusLabel = "listening";
@@ -323,6 +328,7 @@ public class SpexLiveCallService extends Service {
 
     private void stopLiveSession() {
         running.set(false);
+        callStartedAtMs = 0L;
         manualCapturing.set(false);
         manualFinishRequested.set(false);
         cancelActiveHttpCall();
@@ -960,6 +966,7 @@ public class SpexLiveCallService extends Service {
             statusLabel,
             muted.get(),
             manualCapturing.get(),
+            isActive ? callStartedAtMs : 0L,
             voiceName,
             userCaption,
             assistantCaption,

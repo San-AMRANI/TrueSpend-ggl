@@ -12,10 +12,12 @@ import android.widget.RemoteViews;
 
 import androidx.core.content.ContextCompat;
 
+import android.graphics.Bitmap;
 import com.truespend.app.MainActivity;
 import com.truespend.app.R;
 import com.truespend.app.live.LiveVoiceOverlayActivity;
 import com.truespend.app.live.SpexLiveCallService;
+import com.truespend.app.live.SpexSpriteLoader;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -506,27 +508,47 @@ public final class WidgetUpdater {
                 String badgeText = "LIVE";
                 int badgeBg = R.drawable.widget_pill_emerald;
                 int badgeColor = ContextCompat.getColor(context, R.color.widget_emerald);
+                int poseRow = SpexSpriteLoader.ROW_IDLE;
+                int poseCol = 0;
 
                 if ("speaking".equals(liveState.status)) {
                     badgeText = "SPEAKING";
                     badgeBg = R.drawable.widget_pill_indigo;
                     badgeColor = ContextCompat.getColor(context, R.color.widget_indigo);
+                    poseRow = SpexSpriteLoader.ROW_WAVING;
+                    poseCol = 1;
                 } else if ("thinking".equals(liveState.status)) {
                     badgeText = "THINKING";
                     badgeBg = R.drawable.widget_pill_amber;
                     badgeColor = ContextCompat.getColor(context, R.color.widget_amber);
+                    poseRow = SpexSpriteLoader.ROW_RUNNING;
+                    poseCol = 2;
                 } else if ("hearing".equals(liveState.status) || liveState.manualRecording) {
                     badgeText = "HEARING";
                     badgeBg = R.drawable.widget_pill_emerald;
                     badgeColor = ContextCompat.getColor(context, R.color.widget_emerald);
+                    poseRow = SpexSpriteLoader.ROW_WAITING;
+                    poseCol = 2;
                 } else if ("muted".equals(liveState.status) || liveState.muted) {
                     badgeText = "MUTED";
                     badgeBg = R.drawable.widget_pill_amber;
                     badgeColor = ContextCompat.getColor(context, R.color.widget_amber);
+                    poseRow = SpexSpriteLoader.ROW_IDLE;
+                    poseCol = 0;
                 } else if ("error".equals(liveState.status)) {
                     badgeText = "NOTICE";
                     badgeBg = R.drawable.widget_pill_rose;
                     badgeColor = ContextCompat.getColor(context, R.color.widget_rose);
+                    poseRow = SpexSpriteLoader.ROW_FAILED;
+                    poseCol = 2;
+                } else if (!TextUtils.isEmpty(liveState.lastActionSummary) && liveState.lastActionOk) {
+                    poseRow = SpexSpriteLoader.ROW_JUMPING;
+                    poseCol = 2;
+                }
+
+                Bitmap activePose = SpexSpriteLoader.cropWidgetPose(context, poseRow, poseCol, 128);
+                if (activePose != null) {
+                    views.setImageViewBitmap(R.id.sl_pet_avatar_active, activePose);
                 }
 
                 views.setTextViewText(R.id.sl_status_pill, badgeText);
@@ -546,6 +568,7 @@ public final class WidgetUpdater {
                 views.setViewVisibility(R.id.sl_idle_container, View.VISIBLE);
                 views.setViewVisibility(R.id.sl_active_container, View.GONE);
 
+                views.setImageViewResource(R.id.sl_pet_avatar, R.drawable.spex_pet_still);
                 views.setTextViewText(R.id.sl_status_pill, "READY");
                 views.setInt(R.id.sl_status_pill, "setBackgroundResource", R.drawable.widget_pill_indigo);
                 views.setTextColor(R.id.sl_status_pill, ContextCompat.getColor(context, R.color.widget_indigo));
