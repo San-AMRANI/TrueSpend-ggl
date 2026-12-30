@@ -371,6 +371,8 @@ export const ThemeStudioCard: React.FC = () => {
                       <div className="flex items-center gap-1.5 min-w-0">
                         <SpexAvatar
                           themeId={preset.id}
+                          useSprite
+                          state={isSelected ? 'waving' : 'idle'}
                           className="h-7 w-7 shrink-0 group-hover:scale-110 transition-transform"
                         />
                         <div className="space-y-1">

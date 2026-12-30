@@ -102,16 +102,14 @@ public class SpexLiveStageView extends View {
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
-        if (spriteSheet == null || spriteSheet.isRecycled()) {
-            final Context appContext = getContext().getApplicationContext();
-            LOADER_EXEC.execute(() -> {
-                Bitmap loaded = SpexSpriteLoader.getSpritesheet(appContext);
-                if (loaded != null && !loaded.isRecycled()) {
-                    spriteSheet = loaded;
-                    postInvalidate();
-                }
-            });
-        }
+        final Context appContext = getContext().getApplicationContext();
+        LOADER_EXEC.execute(() -> {
+            Bitmap loaded = SpexSpriteLoader.getSpritesheet(appContext);
+            if (loaded != null && !loaded.isRecycled()) {
+                spriteSheet = loaded;
+                postInvalidate();
+            }
+        });
         animating = true;
         removeCallbacks(frameTicker);
         postOnAnimation(frameTicker);

@@ -104,6 +104,28 @@ async function importAssetByKey(key: SpexEditionAssetKey): Promise<string> {
   }
 }
 
+export const SPEX_SPRITESHEET_BY_EDITION: Record<SpexEditionAssetKey, string> = {
+  vintage: '/assets/aistudio/SPEX-spritesheet-v2_e340fd32.webp',
+  light: '/assets/spex/spex-spritesheet-light.webp',
+  kyoto: '/assets/spex/spex-spritesheet-kyoto.webp',
+  dark: '/assets/spex/spex-spritesheet-dark.webp',
+  terminal: '/assets/spex/spex-spritesheet-terminal.webp',
+  tokyo: '/assets/spex/spex-spritesheet-tokyo.webp',
+};
+
+const SPEX_VINTAGE_PNG_FALLBACK = '/assets/aistudio/SPEX-spritesheet-v2_cbf6b027.png';
+
+export function getSpexSpritesheetUrl(
+  themeId?: ThemeId | ResolvedThemeId,
+  supportsWebp = true
+): string {
+  const { assetKey } = getSpexThemeEditionMeta(themeId);
+  if (!supportsWebp && assetKey === 'vintage') {
+    return SPEX_VINTAGE_PNG_FALLBACK;
+  }
+  return SPEX_SPRITESHEET_BY_EDITION[assetKey] || SPEX_SPRITESHEET_BY_EDITION.vintage;
+}
+
 export function getCachedSpexAvatarSrc(themeId?: ThemeId | ResolvedThemeId): string | null {
   const { assetKey } = getSpexThemeEditionMeta(themeId);
   return ASSET_CACHE.get(assetKey) || null;

@@ -126,6 +126,7 @@ export const ANDROID_WIDGET_DEFINITIONS: AndroidWidgetDefinition[] = [
 
 interface WidgetBridgePlugin {
   updateSnapshot(options: { snapshot: WidgetSnapshotPayload }): Promise<void>;
+  setSpexEdition(options: { editionKey: string }): Promise<void>;
   clearSnapshot(): Promise<void>;
   refreshWidgets(): Promise<{ queued: boolean }>;
   getWidgetStatus(): Promise<AndroidWidgetStatus>;
@@ -249,6 +250,15 @@ export async function syncAndroidWidgetsSnapshot(params: {
   if (!isNativePlatform()) return;
   const snapshot = buildWidgetSnapshotFromDashboard(params);
   await WidgetBridge.updateSnapshot({ snapshot });
+}
+
+export async function syncAndroidSpexEdition(editionKey: string): Promise<void> {
+  if (!isNativePlatform()) return;
+  try {
+    await WidgetBridge.setSpexEdition({ editionKey });
+  } catch {
+    // Ignore on older native shells without setSpexEdition
+  }
 }
 
 export async function clearAndroidWidgetsSnapshot(): Promise<void> {

@@ -1,5 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   getRequiredSlicesForTab,
   mergeTransactionsSlice,
@@ -15,6 +17,11 @@ import {
   computeSpriteFrameCoords,
   resolveSpritesheetUrl,
 } from '../src/components/common/SpexSprite.js';
+import {
+  SPEX_SPRITESHEET_BY_EDITION,
+  getSpexThemeEditionMeta,
+} from '../src/components/common/spexAvatarAssets.js';
+import { THEME_PRESETS } from '../src/context/ThemeContext.js';
 import {
   computeDailyDisciplineStreak,
   computeMacroBenchmark,
@@ -194,6 +201,36 @@ describe('SPEX Sprite Coordinate & Format Selection', () => {
   it('selects single WebP vs PNG spritesheet URL instead of dual-loading both', () => {
     assert.equal(resolveSpritesheetUrl(true), SPEX_SPRITESHEET_WEBP);
     assert.equal(resolveSpritesheetUrl(false), SPEX_SPRITESHEET_PNG);
+  });
+
+  it('ships animated 8x11 WebP spritesheets for all 6 theme editions and maps all 12 themes cleanly', () => {
+    const editionKeys = Object.keys(SPEX_SPRITESHEET_BY_EDITION) as Array<keyof typeof SPEX_SPRITESHEET_BY_EDITION>;
+    assert.equal(editionKeys.length, 6);
+
+    for (const key of editionKeys) {
+      const publicUrl = SPEX_SPRITESHEET_BY_EDITION[key];
+      const diskPath = path.resolve(process.cwd(), 'public', publicUrl.replace(/^\//, ''));
+      assert.equal(fs.existsSync(diskPath), true, `Missing animated spritesheet for ${key}: ${diskPath}`);
+      const stat = fs.statSync(diskPath);
+      assert.ok(stat.size > 100_000, `Spritesheet for ${key} looks unexpectedly small (${stat.size} bytes)`);
+    }
+
+    for (const preset of THEME_PRESETS) {
+      const meta = getSpexThemeEditionMeta(preset.id);
+      const resolved = resolveSpritesheetUrl(true, preset.id);
+      assert.equal(resolved, SPEX_SPRITESHEET_BY_EDITION[meta.assetKey]);
+    }
+
+    const androidLoader = fs.readFileSync(
+      path.resolve(process.cwd(), 'android/app/src/main/java/com/truespend/app/live/SpexSpriteLoader.java'),
+      'utf8',
+    );
+    for (const key of ['light', 'kyoto', 'dark', 'terminal', 'tokyo']) {
+      assert.ok(
+        androidLoader.includes(`spex-spritesheet-${key}.webp`),
+        `Android SpexSpriteLoader.java must reference spex-spritesheet-${key}.webp`,
+      );
+    }
   });
 
   it('computes 8x11 grid background-position percentages cleanly for animation and look sectors', () => {

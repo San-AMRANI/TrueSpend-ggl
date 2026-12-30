@@ -31,20 +31,36 @@ public final class SpexSpriteLoader {
     public static final int ROW_WAITING = 6;    // 6 frames @ 7 fps (hearing user)
     public static final int ROW_RUNNING = 7;    // 6 frames @ 8 fps (thinking / processing)
 
-    private static final String[] SPRITESHEET_ASSET_PATHS = new String[] {
+    private static final String[] VINTAGE_FALLBACK_PATHS = new String[] {
         "public/assets/aistudio/SPEX-spritesheet-v2_e340fd32.webp",
         "public/assets/aistudio/SPEX-spritesheet-v2_cbf6b027.png"
     };
 
     private static SoftReference<Bitmap> cachedSheet;
+    private static String cachedEditionKey;
     private static SoftReference<Bitmap> cachedStill;
 
     private SpexSpriteLoader() {}
 
+    public static synchronized void invalidateCache() {
+        cachedSheet = null;
+        cachedEditionKey = null;
+    }
+
+    public static String resolveAssetPathForEdition(@Nullable String editionKey) {
+        if ("light".equals(editionKey)) return "public/assets/spex/spex-spritesheet-light.webp";
+        if ("kyoto".equals(editionKey)) return "public/assets/spex/spex-spritesheet-kyoto.webp";
+        if ("dark".equals(editionKey)) return "public/assets/spex/spex-spritesheet-dark.webp";
+        if ("terminal".equals(editionKey)) return "public/assets/spex/spex-spritesheet-terminal.webp";
+        if ("tokyo".equals(editionKey)) return "public/assets/spex/spex-spritesheet-tokyo.webp";
+        return VINTAGE_FALLBACK_PATHS[0];
+    }
+
     @Nullable
     public static synchronized Bitmap getSpritesheet(Context context) {
+        String activeEdition = com.truespend.app.widget.WidgetSnapshotStore.loadSpexEdition(context);
         Bitmap existing = cachedSheet != null ? cachedSheet.get() : null;
-        if (existing != null && !existing.isRecycled()) {
+        if (existing != null && !existing.isRecycled() && activeEdition.equals(cachedEditionKey)) {
             return existing;
         }
         Context app = context.getApplicationContext();
@@ -52,11 +68,19 @@ public final class SpexSpriteLoader {
         opts.inScaled = false;
         opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
 
-        for (String assetPath : SPRITESHEET_ASSET_PATHS) {
+        String primaryPath = resolveAssetPathForEdition(activeEdition);
+        String[] candidates = new String[] {
+            primaryPath,
+            VINTAGE_FALLBACK_PATHS[0],
+            VINTAGE_FALLBACK_PATHS[1]
+        };
+
+        for (String assetPath : candidates) {
             try (InputStream is = app.getAssets().open(assetPath)) {
                 Bitmap decoded = BitmapFactory.decodeStream(is, null, opts);
                 if (decoded != null && decoded.getWidth() >= COLS && decoded.getHeight() >= ROWS) {
                     cachedSheet = new SoftReference<>(decoded);
+                    cachedEditionKey = activeEdition;
                     return decoded;
                 }
             } catch (Exception ignored) {}

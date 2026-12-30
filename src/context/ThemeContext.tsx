@@ -412,6 +412,17 @@ export function ThemeProvider({
     root.setAttribute('data-radius', radiusStyle);
     root.setAttribute('data-font', fontStyle);
     root.setAttribute('data-surface', surfaceStyle);
+
+    // 3. Sync matched Spex pet edition to Android native widgets & floating call overlay
+    void Promise.all([
+      import('../components/common/spexAvatarAssets'),
+      import('../lib/androidWidgets'),
+    ])
+      .then(([{ getSpexThemeEditionMeta }, { syncAndroidSpexEdition }]) => {
+        const { assetKey } = getSpexThemeEditionMeta(resolvedTheme);
+        return syncAndroidSpexEdition(assetKey);
+      })
+      .catch(() => {});
   }, [resolvedTheme, activePreset.mode, radiusStyle, fontStyle, surfaceStyle]);
 
   const setTheme = (nextTheme: ThemeId) => {
@@ -501,6 +512,8 @@ export function ThemeProvider({
     </ThemeProviderContext.Provider>
   );
 }
+
+export const useOptionalTheme = () => useContext(ThemeProviderContext);
 
 export const useTheme = () => {
   const context = useContext(ThemeProviderContext);

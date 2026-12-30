@@ -22,14 +22,34 @@ import java.util.Map;
 public final class WidgetSnapshotStore {
     private static final String PREFS_NAME = "truespend_widget_snapshot";
     private static final String KEY_SNAPSHOT_JSON = "snapshot_json";
+    private static final String KEY_SPEX_EDITION = "spex_edition";
 
     private WidgetSnapshotStore() {}
+
+    public static void saveSpexEdition(Context context, String editionKey) {
+        if (TextUtils.isEmpty(editionKey)) return;
+        String clean = editionKey.trim().toLowerCase(Locale.US);
+        SharedPreferences prefs = context.getApplicationContext()
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        prefs.edit().putString(KEY_SPEX_EDITION, clean).apply();
+    }
+
+    public static String loadSpexEdition(Context context) {
+        SharedPreferences prefs = context.getApplicationContext()
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        String val = prefs.getString(KEY_SPEX_EDITION, "vintage");
+        return TextUtils.isEmpty(val) ? "vintage" : val.trim().toLowerCase(Locale.US);
+    }
 
     public static void saveSnapshot(Context context, JSONObject snapshot) {
         if (snapshot == null) return;
         SharedPreferences prefs = context.getApplicationContext()
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
         prefs.edit().putString(KEY_SNAPSHOT_JSON, snapshot.toString()).apply();
+        String edition = snapshot.optString("spexEditionKey", "");
+        if (!TextUtils.isEmpty(edition)) {
+            saveSpexEdition(context, edition);
+        }
     }
 
     public static JSONObject loadSnapshot(Context context) {
