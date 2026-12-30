@@ -106,11 +106,11 @@ async function importAssetByKey(key: SpexEditionAssetKey): Promise<string> {
 
 export const SPEX_SPRITESHEET_BY_EDITION: Record<SpexEditionAssetKey, string> = {
   vintage: '/assets/aistudio/SPEX-spritesheet-v2_e340fd32.webp',
-  light: '/assets/spex/spex-spritesheet-light.webp',
-  kyoto: '/assets/spex/spex-spritesheet-kyoto.webp',
-  dark: '/assets/spex/spex-spritesheet-dark.webp',
-  terminal: '/assets/spex/spex-spritesheet-terminal.webp',
-  tokyo: '/assets/spex/spex-spritesheet-tokyo.webp',
+  light: '/assets/spex/spex-spritesheet-light.webp?v=2',
+  kyoto: '/assets/spex/spex-spritesheet-kyoto.webp?v=2',
+  dark: '/assets/spex/spex-spritesheet-dark.webp?v=2',
+  terminal: '/assets/spex/spex-spritesheet-terminal.webp?v=2',
+  tokyo: '/assets/spex/spex-spritesheet-tokyo.webp?v=2',
 };
 
 const SPEX_VINTAGE_PNG_FALLBACK = '/assets/aistudio/SPEX-spritesheet-v2_cbf6b027.png';

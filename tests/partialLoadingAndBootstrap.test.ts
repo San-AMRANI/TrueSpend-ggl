@@ -209,10 +209,11 @@ describe('SPEX Sprite Coordinate & Format Selection', () => {
 
     for (const key of editionKeys) {
       const publicUrl = SPEX_SPRITESHEET_BY_EDITION[key];
-      const diskPath = path.resolve(process.cwd(), 'public', publicUrl.replace(/^\//, ''));
+      const cleanPath = publicUrl.split('?')[0].replace(/^\//, '');
+      const diskPath = path.resolve(process.cwd(), 'public', cleanPath);
       assert.equal(fs.existsSync(diskPath), true, `Missing animated spritesheet for ${key}: ${diskPath}`);
       const stat = fs.statSync(diskPath);
-      assert.ok(stat.size > 100_000, `Spritesheet for ${key} looks unexpectedly small (${stat.size} bytes)`);
+      assert.ok(stat.size > 1_500_000, `Spritesheet for ${key} should be lossless ARGB (>1.5MB), got ${stat.size} bytes`);
     }
 
     for (const preset of THEME_PRESETS) {
