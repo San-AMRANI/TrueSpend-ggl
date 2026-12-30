@@ -5,10 +5,11 @@ import {
   buildWidgetSnapshotFromDashboard,
 } from '../src/lib/androidWidgets.js';
 
-test('ANDROID_WIDGET_DEFINITIONS exposes 4 unique home-screen widgets', () => {
-  assert.equal(ANDROID_WIDGET_DEFINITIONS.length, 4);
+test('ANDROID_WIDGET_DEFINITIONS exposes 5 unique home-screen widgets including spex_live', () => {
+  assert.equal(ANDROID_WIDGET_DEFINITIONS.length, 5);
   const ids = new Set(ANDROID_WIDGET_DEFINITIONS.map((w) => w.id));
-  assert.equal(ids.size, 4);
+  assert.equal(ids.size, 5);
+  assert.equal(ids.has('spex_live'), true);
 });
 
 test('buildWidgetSnapshotFromDashboard computes top category, top budgets, and recent activity accurately', () => {

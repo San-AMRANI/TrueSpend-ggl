@@ -1,4 +1,10 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
+import {
+  useOptionalTheme,
+  type ResolvedThemeId,
+  type ThemeId,
+} from '../../context/ThemeContext';
+import { getSpexSpritesheetUrl } from './spexAvatarAssets';
 
 export type SpexAnimationState =
   | 'idle'
@@ -248,12 +254,19 @@ function detectWebpSupport(): boolean {
   return true;
 }
 
-export function resolveSpritesheetUrl(supportsWebp: boolean): string {
+export function resolveSpritesheetUrl(
+  supportsWebp: boolean,
+  themeId?: ThemeId | ResolvedThemeId
+): string {
+  if (themeId) {
+    return getSpexSpritesheetUrl(themeId, supportsWebp);
+  }
   return supportsWebp ? SPEX_SPRITESHEET_WEBP : SPEX_SPRITESHEET_PNG;
 }
 
 export interface SpexSpriteProps {
   state?: SpexAnimationState;
+  themeId?: ThemeId | ResolvedThemeId;
   lookAtCursor?: boolean;
   forcedLookSector?: number | null;
   forcedFrame?: number | null;
@@ -268,6 +281,7 @@ export interface SpexSpriteProps {
 
 export const SpexSprite: React.FC<SpexSpriteProps> = ({
   state = 'idle',
+  themeId,
   lookAtCursor = false,
   forcedLookSector = null,
   forcedFrame = null,
@@ -279,6 +293,11 @@ export const SpexSprite: React.FC<SpexSpriteProps> = ({
   onSectorChange,
   onFrameChange,
 }) => {
+  const themeContext = useOptionalTheme();
+  const activeThemeId: ResolvedThemeId | undefined =
+    themeId && themeId !== 'system'
+      ? (themeId as ResolvedThemeId)
+      : themeContext?.resolvedTheme;
   const containerRef = useRef<HTMLSpanElement>(null);
   const spriteLayerRef = useRef<HTMLSpanElement>(null);
   const frameIndexRef = useRef(0);
@@ -491,7 +510,7 @@ export const SpexSprite: React.FC<SpexSpriteProps> = ({
     activeLookSector: activeLookSectorRef.current,
   });
 
-  const spritesheetUrl = resolveSpritesheetUrl(detectWebpSupport());
+  const spritesheetUrl = resolveSpritesheetUrl(detectWebpSupport(), activeThemeId);
 
   const containerStyle: React.CSSProperties | undefined = size
     ? { width: size, height: size }

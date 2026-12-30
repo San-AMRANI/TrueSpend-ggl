@@ -64,6 +64,17 @@ public class WidgetBridgePlugin extends Plugin {
     }
 
     @PluginMethod
+    public void setSpexEdition(PluginCall call) {
+        String editionKey = call.getString("editionKey", "vintage");
+        if (!TextUtils.isEmpty(editionKey)) {
+            WidgetSnapshotStore.saveSpexEdition(getContext(), editionKey);
+            com.truespend.app.live.SpexSpriteLoader.invalidateCache();
+            WidgetUpdater.updateAllWidgets(getContext());
+        }
+        call.resolve();
+    }
+
+    @PluginMethod
     public void clearSnapshot(PluginCall call) {
         WidgetSnapshotStore.clearSnapshot(getContext());
         WidgetUpdater.updateAllWidgets(getContext());

@@ -121,6 +121,7 @@ export const SpexAvatar: React.FC<SpexAvatarProps> = ({
           >
             <SpexSprite
               state={activeSpriteState}
+              themeId={activeThemeId}
               lookAtCursor={lookAtCursor}
               interactive={!clickable}
               className="w-full h-full"

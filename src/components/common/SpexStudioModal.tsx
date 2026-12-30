@@ -75,6 +75,7 @@ export const SpexStudioModal: React.FC<SpexStudioModalProps> = ({
   const [studioForcedSector, setStudioForcedSector] = useState<number | null>(null);
   const [liveCellInfo, setLiveCellInfo] = useState<{ row: number; col: number }>({ row: 0, col: 0 });
   const [liveLookSpec, setLiveLookSpec] = useState<LookDirectionSpec>(SPEX_LOOK_DIRECTIONS[8]);
+  const [editionRenderMode, setEditionRenderMode] = useState<'animated' | 'still'>('animated');
   const [editionSrcs, setEditionSrcs] = useState<Partial<Record<ResolvedThemeId, string>>>({});
 
   useEffect(() => {
@@ -155,13 +156,13 @@ export const SpexStudioModal: React.FC<SpexStudioModalProps> = ({
             <div className="min-w-0">
               <h3 className="text-sm font-bold truncate">
                 {studioTab === 'animations'
-                  ? 'SPEX Spritesheet v2 · Animation & Gaze Studio'
+                  ? `SPEX Animation Studio · ${previewMeta.editionName}`
                   : previewMeta.editionName}
               </h3>
               <p className="text-[11px] opacity-75 truncate">
                 {studioTab === 'animations'
-                  ? '8×11 RGBA Atlas (1536×2288) · 9 Motion Loops + 16-Angle Gaze'
-                  : `${previewPreset.name} Theme · ${previewPreset.tagline}`}
+                  ? 'All 6 Editions Animated · 9 Motion Loops + 16-Angle Gaze'
+                  : `${previewPreset.name} Theme · Full 8×11 Motion & 16° Gaze`}
               </p>
             </div>
           </div>
@@ -294,6 +295,7 @@ export const SpexStudioModal: React.FC<SpexStudioModalProps> = ({
                 <div className="relative z-10 w-48 h-52 sm:w-56 sm:h-60 flex items-center justify-center">
                   <SpexSprite
                     state={studioState}
+                    themeId={previewThemeId}
                     lookAtCursor={studioState === 'look' || studioState === 'idle'}
                     forcedLookSector={studioForcedSector}
                     forcedFrame={studioManualFrame}
@@ -324,6 +326,48 @@ export const SpexStudioModal: React.FC<SpexStudioModalProps> = ({
                 }}
               >
                 <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider opacity-70">
+                      Theme Edition (All 6 Animated)
+                    </span>
+                    <span className="text-[10px] font-mono opacity-60 truncate max-w-[170px]">
+                      {previewPreset.name}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-6 gap-1.5 mb-3">
+                    {DISTINCT_EDITIONS.map((item) => {
+                      const itemMeta = getSpexThemeEditionMeta(item.themeId);
+                      const itemPreset = THEME_PRESETS.find((p) => p.id === item.themeId) || THEME_PRESETS[0];
+                      const isSelected = getSpexThemeEditionMeta(previewThemeId).assetKey === itemMeta.assetKey;
+                      return (
+                        <button
+                          key={item.themeId}
+                          type="button"
+                          onClick={() => setPreviewThemeId(item.themeId)}
+                          className="flex flex-col items-center gap-0.5 py-1.5 px-1 rounded-xl border transition-all hover:scale-[1.03]"
+                          style={{
+                            backgroundColor: isSelected
+                              ? previewPreset.swatches.accent
+                              : itemPreset.swatches.canvas,
+                            borderColor: isSelected
+                              ? previewPreset.swatches.accent
+                              : itemPreset.swatches.border,
+                            color: isSelected ? '#ffffff' : itemPreset.swatches.text,
+                          }}
+                          title={`Animate ${itemMeta.editionName}`}
+                        >
+                          <span
+                            className="h-2.5 w-2.5 rounded-full border border-black/15"
+                            style={{ backgroundColor: itemPreset.swatches.accent }}
+                          />
+                          <span className="text-[9px] font-semibold truncate w-full text-center">
+                            {item.shortLabel}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
                   <div className="flex items-center justify-between mb-2">
                     <span className="text-[11px] font-semibold uppercase tracking-wider opacity-70">
                       Select Animation State (9 Loops + 16° Gaze)
@@ -486,11 +530,49 @@ export const SpexStudioModal: React.FC<SpexStudioModalProps> = ({
                   }}
                 />
 
-                <img
-                  src={previewSrc}
-                  alt={previewMeta.editionName}
-                  className="relative z-10 w-60 h-60 sm:w-72 sm:h-72 object-contain drop-shadow-2xl select-none transition-transform duration-300 hover:scale-105"
-                />
+                <button
+                  type="button"
+                  onClick={() =>
+                    setEditionRenderMode((m) => (m === 'animated' ? 'still' : 'animated'))
+                  }
+                  className="absolute top-3 right-3 z-20 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10px] font-semibold transition-opacity hover:opacity-90"
+                  style={{
+                    backgroundColor: previewPreset.swatches.surface,
+                    border: `1px solid ${previewPreset.swatches.border}`,
+                    color: previewPreset.swatches.text,
+                  }}
+                  title="Switch between live animated sprite and static portrait artwork"
+                >
+                  {editionRenderMode === 'animated' ? (
+                    <>
+                      <Film className="w-3 h-3" style={{ color: previewPreset.swatches.accent }} />
+                      Live Motion
+                    </>
+                  ) : (
+                    <>
+                      <Eye className="w-3 h-3" style={{ color: previewPreset.swatches.accent }} />
+                      Still Art
+                    </>
+                  )}
+                </button>
+
+                {editionRenderMode === 'animated' ? (
+                  <div className="relative z-10 w-56 h-60 sm:w-64 sm:h-68 flex items-center justify-center">
+                    <SpexSprite
+                      state={studioState}
+                      themeId={previewThemeId}
+                      lookAtCursor
+                      interactive
+                      className="w-full h-full"
+                    />
+                  </div>
+                ) : (
+                  <img
+                    src={previewSrc}
+                    alt={previewMeta.editionName}
+                    className="relative z-10 w-60 h-60 sm:w-72 sm:h-72 object-contain drop-shadow-2xl select-none transition-transform duration-300 hover:scale-105"
+                  />
+                )}
 
                 <div className="relative z-10 mt-3 text-center">
                   <span
@@ -544,7 +626,6 @@ export const SpexStudioModal: React.FC<SpexStudioModalProps> = ({
                     const itemMeta = getSpexThemeEditionMeta(item.themeId);
                     const itemPreset = THEME_PRESETS.find((p) => p.id === item.themeId) || THEME_PRESETS[0];
                     const isSelected = getSpexThemeEditionMeta(previewThemeId).assetKey === itemMeta.assetKey;
-                    const thumbSrc = editionSrcs[item.themeId] || '/spex-avatar.jpg';
 
                     return (
                       <button
@@ -559,7 +640,11 @@ export const SpexStudioModal: React.FC<SpexStudioModalProps> = ({
                         }}
                         title={`Preview ${itemMeta.editionName}`}
                       >
-                        <img src={thumbSrc} alt={item.shortLabel} className="w-9 h-9 object-contain" />
+                        <SpexSprite
+                          themeId={item.themeId}
+                          state={isSelected ? 'waving' : 'idle'}
+                          className="w-10 h-10"
+                        />
                         <span
                           className="text-[9px] font-semibold truncate w-full text-center"
                           style={{ color: itemPreset.swatches.text }}
