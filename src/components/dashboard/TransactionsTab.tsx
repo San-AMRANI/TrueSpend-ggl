@@ -1119,9 +1119,19 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
                       </span>
                     </div>
                     <div>
-                      <span className="text-[11px] font-sans text-gray-500 block">Expected Reimb.</span>
+                      <span className="text-[11px] font-sans text-gray-500 block">
+                        {inspectingTx.medicalClaim.claimStatus === 'reimbursed' &&
+                        inspectingTx.medicalClaim.actualReimbursedMad != null
+                          ? 'Actual Reimb.'
+                          : 'Expected Reimb.'}
+                      </span>
                       <span className="font-semibold text-emerald-700 dark:text-emerald-400">
-                        {inspectingTx.medicalClaim.expectedReimbursementMad.toFixed(2)} MAD
+                        {(inspectingTx.medicalClaim.claimStatus === 'reimbursed' &&
+                        inspectingTx.medicalClaim.actualReimbursedMad != null
+                          ? inspectingTx.medicalClaim.actualReimbursedMad
+                          : inspectingTx.medicalClaim.expectedReimbursementMad
+                        ).toFixed(2)}{' '}
+                        MAD
                       </span>
                     </div>
                     <div>
@@ -1131,6 +1141,23 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
                       </span>
                     </div>
                   </div>
+                  {((inspectingTx.medicalClaim.nonReimbursableAmountMad ?? 0) > 0 ||
+                    inspectingTx.medicalClaim.claimStatus === 'uncovered' ||
+                    inspectingTx.medicalClaim.medicineTier === 'otc') && (
+                    <div className="flex items-center justify-between text-[11px] pt-1 border-t border-rose-200/50 dark:border-rose-900/30">
+                      <span className="text-rose-700 dark:text-rose-300 font-medium">
+                        Non-reimbursed / uncovered portion (0%)
+                      </span>
+                      <span className="font-mono tabular-nums font-semibold text-rose-700 dark:text-rose-300">
+                        {(
+                          (inspectingTx.medicalClaim.nonReimbursableAmountMad ?? 0) > 0
+                            ? inspectingTx.medicalClaim.nonReimbursableAmountMad!
+                            : Number.parseFloat(inspectingTx.amount) || 0
+                        ).toFixed(2)}{' '}
+                        MAD
+                      </span>
+                    </div>
+                  )}
                   {inspectingTx.medicalClaim.calculationBasis && (
                     <p className="text-[11px] text-gray-600 dark:text-gray-400 leading-relaxed">
                       {inspectingTx.medicalClaim.calculationBasis}
@@ -1140,7 +1167,7 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
                     inspectingTx.medicalClaim.claimStatus !== 'reimbursed' &&
                     inspectingTx.medicalClaim.claimStatus !== 'rejected' && (
                       <p className="text-[11px] text-gray-600 dark:text-gray-400">
-                        60-day submission deadline:{' '}
+                        Dossier submission deadline:{' '}
                         <strong className="font-mono tabular-nums text-gray-900 dark:text-gray-100">
                           {inspectingTx.medicalClaim.dossierDeadlineDate}
                         </strong>

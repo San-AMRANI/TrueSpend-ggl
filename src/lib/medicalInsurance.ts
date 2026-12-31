@@ -76,6 +76,8 @@ export interface MedicalClaimMetadata {
   planId: MedicalInsurancePlanId;
   insurerName: string;
   medicineTier?: MedicalMedicineTier;
+  /** Portion of the receipt (in MAD) that is non-reimbursable / excluded from insurance coverage (0%) */
+  nonReimbursableAmountMad?: number;
   expectedReimbursementMad: number;
   actualReimbursedMad?: number | null;
   estimatedRatePct: number;
@@ -761,12 +763,17 @@ export function sanitizeMedicalClaim(raw: unknown): MedicalClaimMetadata | null 
       ? (obj.medicineTier as MedicalMedicineTier)
       : undefined;
 
+  const nonReimbursableAmountMad = Math.max(0, Number(obj.nonReimbursableAmountMad) || 0);
+
   return {
     careType,
     settlementMode,
     planId,
     insurerName,
     ...(medicineTier ? { medicineTier } : {}),
+    ...(nonReimbursableAmountMad > 0
+      ? { nonReimbursableAmountMad: Math.round(nonReimbursableAmountMad * 100) / 100 }
+      : {}),
     expectedReimbursementMad: Math.round(expectedReimbursementMad * 100) / 100,
     actualReimbursedMad: actualReimbursedMad !== null ? Math.round(actualReimbursedMad * 100) / 100 : null,
     estimatedRatePct: Math.round(estimatedRatePct * 10) / 10,
@@ -800,6 +807,8 @@ export function getInsurerDisplayName(profile: MedicalInsuranceProfile): string 
 
 export interface MedicalReimbursementEstimate {
   grossPaidMad: number;
+  nonReimbursableAmountMad: number;
+  coveredBaseMad: number;
   expectedReimbursementMad: number;
   estimatedNetOutOfPocketMad: number;
   effectiveRatePct: number;
@@ -814,7 +823,8 @@ export interface MedicalReimbursementEstimate {
 /**
  * Deterministic Moroccan medical insurance reimbursement estimator.
  * Models AMO CNSS / CNOPS TNR bases, Sanlam & Mutuelle Complémentaire percentages,
- * per-care-type overrides, medicine tiers (standard / generic / ALD / OTC), Tiers Payant,
+ * per-care-type overrides, medicine tiers (standard / generic / ALD / non-covered 0%),
+ * mixed covered + non-reimbursed pharmacy receipts, Tiers Payant,
  * configurable optical forfait & renewal window (e.g. 4,000 MAD / 12 months or 3,000 MAD / 24 months),
  * annual dental caps, maternity forfaits, and configurable dossier deadlines (60d / 90d).
  */
@@ -824,6 +834,7 @@ export function estimateMedicalReimbursement({
   profile,
   settlementMode = 'advance_claim',
   medicineTier = 'standard',
+  nonReimbursableAmountMad = 0,
   opticalUsedInWindowMad = 0,
   dentalUsedInYearMad = 0,
   transactionDate,
@@ -833,6 +844,8 @@ export function estimateMedicalReimbursement({
   profile: MedicalInsuranceProfile;
   settlementMode?: MedicalSettlementMode;
   medicineTier?: MedicalMedicineTier;
+  /** Optional non-covered / non-reimbursed portion of the bill in MAD (e.g. hors-liste ANAM meds on a mixed pharmacy receipt) */
+  nonReimbursableAmountMad?: number;
   opticalUsedInWindowMad?: number;
   dentalUsedInYearMad?: number;
   transactionDate?: string | null;
@@ -844,13 +857,15 @@ export function estimateMedicalReimbursement({
   if (gross <= 0 || profile.planId === 'none' || careType === 'wellness_non_covered') {
     return {
       grossPaidMad: round2(gross),
+      nonReimbursableAmountMad: round2(gross),
+      coveredBaseMad: 0,
       expectedReimbursementMad: 0,
       estimatedNetOutOfPocketMad: round2(gross),
       effectiveRatePct: 0,
       insurerName,
       calculationBasis:
         careType === 'wellness_non_covered'
-          ? 'Non-reimbursable wellness / parapharmacy expense (100% out-of-pocket).'
+          ? 'Non-reimbursable wellness / parapharmacy expense (0% coverage — 100% out-of-pocket).'
           : 'No insurance coverage active (100% out-of-pocket).',
       dossierDeadlineDate: null,
       filingDeadlineDays: 0,
@@ -862,6 +877,8 @@ export function estimateMedicalReimbursement({
   if (settlementMode === 'tiers_payant') {
     return {
       grossPaidMad: round2(gross),
+      nonReimbursableAmountMad: 0,
+      coveredBaseMad: round2(gross),
       expectedReimbursementMad: 0,
       estimatedNetOutOfPocketMad: round2(gross),
       effectiveRatePct: 0,
@@ -877,11 +894,53 @@ export function estimateMedicalReimbursement({
   if (settlementMode === 'no_claim') {
     return {
       grossPaidMad: round2(gross),
+      nonReimbursableAmountMad: round2(gross),
+      coveredBaseMad: 0,
       expectedReimbursementMad: 0,
       estimatedNetOutOfPocketMad: round2(gross),
       effectiveRatePct: 0,
       insurerName,
-      calculationBasis: 'Logged without filing an insurance claim (100% out-of-pocket).',
+      calculationBasis: 'Logged without filing an insurance claim (0% reimbursed — 100% out-of-pocket).',
+      dossierDeadlineDate: null,
+      filingDeadlineDays: 0,
+      capWarning: null,
+      defaultClaimStatus: 'uncovered',
+    };
+  }
+
+  if (careType === 'pharmacy' && medicineTier === 'otc') {
+    return {
+      grossPaidMad: round2(gross),
+      nonReimbursableAmountMad: round2(gross),
+      coveredBaseMad: 0,
+      expectedReimbursementMad: 0,
+      estimatedNetOutOfPocketMad: round2(gross),
+      effectiveRatePct: 0,
+      insurerName,
+      calculationBasis:
+        'Non-reimbursable medicine / OTC / parapharmacy item (0% coverage — excluded from ANAM reimbursable list).',
+      dossierDeadlineDate: null,
+      filingDeadlineDays: 0,
+      capWarning: null,
+      defaultClaimStatus: 'uncovered',
+    };
+  }
+
+  const rawNonReimb = Number.isFinite(nonReimbursableAmountMad) ? nonReimbursableAmountMad : 0;
+  const nonReimb = round2(Math.min(gross, Math.max(0, rawNonReimb)));
+  const coveredBase = round2(Math.max(0, gross - nonReimb));
+
+  if (coveredBase <= 0.001) {
+    return {
+      grossPaidMad: round2(gross),
+      nonReimbursableAmountMad: round2(gross),
+      coveredBaseMad: 0,
+      expectedReimbursementMad: 0,
+      estimatedNetOutOfPocketMad: round2(gross),
+      effectiveRatePct: 0,
+      insurerName,
+      calculationBasis:
+        '100% of this receipt is marked non-reimbursable (0% coverage — counted fully out-of-pocket).',
       dossierDeadlineDate: null,
       filingDeadlineDays: 0,
       capWarning: null,
@@ -893,58 +952,51 @@ export function estimateMedicalReimbursement({
   let basis = '';
   let capWarning: string | null = null;
   const deadline = computeDossierDeadlineDate(transactionDate, filingDeadlineDays);
+  const mixedNote =
+    nonReimb > 0
+      ? ` (${nonReimb.toFixed(0)} MAD non-reimbursed excluded at 0%; applied to ${coveredBase.toFixed(0)} MAD covered base)`
+      : '';
 
   if (careType === 'pharmacy') {
-    if (medicineTier === 'otc') {
-      return {
-        grossPaidMad: round2(gross),
-        expectedReimbursementMad: 0,
-        estimatedNetOutOfPocketMad: round2(gross),
-        effectiveRatePct: 0,
-        insurerName,
-        calculationBasis: 'OTC / non-reimbursable pharmacy item (excluded from ANAM reimbursable list).',
-        dossierDeadlineDate: null,
-        filingDeadlineDays: 0,
-        capWarning: null,
-        defaultClaimStatus: 'uncovered',
-      };
-    }
     const tierRate =
       medicineTier === 'ald'
         ? rates.pharmacy_ald
         : medicineTier === 'generic'
           ? rates.pharmacy_generic
           : rates.pharmacy_standard;
-    expected = gross * tierRate;
+    expected = coveredBase * tierRate;
     const tierLabel =
       medicineTier === 'ald'
         ? 'ALD (Long-term condition)'
         : medicineTier === 'generic'
           ? 'Generic medicine'
           : 'Reimbursable medicine';
-    basis = `${Math.round(tierRate * 100)}% ${tierLabel} rate via ${insurerName} (keep ordonnance + box PPM vignettes).`;
+    basis =
+      nonReimb > 0
+        ? `${Math.round(tierRate * 100)}% ${tierLabel} rate on ${coveredBase.toFixed(0)} MAD covered meds (${nonReimb.toFixed(0)} MAD non-reimbursed excluded at 0%) via ${insurerName}.`
+        : `${Math.round(tierRate * 100)}% ${tierLabel} rate via ${insurerName} (keep ordonnance + box PPM vignettes).`;
   } else if (careType === 'consultation_gp' || careType === 'consultation_specialist') {
     const baseRate = rates[careType];
     const tnrBase = preset.tnrCapsMad[careType];
     if (preset.usesTnrCap && tnrBase > 0) {
-      const reimbursableBase = Math.min(gross, tnrBase);
+      const reimbursableBase = Math.min(coveredBase, tnrBase);
       expected = reimbursableBase * baseRate;
       const doctorLabel = careType === 'consultation_gp' ? 'GP' : 'Specialist';
-      basis = `${Math.round(baseRate * 100)}% of ${reimbursableBase.toFixed(0)} MAD TNR base (${preset.shortLabel} ${doctorLabel} cap: ${tnrBase} MAD).`;
+      basis = `${Math.round(baseRate * 100)}% of ${reimbursableBase.toFixed(0)} MAD TNR base (${preset.shortLabel} ${doctorLabel} cap: ${tnrBase} MAD)${mixedNote}.`;
     } else {
-      expected = gross * baseRate;
-      basis = `${Math.round(baseRate * 100)}% complementary coverage via ${insurerName} (AMO + Mutuelle).`;
+      expected = coveredBase * baseRate;
+      basis = `${Math.round(baseRate * 100)}% complementary coverage via ${insurerName} (AMO + Mutuelle)${mixedNote}.`;
     }
   } else if (careType === 'analyses_lab' || careType === 'radiology') {
     const rate = rates[careType];
-    expected = gross * rate;
+    expected = coveredBase * rate;
     basis =
       careType === 'radiology'
-        ? `${Math.round(rate * 100)}% imaging rate via ${insurerName} (MRI/CT may require entente préalable).`
-        : `${Math.round(rate * 100)}% lab analyses rate via ${insurerName} (attach ordonnance & stamped feuille de soins).`;
+        ? `${Math.round(rate * 100)}% imaging rate via ${insurerName}${mixedNote} (MRI/CT may require entente préalable).`
+        : `${Math.round(rate * 100)}% lab analyses rate via ${insurerName}${mixedNote} (attach ordonnance & stamped feuille de soins).`;
   } else if (careType === 'dental') {
     const rate = rates.dental;
-    const effectiveDentalBase = preset.usesTnrCap ? gross * preset.tnrCapsMad.dentalMultiplier : gross;
+    const effectiveDentalBase = preset.usesTnrCap ? coveredBase * preset.tnrCapsMad.dentalMultiplier : coveredBase;
     let rawReimb = effectiveDentalBase * rate;
     const annualCap = resolved.dentalAnnualCapMad;
 
@@ -957,43 +1009,45 @@ export function estimateMedicalReimbursement({
     }
     expected = rawReimb;
     basis = preset.usesTnrCap
-      ? `${Math.round(rate * 100)}% of AMO dental TNR estimate (~${Math.round(preset.tnrCapsMad.dentalMultiplier * 100)}% of clinic tariff).`
-      : `${Math.round(rate * 100)}% dental care via ${insurerName}${annualCap ? ` (annual cap ${annualCap.toLocaleString()} MAD; entente préalable for prostheses)` : ''}.`;
+      ? `${Math.round(rate * 100)}% of AMO dental TNR estimate (~${Math.round(preset.tnrCapsMad.dentalMultiplier * 100)}% of clinic tariff)${mixedNote}.`
+      : `${Math.round(rate * 100)}% dental care via ${insurerName}${annualCap ? ` (annual cap ${annualCap.toLocaleString()} MAD; entente préalable for prostheses)` : ''}${mixedNote}.`;
   } else if (careType === 'optical') {
     const rate = rates.optical;
     const forfaitCap = resolved.opticalForfaitMad;
     const windowMonths = resolved.opticalWindowMonths;
     const windowLabel = formatOpticalWindowLabel(windowMonths);
     const remainingForfait = Math.max(0, forfaitCap - Math.max(0, opticalUsedInWindowMad));
-    const uncapped = gross * rate;
+    const uncapped = coveredBase * rate;
     expected = forfaitCap > 0 ? Math.min(uncapped, remainingForfait) : uncapped;
     if (forfaitCap > 0 && uncapped > remainingForfait) {
       capWarning = `Optical ${windowMonths}-month forfait (${forfaitCap.toLocaleString()} MAD) caps reimbursement at ${remainingForfait.toFixed(0)} MAD remaining.`;
     }
-    basis = `Optical forfait via ${insurerName} (${Math.round(rate * 100)}% up to ${forfaitCap.toLocaleString()} MAD / ${windowLabel}; attach ophtalmologue prescription + optician invoice).`;
+    basis = `Optical forfait via ${insurerName} (${Math.round(rate * 100)}% up to ${forfaitCap.toLocaleString()} MAD / ${windowLabel}; attach ophtalmologue prescription + optician invoice)${mixedNote}.`;
   } else if (careType === 'hospital') {
     const rate = rates.hospital;
-    expected = gross * rate;
-    basis = `${Math.round(rate * 100)}% clinic/hospital rate via ${insurerName} (switch to Tiers Payant if Prise en charge was used).`;
+    expected = coveredBase * rate;
+    basis = `${Math.round(rate * 100)}% clinic/hospital rate via ${insurerName}${mixedNote} (switch to Tiers Payant if Prise en charge was used).`;
   } else if (careType === 'maternity') {
     const rate = rates.maternity;
     const forfaitCap = resolved.maternityForfaitMad;
-    const uncapped = gross * rate;
+    const uncapped = coveredBase * rate;
     if (forfaitCap !== null && forfaitCap > 0 && uncapped > forfaitCap) {
       expected = forfaitCap;
       capWarning = `Normal delivery forfait (${forfaitCap.toLocaleString()} MAD) caps this estimate. If this was a C-section (${Math.round(rate * 100)}%), override the expected reimbursement below.`;
     } else {
       expected = uncapped;
     }
-    basis = `Maternity via ${insurerName} (${Math.round(rate * 100)}% rate${forfaitCap ? `, normal delivery forfait ${forfaitCap.toLocaleString()} MAD` : ''}; C-section typically covered at surgical rate).`;
+    basis = `Maternity via ${insurerName} (${Math.round(rate * 100)}% rate${forfaitCap ? `, normal delivery forfait ${forfaitCap.toLocaleString()} MAD` : ''}; C-section typically covered at surgical rate)${mixedNote}.`;
   }
 
-  const clampedExpected = round2(Math.min(gross, Math.max(0, expected)));
+  const clampedExpected = round2(Math.min(coveredBase, Math.max(0, expected)));
   const netCost = round2(Math.max(0, gross - clampedExpected));
   const effectiveRatePct = gross > 0 ? Math.round((clampedExpected / gross) * 1000) / 10 : 0;
 
   return {
     grossPaidMad: round2(gross),
+    nonReimbursableAmountMad: nonReimb,
+    coveredBaseMad: coveredBase,
     expectedReimbursementMad: clampedExpected,
     estimatedNetOutOfPocketMad: netCost,
     effectiveRatePct,
@@ -1107,6 +1161,7 @@ export interface PendingMedicalClaimItem {
   careTypeLabel: string;
   insurerName: string;
   grossPaidMad: number;
+  nonReimbursableAmountMad: number;
   expectedReimbursementMad: number;
   remainingReimbursementMad: number;
   netOutOfPocketMad: number;
@@ -1117,6 +1172,7 @@ export interface PendingMedicalClaimItem {
 
 export interface MedicalPeriodSummary {
   grossPaidMad: number;
+  nonReimbursableMad: number;
   totalReimbursableMad: number;
   receivedReimbursementMad: number;
   pendingReimbursementMad: number;
@@ -1129,6 +1185,7 @@ export interface MedicalPeriodSummary {
     careType: MedicalCareType;
     label: string;
     grossMad: number;
+    nonReimbursableMad: number;
     reimbursableMad: number;
     netMad: number;
     count: number;
@@ -1154,6 +1211,7 @@ export function summarizeMedicalPeriod({
   now?: Date;
 }): MedicalPeriodSummary {
   let grossPaidMad = 0;
+  let nonReimbursableMad = 0;
   let totalReimbursableMad = 0;
   let receivedReimbursementMad = 0;
   let pendingReimbursementMad = 0;
@@ -1162,7 +1220,7 @@ export function summarizeMedicalPeriod({
 
   const byCareMap = new Map<
     MedicalCareType,
-    { grossMad: number; reimbursableMad: number; netMad: number; count: number }
+    { grossMad: number; nonReimbursableMad: number; reimbursableMad: number; netMad: number; count: number }
   >();
   const pendingClaims: PendingMedicalClaimItem[] = [];
   const todayUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
@@ -1175,6 +1233,20 @@ export function summarizeMedicalPeriod({
     const reimb = reimbursedAmountOf(tx);
     const net = netExpenseOf(tx);
     const claim = extractMedicalClaim(tx);
+
+    // Track non-reimbursed / 0%-covered medical spend (whole-bill non-covered/OTC/rejected + mixed non-covered portions)
+    const isWholeBillUncovered = Boolean(
+      claim &&
+        (claim.claimStatus === 'uncovered' ||
+          claim.claimStatus === 'rejected' ||
+          claim.careType === 'wellness_non_covered' ||
+          (claim.careType === 'pharmacy' && claim.medicineTier === 'otc'))
+    );
+    const txNonReimb = isWholeBillUncovered
+      ? Math.min(net, gross)
+      : claim?.nonReimbursableAmountMad && claim.nonReimbursableAmountMad > 0
+        ? Math.min(net, claim.nonReimbursableAmountMad)
+        : 0;
 
     // Inspect linked receivable split to see live settlement progress
     const recSplit = (tx.splits || []).find((s) => s.linkedDebtType === 'Receivable' || !s.linkedDebtType);
@@ -1194,14 +1266,22 @@ export function summarizeMedicalPeriod({
     if (isInMonth(tx, year, month, payrolls)) {
       medicalTxCount += 1;
       grossPaidMad += gross;
+      nonReimbursableMad += txNonReimb;
       totalReimbursableMad += reimb;
       receivedReimbursementMad += receivedForTx;
       pendingReimbursementMad += pendingForTx;
       netOutOfPocketMad += net;
 
       const ct: MedicalCareType = claim?.careType || 'consultation_gp';
-      const entry = byCareMap.get(ct) || { grossMad: 0, reimbursableMad: 0, netMad: 0, count: 0 };
+      const entry = byCareMap.get(ct) || {
+        grossMad: 0,
+        nonReimbursableMad: 0,
+        reimbursableMad: 0,
+        netMad: 0,
+        count: 0,
+      };
       entry.grossMad += gross;
+      entry.nonReimbursableMad += txNonReimb;
       entry.reimbursableMad += reimb;
       entry.netMad += net;
       entry.count += 1;
@@ -1234,6 +1314,7 @@ export function summarizeMedicalPeriod({
         careTypeLabel: getMedicalCareTypeLabel(claim?.careType),
         insurerName: claim?.insurerName || recSplit?.linkedContactName || tx.linkedContactName || 'Insurance',
         grossPaidMad: round2(gross),
+        nonReimbursableAmountMad: round2(txNonReimb),
         expectedReimbursementMad: round2(reimb),
         remainingReimbursementMad: round2(pendingForTx),
         netOutOfPocketMad: round2(net),
@@ -1255,6 +1336,7 @@ export function summarizeMedicalPeriod({
       careType,
       label: getMedicalCareTypeLabel(careType),
       grossMad: round2(v.grossMad),
+      nonReimbursableMad: round2(v.nonReimbursableMad),
       reimbursableMad: round2(v.reimbursableMad),
       netMad: round2(v.netMad),
       count: v.count,
@@ -1267,6 +1349,7 @@ export function summarizeMedicalPeriod({
 
   return {
     grossPaidMad: round2(grossPaidMad),
+    nonReimbursableMad: round2(nonReimbursableMad),
     totalReimbursableMad: round2(totalReimbursableMad),
     receivedReimbursementMad: round2(receivedReimbursementMad),
     pendingReimbursementMad: round2(pendingReimbursementMad),

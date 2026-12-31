@@ -1121,11 +1121,13 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
       debtId,
       amount,
       walletId,
+      closeClaim = true,
     }: {
       transactionId: string;
       debtId: string;
       amount: number;
       walletId: string;
+      closeClaim?: boolean;
     }) => {
       if (!token) return;
       try {
@@ -1137,7 +1139,12 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
         });
         const matchedClaim = medSummary.pendingClaims.find((c) => c.transactionId === transactionId);
         const expectedRemaining = matchedClaim?.remainingReimbursementMad ?? amount;
+        const alreadyReceived = matchedClaim
+          ? Math.max(0, matchedClaim.expectedReimbursementMad - matchedClaim.remainingReimbursementMad)
+          : 0;
         const settleAmt = Math.min(amount, expectedRemaining > 0 ? expectedRemaining : amount);
+        const varianceMad = Math.max(0, Number((expectedRemaining - settleAmt).toFixed(2)));
+        const cumulativeReceived = Number((alreadyReceived + settleAmt).toFixed(2));
 
         if (settleAmt > 0) {
           await dashboardService.settleDebt(
@@ -1148,25 +1155,54 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
             walletId
           );
         }
-        // If insurer paid slightly less than estimated, waive the variance so net budget updates cleanly
-        if (expectedRemaining - settleAmt > 0.01) {
+
+        if (varianceMad > 0.01 && closeClaim) {
+          // Insurer deducted non-reimbursed medicine(s) or co-pay variance: waive remainder so net Health budget updates cleanly
           try {
             await dashboardService.forgiveDebt(
               debtId,
-              { reason: 'Insurer reimbursement variance' },
+              { reason: 'Non-reimbursed medicine / insurer deduction' },
               token
             );
           } catch {
             // Ignore if already cleared
           }
+          await dashboardService.updateMedicalClaimStatus(
+            transactionId,
+            {
+              claimStatus: 'reimbursed',
+              actualReimbursedMad: cumulativeReceived,
+              nonReimbursableDeltaMad: varianceMad,
+            },
+            token
+          );
+          await onRefreshData?.();
+          showToast(
+            `Reimbursement of ${settleAmt.toFixed(0)} MAD received; ${varianceMad.toFixed(0)} MAD non-covered counted in Health budget.`
+          );
+        } else if (varianceMad > 0.01 && !closeClaim) {
+          // Partial payout received (e.g., AMO paid first, awaiting Mutuelle top-up)
+          await dashboardService.updateMedicalClaimStatus(
+            transactionId,
+            {
+              claimStatus: 'submitted',
+              actualReimbursedMad: cumulativeReceived,
+            },
+            token
+          );
+          await onRefreshData?.();
+          showToast(
+            `Partial reimbursement of ${settleAmt.toFixed(0)} MAD recorded (${varianceMad.toFixed(0)} MAD still pending).`
+          );
+        } else {
+          await dashboardService.updateMedicalClaimStatus(
+            transactionId,
+            { claimStatus: 'reimbursed', actualReimbursedMad: cumulativeReceived },
+            token
+          );
+          await onRefreshData?.();
+          showToast(`Reimbursement of ${settleAmt.toFixed(0)} MAD received into wallet.`);
         }
-        await dashboardService.updateMedicalClaimStatus(
-          transactionId,
-          { claimStatus: 'reimbursed', actualReimbursedMad: settleAmt },
-          token
-        );
-        await onRefreshData?.();
-        showToast(`Reimbursement of ${settleAmt.toFixed(0)} MAD received into wallet.`);
       } catch (err: any) {
         showToast(err?.message || 'Failed to record insurance reimbursement.', 'error');
       }

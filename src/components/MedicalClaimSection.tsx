@@ -40,6 +40,8 @@ interface MedicalClaimSectionProps {
   onChangeSettlementMode: (next: MedicalSettlementMode) => void;
   medicineTier: MedicalMedicineTier;
   onChangeMedicineTier: (next: MedicalMedicineTier) => void;
+  nonReimbursableAmountInput: string;
+  onChangeNonReimbursableAmount: (next: string) => void;
   reimbursementOverride: string | null;
   onChangeReimbursementOverride: (next: string | null) => void;
   transactions?: Transaction[];
@@ -60,6 +62,8 @@ export function MedicalClaimSection({
   onChangeSettlementMode,
   medicineTier,
   onChangeMedicineTier,
+  nonReimbursableAmountInput,
+  onChangeNonReimbursableAmount,
   reimbursementOverride,
   onChangeReimbursementOverride,
   transactions = [],
@@ -118,6 +122,12 @@ export function MedicalClaimSection({
     [transactions, profile, editingTransactionId]
   );
 
+  const nonReimbursableMad = useMemo(() => {
+    const parsed = Number.parseFloat(nonReimbursableAmountInput);
+    if (!Number.isFinite(parsed) || parsed <= 0) return 0;
+    return Math.min(amountPaid > 0 ? amountPaid : parsed, Math.round(parsed * 100) / 100);
+  }, [nonReimbursableAmountInput, amountPaid]);
+
   const estimate = useMemo(
     () =>
       estimateMedicalReimbursement({
@@ -126,6 +136,7 @@ export function MedicalClaimSection({
         profile,
         settlementMode,
         medicineTier,
+        nonReimbursableAmountMad: nonReimbursableMad,
         opticalUsedInWindowMad: capUsage.opticalUsedInWindowMad,
         dentalUsedInYearMad: capUsage.dentalUsedYearMad,
         transactionDate,
@@ -136,28 +147,43 @@ export function MedicalClaimSection({
       profile,
       settlementMode,
       medicineTier,
+      nonReimbursableMad,
       capUsage.opticalUsedInWindowMad,
       capUsage.dentalUsedYearMad,
       transactionDate,
     ]
   );
 
+  const selectedCareOption = MEDICAL_CARE_TYPE_OPTIONS.find((o) => o.id === careType);
+  const canClaim =
+    profile.planId !== 'none' &&
+    careType !== 'wellness_non_covered' &&
+    !(careType === 'pharmacy' && medicineTier === 'otc');
+
   const effectiveReimbursable = useMemo(() => {
-    if (settlementMode !== 'advance_claim' || profile.planId === 'none' || careType === 'wellness_non_covered') {
+    if (!canClaim || settlementMode !== 'advance_claim' || estimate.coveredBaseMad <= 0) {
       return 0;
     }
     if (reimbursementOverride !== null && reimbursementOverride !== '') {
       const parsed = Number.parseFloat(reimbursementOverride);
       if (Number.isFinite(parsed) && parsed >= 0) {
-        return Math.min(amountPaid, Math.round(parsed * 100) / 100);
+        return Math.min(estimate.coveredBaseMad, Math.round(parsed * 100) / 100);
       }
     }
     return estimate.expectedReimbursementMad;
-  }, [settlementMode, profile.planId, careType, reimbursementOverride, amountPaid, estimate.expectedReimbursementMad]);
+  }, [
+    canClaim,
+    settlementMode,
+    estimate.coveredBaseMad,
+    reimbursementOverride,
+    estimate.expectedReimbursementMad,
+  ]);
 
   const effectiveNetCost = Math.max(0, Math.round((amountPaid - effectiveReimbursable) * 100) / 100);
-  const selectedCareOption = MEDICAL_CARE_TYPE_OPTIONS.find((o) => o.id === careType);
-  const canClaim = profile.planId !== 'none' && careType !== 'wellness_non_covered' && !(careType === 'pharmacy' && medicineTier === 'otc');
+  const coveredCopayMad =
+    estimate.nonReimbursableAmountMad > 0 && estimate.coveredBaseMad > 0
+      ? Math.max(0, Math.round((effectiveNetCost - estimate.nonReimbursableAmountMad) * 100) / 100)
+      : 0;
 
   const handleSelectPreset = async (planId: MedicalInsurancePlanId) => {
     const next: MedicalInsuranceProfile = {
@@ -465,16 +491,33 @@ export function MedicalClaimSection({
       {/* Pharmacy Medicine Tier (only shown for Pharmacy) */}
       {careType === 'pharmacy' && profile.planId !== 'none' && (
         <div className="space-y-1.5">
-          <label className="text-xs font-medium text-gray-700 dark:text-gray-300">
-            Medicine Reimbursement Tier
-          </label>
+          <div className="flex items-center justify-between gap-2">
+            <label className="text-xs font-medium text-gray-700 dark:text-gray-300">
+              Medicine Reimbursement Tier
+            </label>
+            <span className="text-[10px] text-gray-500 dark:text-gray-400">
+              0% = non-reimbursed / hors-liste ANAM
+            </span>
+          </div>
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 p-1 rounded-lg bg-white/80 dark:bg-gray-900/70 border border-gray-200/80 dark:border-gray-800">
             {(
               [
-                { id: 'standard', label: 'Standard' },
-                { id: 'generic', label: 'Generic (90%)' },
-                { id: 'ald', label: 'ALD (100%)' },
-                { id: 'otc', label: 'OTC / Non-cov.' },
+                {
+                  id: 'standard',
+                  label: `Standard (${Math.round(effectivePlan.rates.pharmacy_standard * 100)}%)`,
+                },
+                {
+                  id: 'generic',
+                  label: `Generic (${Math.round(effectivePlan.rates.pharmacy_generic * 100)}%)`,
+                },
+                {
+                  id: 'ald',
+                  label: `ALD (${Math.round(effectivePlan.rates.pharmacy_ald * 100)}%)`,
+                },
+                {
+                  id: 'otc',
+                  label: 'Not Covered (0%)',
+                },
               ] as const
             ).map((tier) => (
               <button
@@ -482,10 +525,16 @@ export function MedicalClaimSection({
                 type="button"
                 disabled={disabled}
                 data-testid={`medical-tier-${tier.id}`}
+                title={
+                  tier.id === 'otc'
+                    ? 'Non-reimbursable / hors-liste ANAM / OTC / parapharmacy medicine (0% coverage)'
+                    : undefined
+                }
                 onClick={() => {
                   onChangeMedicineTier(tier.id);
                   onChangeReimbursementOverride(null);
                   if (tier.id === 'otc') {
+                    onChangeNonReimbursableAmount('');
                     onChangeSettlementMode('no_claim');
                   } else if (settlementMode === 'no_claim') {
                     onChangeSettlementMode('advance_claim');
@@ -501,6 +550,11 @@ export function MedicalClaimSection({
               </button>
             ))}
           </div>
+          {medicineTier !== 'otc' && settlementMode === 'advance_claim' && (
+            <p className="text-[11px] text-gray-500 dark:text-gray-400">
+              Mixed receipt (some medicines reimbursed, others not)? Enter the non-covered portion below so only covered medicines are claimed.
+            </p>
+          )}
         </div>
       )}
 
@@ -572,56 +626,106 @@ export function MedicalClaimSection({
         </div>
 
         {canClaim && settlementMode === 'advance_claim' && (
-          <div className="flex items-center justify-between gap-3">
-            <div className="min-w-0">
-              <span className="text-emerald-700 dark:text-emerald-400 font-medium block">
-                Expected {insurerName} reimbursement
-              </span>
-              {reimbursementOverride !== null && (
-                <button
-                  type="button"
+          <>
+            {/* Mixed Receipt: Non-Reimbursed / Non-Covered Portion (0%) */}
+            <div className="flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <span className="text-gray-700 dark:text-gray-300 font-medium block">
+                  {careType === 'pharmacy'
+                    ? 'Non-reimbursed meds on receipt (0%)'
+                    : 'Non-covered / excluded items (0%)'}
+                </span>
+                <span className="text-[11px] text-gray-500 dark:text-gray-400 block">
+                  {estimate.nonReimbursableAmountMad > 0
+                    ? `Excluded from claim · Covered base: ${estimate.coveredBaseMad.toFixed(2)} MAD`
+                    : 'Optional — leave 0 if everything on this bill is reimbursable'}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <Input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  max={amountPaid > 0 ? amountPaid : undefined}
                   disabled={disabled}
-                  onClick={() => onChangeReimbursementOverride(null)}
-                  className="inline-flex items-center gap-1 text-[11px] text-gray-500 hover:text-gray-800 dark:hover:text-gray-200 cursor-pointer"
-                >
-                  <RotateCcw className="h-3 w-3" /> Reset to estimate ({estimate.expectedReimbursementMad.toFixed(2)} MAD)
-                </button>
-              )}
+                  data-testid="medical-non-reimbursable-input"
+                  aria-label="Non-reimbursed portion in MAD"
+                  placeholder="0.00"
+                  value={nonReimbursableAmountInput}
+                  onChange={(e) => {
+                    onChangeNonReimbursableAmount(e.target.value);
+                    onChangeReimbursementOverride(null);
+                  }}
+                  className="w-28 h-8 text-xs font-mono tabular-nums text-right"
+                />
+                <span className="text-[11px] font-mono text-gray-500">MAD</span>
+              </div>
             </div>
-            <div className="flex items-center gap-1.5 shrink-0">
-              <Input
-                type="number"
-                step="0.01"
-                min="0"
-                max={amountPaid > 0 ? amountPaid : undefined}
-                disabled={disabled}
-                data-testid="medical-expected-reimbursement-input"
-                aria-label="Expected insurance reimbursement in MAD"
-                value={
-                  reimbursementOverride !== null
-                    ? reimbursementOverride
-                    : estimate.expectedReimbursementMad > 0
-                      ? estimate.expectedReimbursementMad.toFixed(2)
-                      : '0'
-                }
-                onChange={(e) => onChangeReimbursementOverride(e.target.value)}
-                className="w-28 h-8 text-xs font-mono tabular-nums text-right"
-              />
-              <span className="text-[11px] font-mono text-gray-500">MAD</span>
-            </div>
-          </div>
+
+            {estimate.coveredBaseMad > 0 ? (
+              <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <span className="text-emerald-700 dark:text-emerald-400 font-medium block">
+                    Expected {insurerName} reimbursement
+                  </span>
+                  {reimbursementOverride !== null && (
+                    <button
+                      type="button"
+                      disabled={disabled}
+                      onClick={() => onChangeReimbursementOverride(null)}
+                      className="inline-flex items-center gap-1 text-[11px] text-gray-500 hover:text-gray-800 dark:hover:text-gray-200 cursor-pointer"
+                    >
+                      <RotateCcw className="h-3 w-3" /> Reset to estimate ({estimate.expectedReimbursementMad.toFixed(2)} MAD)
+                    </button>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <Input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    max={estimate.coveredBaseMad > 0 ? estimate.coveredBaseMad : undefined}
+                    disabled={disabled}
+                    data-testid="medical-expected-reimbursement-input"
+                    aria-label="Expected insurance reimbursement in MAD"
+                    value={
+                      reimbursementOverride !== null
+                        ? reimbursementOverride
+                        : estimate.expectedReimbursementMad > 0
+                          ? estimate.expectedReimbursementMad.toFixed(2)
+                          : '0'
+                    }
+                    onChange={(e) => onChangeReimbursementOverride(e.target.value)}
+                    className="w-28 h-8 text-xs font-mono tabular-nums text-right"
+                  />
+                  <span className="text-[11px] font-mono text-gray-500">MAD</span>
+                </div>
+              </div>
+            ) : amountPaid > 0 ? (
+              <div className="rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-900/50 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200">
+                100% of this receipt is marked non-reimbursed — no insurance receivable will be created.
+              </div>
+            ) : null}
+          </>
         )}
 
-        <div className="flex items-center justify-between pt-2 border-t border-gray-200/80 dark:border-gray-800 font-semibold">
-          <span className="text-gray-900 dark:text-gray-100">
-            Your true net cost (counted in Health budget)
-          </span>
-          <span
-            data-testid="medical-net-cost-value"
-            className="font-mono tabular-nums text-sm text-rose-700 dark:text-rose-300"
-          >
-            {effectiveNetCost.toFixed(2)} MAD
-          </span>
+        <div className="pt-2 border-t border-gray-200/80 dark:border-gray-800 space-y-0.5">
+          <div className="flex items-center justify-between font-semibold">
+            <span className="text-gray-900 dark:text-gray-100">
+              Your true net cost (counted in Health budget)
+            </span>
+            <span
+              data-testid="medical-net-cost-value"
+              className="font-mono tabular-nums text-sm text-rose-700 dark:text-rose-300"
+            >
+              {effectiveNetCost.toFixed(2)} MAD
+            </span>
+          </div>
+          {estimate.nonReimbursableAmountMad > 0 && estimate.coveredBaseMad > 0 && (
+            <p className="text-[11px] text-gray-500 dark:text-gray-400 text-right font-mono tabular-nums">
+              {estimate.nonReimbursableAmountMad.toFixed(2)} non-covered + {coveredCopayMad.toFixed(2)} co-pay
+            </p>
+          )}
         </div>
 
         <p className="text-[11px] text-gray-600 dark:text-gray-400 leading-relaxed">

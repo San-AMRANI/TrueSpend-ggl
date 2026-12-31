@@ -185,6 +185,7 @@ export default function TransactionForm({
   const [medicalSettlementMode, setMedicalSettlementMode] =
     useState<MedicalSettlementMode>('advance_claim');
   const [medicalMedicineTier, setMedicalMedicineTier] = useState<MedicalMedicineTier>('standard');
+  const [medicalNonReimbursableInput, setMedicalNonReimbursableInput] = useState<string>('');
   const [medicalReimbursementOverride, setMedicalReimbursementOverride] = useState<string | null>(
     null
   );
@@ -448,6 +449,7 @@ export default function TransactionForm({
       setMedicalCareType('consultation_specialist');
       setMedicalSettlementMode('advance_claim');
       setMedicalMedicineTier('standard');
+      setMedicalNonReimbursableInput('');
       setMedicalReimbursementOverride(null);
       setExistingMedicalSplitId(undefined);
       return;
@@ -488,11 +490,30 @@ export default function TransactionForm({
       (s) => s.linkedDebtType !== 'Payable' && s.counterpartyType === 'Institution'
     );
     if (existingClaim && normalizeCategory(sourceTx.category) === '🩺 Health & Medical') {
-      setMedicalCareType(existingClaim.careType || 'consultation_specialist');
-      setMedicalSettlementMode(existingClaim.settlementMode || 'advance_claim');
-      setMedicalMedicineTier(existingClaim.medicineTier || 'standard');
+      const nextCareType = existingClaim.careType || 'consultation_specialist';
+      const nextSettlementMode = existingClaim.settlementMode || 'advance_claim';
+      const nextTier = existingClaim.medicineTier || 'standard';
+      const nextNonReimb =
+        existingClaim.nonReimbursableAmountMad && existingClaim.nonReimbursableAmountMad > 0
+          ? existingClaim.nonReimbursableAmountMad
+          : 0;
+      setMedicalCareType(nextCareType);
+      setMedicalSettlementMode(nextSettlementMode);
+      setMedicalMedicineTier(nextTier);
+      setMedicalNonReimbursableInput(nextNonReimb > 0 ? String(nextNonReimb) : '');
+      const autoEst = estimateMedicalReimbursement({
+        grossPaidMad: Number.parseFloat(sourceTx.amount) || 0,
+        careType: nextCareType,
+        profile: medicalProfile,
+        settlementMode: nextSettlementMode,
+        medicineTier: nextTier,
+        nonReimbursableAmountMad: nextNonReimb,
+        transactionDate: new Date(sourceTx.createdAt).toISOString().slice(0, 10),
+      });
+      const differsFromAuto =
+        Math.abs((existingClaim.expectedReimbursementMad || 0) - autoEst.expectedReimbursementMad) > 0.05;
       setMedicalReimbursementOverride(
-        existingClaim.expectedReimbursementMad > 0
+        differsFromAuto && existingClaim.expectedReimbursementMad >= 0 && nextSettlementMode === 'advance_claim'
           ? String(existingClaim.expectedReimbursementMad)
           : null
       );
@@ -501,6 +522,7 @@ export default function TransactionForm({
       setMedicalCareType('consultation_specialist');
       setMedicalSettlementMode('advance_claim');
       setMedicalMedicineTier('standard');
+      setMedicalNonReimbursableInput('');
       setMedicalReimbursementOverride(null);
       setExistingMedicalSplitId(undefined);
     }
@@ -793,12 +815,18 @@ export default function TransactionForm({
           profile: medicalProfile,
           excludeTransactionId: transaction?.id,
         });
+        const parsedNonReimb = Number.parseFloat(medicalNonReimbursableInput);
+        const nonReimbMad =
+          Number.isFinite(parsedNonReimb) && parsedNonReimb > 0
+            ? Math.min(amount, Math.round(parsedNonReimb * 100) / 100)
+            : 0;
         const est = estimateMedicalReimbursement({
           grossPaidMad: amount,
           careType: medicalCareType,
           profile: medicalProfile,
           settlementMode: medicalSettlementMode,
           medicineTier: medicalMedicineTier,
+          nonReimbursableAmountMad: nonReimbMad,
           opticalUsedInWindowMad: capUsage.opticalUsedInWindowMad,
           dentalUsedInYearMad: capUsage.dentalUsedYearMad,
           transactionDate: formData.transaction_date,
@@ -807,13 +835,14 @@ export default function TransactionForm({
           medicalSettlementMode === 'advance_claim' &&
           medicalProfile.planId !== 'none' &&
           medicalCareType !== 'wellness_non_covered' &&
-          !(medicalCareType === 'pharmacy' && medicalMedicineTier === 'otc');
+          !(medicalCareType === 'pharmacy' && medicalMedicineTier === 'otc') &&
+          est.coveredBaseMad > 0;
 
         let expectedInsuranceMad = canClaimInsurance ? est.expectedReimbursementMad : 0;
         if (canClaimInsurance && medicalReimbursementOverride !== null && medicalReimbursementOverride !== '') {
           const parsedOv = Number.parseFloat(medicalReimbursementOverride);
           if (Number.isFinite(parsedOv) && parsedOv >= 0) {
-            expectedInsuranceMad = Math.min(amount, Math.round(parsedOv * 100) / 100);
+            expectedInsuranceMad = Math.min(est.coveredBaseMad, Math.round(parsedOv * 100) / 100);
           }
         }
 
@@ -835,6 +864,9 @@ export default function TransactionForm({
           planId: medicalProfile.planId,
           insurerName: insurerLabel,
           ...(medicalCareType === 'pharmacy' ? { medicineTier: medicalMedicineTier } : {}),
+          ...(est.nonReimbursableAmountMad > 0
+            ? { nonReimbursableAmountMad: est.nonReimbursableAmountMad }
+            : {}),
           expectedReimbursementMad: expectedInsuranceMad,
           estimatedRatePct: amount > 0 ? Math.round((expectedInsuranceMad / amount) * 1000) / 10 : 0,
           calculationBasis: est.calculationBasis,
@@ -1009,6 +1041,8 @@ export default function TransactionForm({
         setAssetCategory('Electronics & Equipment');
         setAssetValuationInput('');
         setAssetIsLiquid(false);
+        setMedicalNonReimbursableInput('');
+        setMedicalReimbursementOverride(null);
       }
     } catch (err) {
       console.error(err);
@@ -1469,6 +1503,8 @@ export default function TransactionForm({
                       onChangeSettlementMode={setMedicalSettlementMode}
                       medicineTier={medicalMedicineTier}
                       onChangeMedicineTier={setMedicalMedicineTier}
+                      nonReimbursableAmountInput={medicalNonReimbursableInput}
+                      onChangeNonReimbursableAmount={setMedicalNonReimbursableInput}
                       reimbursementOverride={medicalReimbursementOverride}
                       onChangeReimbursementOverride={setMedicalReimbursementOverride}
                       transactions={transactions}

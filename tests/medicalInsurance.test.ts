@@ -8,6 +8,7 @@ import {
   getInsurerDisplayName,
   parseMedicalClaimJson,
   parseMedicalInsuranceJson,
+  sanitizeMedicalClaim,
   sanitizeMedicalInsuranceProfile,
   summarizeMedicalPeriod,
   type MedicalInsuranceProfile,
@@ -499,4 +500,151 @@ test('Custom per-care rates, optical window months, and sanitizer bounds work sa
   assert.equal(optical100.estimatedNetOutOfPocketMad, 0);
   assert.ok(optical100.calculationBasis.includes('100% up to 4,000 MAD / 12 months'));
 });
+
+test('Mixed pharmacy receipt with covered and non-reimbursed (0%) medicines calculates reimbursement strictly on covered base', () => {
+  const sanlamExec: MedicalInsuranceProfile = { planId: 'sanlam_amc_executive' };
+
+  // 420 MAD pharmacy receipt: 150 MAD non-reimbursed (hors-liste ANAM) + 270 MAD covered at 90%
+  const mixed = estimateMedicalReimbursement({
+    grossPaidMad: 420,
+    careType: 'pharmacy',
+    profile: sanlamExec,
+    medicineTier: 'standard',
+    nonReimbursableAmountMad: 150,
+    transactionDate: '2026-06-10',
+  });
+
+  assert.equal(mixed.nonReimbursableAmountMad, 150);
+  assert.equal(mixed.coveredBaseMad, 270);
+  assert.equal(mixed.expectedReimbursementMad, 243); // 90% of 270 MAD ONLY
+  assert.equal(mixed.estimatedNetOutOfPocketMad, 177); // 150 non-covered + 27 co-pay
+  assert.equal(mixed.defaultClaimStatus, 'draft');
+  assert.ok(mixed.dossierDeadlineDate !== null);
+  assert.ok(mixed.calculationBasis.includes('150 MAD non-reimbursed excluded at 0%'));
+
+  // 100% non-reimbursed via nonReimbursableAmountMad >= gross
+  const allNonReimb = estimateMedicalReimbursement({
+    grossPaidMad: 260,
+    careType: 'pharmacy',
+    profile: sanlamExec,
+    medicineTier: 'standard',
+    nonReimbursableAmountMad: 300,
+    transactionDate: '2026-06-10',
+  });
+  assert.equal(allNonReimb.nonReimbursableAmountMad, 260);
+  assert.equal(allNonReimb.coveredBaseMad, 0);
+  assert.equal(allNonReimb.expectedReimbursementMad, 0);
+  assert.equal(allNonReimb.estimatedNetOutOfPocketMad, 260);
+  assert.equal(allNonReimb.defaultClaimStatus, 'uncovered');
+  assert.equal(allNonReimb.dossierDeadlineDate, null);
+
+  // Whole-bill Not Covered (0%) tier
+  const wholeUncovered = estimateMedicalReimbursement({
+    grossPaidMad: 185,
+    careType: 'pharmacy',
+    profile: sanlamExec,
+    medicineTier: 'otc',
+    transactionDate: '2026-06-10',
+  });
+  assert.equal(wholeUncovered.nonReimbursableAmountMad, 185);
+  assert.equal(wholeUncovered.coveredBaseMad, 0);
+  assert.equal(wholeUncovered.expectedReimbursementMad, 0);
+  assert.equal(wholeUncovered.estimatedNetOutOfPocketMad, 185);
+  assert.equal(wholeUncovered.defaultClaimStatus, 'uncovered');
+  assert.equal(wholeUncovered.dossierDeadlineDate, null);
+});
+
+test('sanitizeMedicalClaim and summarizeMedicalPeriod accurately aggregate non-reimbursed medicine spend', () => {
+  const clean = sanitizeMedicalClaim({
+    careType: 'pharmacy',
+    settlementMode: 'advance_claim',
+    planId: 'sanlam_amc_executive',
+    insurerName: 'Sanlam Maroc (AMC)',
+    medicineTier: 'standard',
+    nonReimbursableAmountMad: 150.456,
+    expectedReimbursementMad: 243,
+    estimatedRatePct: 57.9,
+    calculationBasis: 'Mixed pharmacy receipt',
+    claimStatus: 'draft',
+  });
+  assert.ok(clean);
+  assert.equal(clean!.nonReimbursableAmountMad, 150.46);
+
+  const txs: Transaction[] = [
+    {
+      id: 'tx-mixed-pharm',
+      userId: 'u-1',
+      amount: '420',
+      type: 'Expense',
+      category: '🩺 Health & Medical',
+      notes: 'Pharmacie Centrale (mixed)',
+      createdAt: '2026-06-12T10:00:00Z',
+      reimbursableAmount: '243',
+      splits: [
+        {
+          id: 's-1',
+          reimbursableAmount: '243',
+          linkedContactId: 'd-1',
+          linkedContactName: 'Sanlam Maroc (AMC)',
+          linkedDebtType: 'Receivable',
+          counterpartyType: 'Institution',
+          remainingBalance: '243',
+          status: 'Pending',
+        },
+      ],
+      medicalClaim: {
+        careType: 'pharmacy',
+        settlementMode: 'advance_claim',
+        planId: 'sanlam_amc_executive',
+        insurerName: 'Sanlam Maroc (AMC)',
+        medicineTier: 'standard',
+        nonReimbursableAmountMad: 150,
+        expectedReimbursementMad: 243,
+        estimatedRatePct: 57.9,
+        calculationBasis: '90% on 270 MAD covered meds',
+        dossierDeadlineDate: '2026-09-10',
+        claimStatus: 'draft',
+      },
+    },
+    {
+      id: 'tx-noncov-med',
+      userId: 'u-1',
+      amount: '180',
+      type: 'Expense',
+      category: '🩺 Health & Medical',
+      notes: 'Non-reimbursed nasal spray & vitamin D',
+      createdAt: '2026-06-15T10:00:00Z',
+      medicalClaim: {
+        careType: 'pharmacy',
+        settlementMode: 'no_claim',
+        planId: 'sanlam_amc_executive',
+        insurerName: 'Sanlam Maroc (AMC)',
+        medicineTier: 'otc',
+        nonReimbursableAmountMad: 180,
+        expectedReimbursementMad: 0,
+        estimatedRatePct: 0,
+        calculationBasis: 'Non-reimbursable medicine (0%)',
+        dossierDeadlineDate: null,
+        claimStatus: 'uncovered',
+      },
+    },
+  ];
+
+  const summary = summarizeMedicalPeriod({
+    transactions: txs,
+    year: 2026,
+    month: 6,
+    payrolls: [],
+    now: new Date('2026-06-20T12:00:00Z'),
+  });
+
+  assert.equal(summary.grossPaidMad, 600);
+  assert.equal(summary.totalReimbursableMad, 243);
+  assert.equal(summary.netOutOfPocketMad, 357); // 177 + 180
+  assert.equal(summary.nonReimbursableMad, 330); // 150 from mixed receipt + 180 whole uncovered
+  assert.equal(summary.pendingClaims.length, 1);
+  assert.equal(summary.pendingClaims[0].nonReimbursableAmountMad, 150);
+  assert.equal(summary.byCareType[0].nonReimbursableMad, 330);
+});
+
 

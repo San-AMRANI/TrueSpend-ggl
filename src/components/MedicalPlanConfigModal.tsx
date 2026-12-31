@@ -683,6 +683,24 @@ export function MedicalPlanConfigModal({
                               </tr>
                             );
                           })}
+                          <tr className="bg-slate-50/60 dark:bg-slate-900/50">
+                            <td className="py-2.5 px-3 align-top">
+                              <span className="font-medium text-slate-900 dark:text-slate-100 block">
+                                Non-Reimbursable Medicines &amp; Parapharmacy
+                              </span>
+                              <span className="text-[11px] text-slate-500 dark:text-slate-400 block">
+                                Hors-liste ANAM / OTC / Compléments
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-3 align-top text-right">
+                              <span className="inline-flex items-center justify-end font-mono tabular-nums font-semibold text-rose-600 dark:text-rose-400">
+                                0%
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-3 align-top text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
+                              Always counted 100% out-of-pocket. Select &ldquo;Not Covered (0%)&rdquo; for full non-reimbursed bills, or enter the non-covered portion directly on mixed pharmacy receipts.
+                            </td>
+                          </tr>
                         </tbody>
                       </table>
                     </div>

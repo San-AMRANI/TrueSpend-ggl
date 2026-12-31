@@ -440,6 +440,7 @@ export function buildAiContextSnapshot({
         insurerName: getInsurerDisplayName(medicalInsuranceProfile),
         recommendedNetHealthBudgetPct: Math.round(preset.recommendedBudgetIncomePct * 100),
         currentCycleGrossMad: summary.grossPaidMad,
+        currentCycleNonReimbursableMad: summary.nonReimbursableMad,
         currentCycleReimbursableMad: summary.totalReimbursableMad,
         currentCycleReceivedMad: summary.receivedReimbursementMad,
         currentCyclePendingMad: summary.pendingReimbursementMad,

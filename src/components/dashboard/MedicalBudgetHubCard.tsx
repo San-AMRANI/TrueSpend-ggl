@@ -47,6 +47,7 @@ interface MedicalBudgetHubCardProps {
     debtId: string;
     amount: number;
     walletId: string;
+    closeClaim?: boolean;
   }) => Promise<void> | void;
   onViewDebts?: () => void;
 }
@@ -71,6 +72,7 @@ export function MedicalBudgetHubCard({
   const [busyTxId, setBusyTxId] = useState<string | null>(null);
   const [reimbursingTxId, setReimbursingTxId] = useState<string | null>(null);
   const [actualAmountInput, setActualAmountInput] = useState('');
+  const [closeClaimOnPartial, setCloseClaimOnPartial] = useState(true);
   const [configModalOpen, setConfigModalOpen] = useState(false);
   const [targetWalletId, setTargetWalletId] = useState<string>(() => {
     const main = wallets.find((w) => w.isMain) || wallets.find((w) => w.type === 'Bank') || wallets[0];
@@ -131,9 +133,11 @@ export function MedicalBudgetHubCard({
         debtId,
         amount: amt,
         walletId: resolvedWallet,
+        closeClaim: closeClaimOnPartial,
       });
       setReimbursingTxId(null);
       setActualAmountInput('');
+      setCloseClaimOnPartial(true);
     } finally {
       setBusyTxId(null);
     }
@@ -256,6 +260,14 @@ export function MedicalBudgetHubCard({
                 of {currentHealthBudgetMad.toFixed(0)} cap
               </span>
             )}
+            {summary.nonReimbursableMad > 0 && (
+              <span
+                data-testid="medical-hub-non-reimbursable"
+                className="text-[10px] font-mono tabular-nums text-rose-600/80 dark:text-rose-400/80 block"
+              >
+                incl. {summary.nonReimbursableMad.toFixed(0)} non-cov.
+              </span>
+            )}
           </div>
         </div>
 
@@ -356,50 +368,80 @@ export function MedicalBudgetHubCard({
                         </span>
                         <span className="text-[10px] text-gray-400 block">
                           paid {claim.grossPaidMad.toFixed(0)}
+                          {claim.nonReimbursableAmountMad > 0
+                            ? ` · ${claim.nonReimbursableAmountMad.toFixed(0)} non-cov.`
+                            : ''}
                         </span>
                       </div>
                     </div>
 
                     {isReimbursing && claim.debtId ? (
-                      <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                        <Input
-                          type="number"
-                          step="0.01"
-                          min="0.01"
-                          aria-label="Actual reimbursed amount in MAD"
-                          value={actualAmountInput}
-                          onChange={(e) => setActualAmountInput(e.target.value)}
-                          className="w-24 h-7 text-xs font-mono tabular-nums"
-                        />
-                        <Select
-                          aria-label="Destination wallet for reimbursement"
-                          value={targetWalletId}
-                          onChange={(e) => setTargetWalletId(e.target.value)}
-                          className="h-7 text-xs flex-1 min-w-[110px]"
-                        >
-                          {wallets.map((w) => (
-                            <option key={w.id} value={w.id}>
-                              {w.name}
-                            </option>
-                          ))}
-                        </Select>
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          data-testid="confirm-receive-medical-reimb-btn"
-                          onClick={() => handleConfirmReimbursement(claim.transactionId, claim.debtId!)}
-                          className="px-2.5 h-7 rounded-md text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white whitespace-nowrap cursor-pointer"
-                        >
-                          Confirm
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => setReimbursingTxId(null)}
-                          className="px-2 h-7 rounded-md text-xs text-gray-500 hover:text-gray-800 dark:hover:text-gray-200 cursor-pointer"
-                        >
-                          Cancel
-                        </button>
+                      <div className="space-y-1.5 pt-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Input
+                            type="number"
+                            step="0.01"
+                            min="0.01"
+                            aria-label="Actual reimbursed amount in MAD"
+                            value={actualAmountInput}
+                            onChange={(e) => setActualAmountInput(e.target.value)}
+                            className="w-24 h-7 text-xs font-mono tabular-nums"
+                          />
+                          <Select
+                            aria-label="Destination wallet for reimbursement"
+                            value={targetWalletId}
+                            onChange={(e) => setTargetWalletId(e.target.value)}
+                            className="h-7 text-xs flex-1 min-w-[110px]"
+                          >
+                            {wallets.map((w) => (
+                              <option key={w.id} value={w.id}>
+                                {w.name}
+                              </option>
+                            ))}
+                          </Select>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            data-testid="confirm-receive-medical-reimb-btn"
+                            onClick={() => handleConfirmReimbursement(claim.transactionId, claim.debtId!)}
+                            className="px-2.5 h-7 rounded-md text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white whitespace-nowrap cursor-pointer"
+                          >
+                            Confirm
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => {
+                              setReimbursingTxId(null);
+                              setCloseClaimOnPartial(true);
+                            }}
+                            className="px-2 h-7 rounded-md text-xs text-gray-500 hover:text-gray-800 dark:hover:text-gray-200 cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                        {(() => {
+                          const parsedAmt = Number.parseFloat(actualAmountInput);
+                          const diff =
+                            Number.isFinite(parsedAmt) && parsedAmt > 0
+                              ? claim.remainingReimbursementMad - parsedAmt
+                              : 0;
+                          if (diff <= 0.01) return null;
+                          return (
+                            <label className="flex items-start gap-1.5 text-[11px] text-amber-700 dark:text-amber-300 cursor-pointer select-none">
+                              <input
+                                type="checkbox"
+                                checked={closeClaimOnPartial}
+                                onChange={(e) => setCloseClaimOnPartial(e.target.checked)}
+                                className="mt-0.5 rounded border-amber-400 text-rose-600 focus:ring-rose-500"
+                              />
+                              <span>
+                                Close claim &amp; count remaining{' '}
+                                <strong className="font-mono tabular-nums">{diff.toFixed(2)} MAD</strong> as non-covered / out-of-pocket (uncheck if waiting for a second payment)
+                              </span>
+                            </label>
+                          );
+                        })()}
                       </div>
                     ) : (
                       <div className="flex flex-wrap items-center gap-2 pt-0.5">
@@ -429,6 +471,7 @@ export function MedicalBudgetHubCard({
                             onClick={() => {
                               setReimbursingTxId(claim.transactionId);
                               setActualAmountInput(claim.remainingReimbursementMad.toFixed(2));
+                              setCloseClaimOnPartial(true);
                             }}
                             className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 hover:underline whitespace-nowrap cursor-pointer"
                           >

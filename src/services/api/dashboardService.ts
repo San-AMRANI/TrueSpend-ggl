@@ -477,7 +477,11 @@ export const dashboardService = {
     }>('/api/settings', payload, token),
   updateMedicalClaimStatus: (
     transactionId: string,
-    payload: { claimStatus: string; actualReimbursedMad?: number | null },
+    payload: {
+      claimStatus: string;
+      actualReimbursedMad?: number | null;
+      nonReimbursableDeltaMad?: number | null;
+    },
     token: string | null
   ) =>
     apiClient.patch<{ message: string; transactionId: string; medicalClaim: any }>(

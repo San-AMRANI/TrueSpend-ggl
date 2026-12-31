@@ -64,7 +64,7 @@ export const LIVE_VOICE_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
         reimbursableAmount: {
           type: Type.NUMBER,
           description:
-            'Optional expected reimbursement amount (e.g. medical insurance 90% share) when logging a reimbursable expense.',
+            'Optional expected reimbursement amount in MAD when logging a reimbursable expense. IMPORTANT for pharmacy/medical: set to 0 (or omit) if the medicine is NOT reimbursed/covered (hors-liste ANAM, OTC, parapharmacy). For mixed pharmacy receipts, calculate reimbursement ONLY on the covered portion, never on non-reimbursed medicines.',
         },
         currency: {
           type: Type.STRING,

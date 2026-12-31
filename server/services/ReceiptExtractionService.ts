@@ -150,6 +150,7 @@ Notes on rules:
 - Amount should be the final Total (TTC / Net to pay) as a number.
 - Date should be formatted as YYYY-MM-DD.
 - Category must match the closest emoji category from the listed options.
+- For pharmacy receipts, if any items appear non-reimbursable (parapharmacy, vitamins, supplements, OTC, or marked NR/non remboursable), mention their names/subtotals briefly in "notes" so the user can enter the non-covered portion.
 - If amount or merchant cannot be detected, list them in the "missing" array and set confidence lower.`;
 
   parts.push({ text: promptText });
