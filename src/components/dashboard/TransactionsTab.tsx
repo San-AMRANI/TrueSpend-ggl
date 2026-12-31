@@ -171,6 +171,75 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
 
   // Inspector modal state
   const [inspectingTx, setInspectingTx] = useState<Transaction | null>(null);
+  const [medSettleOpen, setMedSettleOpen] = useState(false);
+  const [medSettleOutcome, setMedSettleOutcome] = useState<'covered' | 'partial' | 'not_covered'>('covered');
+  const [medSettleAmount, setMedSettleAmount] = useState('');
+  const [medSettleWalletId, setMedSettleWalletId] = useState<string>('');
+  const [medSettleCloseClaim, setMedSettleCloseClaim] = useState(true);
+  const [medSettleBusy, setMedSettleBusy] = useState(false);
+  const [medSettleError, setMedSettleError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setMedSettleOpen(false);
+    setMedSettleOutcome('covered');
+    setMedSettleAmount('');
+    setMedSettleCloseClaim(true);
+    setMedSettleError(null);
+    const defaultWallet =
+      wallets.find((w) => w.type === 'Bank')?.id || wallets[0]?.id || '';
+    setMedSettleWalletId(defaultWallet);
+  }, [inspectingTx?.id, wallets]);
+
+  useEffect(() => {
+    if (!inspectingTx) return;
+    const latest = transactions.find((t) => t.id === inspectingTx.id);
+    if (latest && latest !== inspectingTx) {
+      setInspectingTx(latest);
+    }
+  }, [transactions, inspectingTx]);
+
+  const handleConfirmInspectorMedicalSettle = async (debtId: string) => {
+    if (!token) return;
+    const amt = medSettleOutcome === 'not_covered' ? 0 : Number.parseFloat(medSettleAmount);
+    const effectiveClose = medSettleOutcome === 'not_covered' ? true : medSettleCloseClaim;
+    if (!Number.isFinite(amt) || amt < 0) {
+      setMedSettleError('Enter a valid amount.');
+      return;
+    }
+    if (amt <= 0 && !effectiveClose) {
+      setMedSettleError('Enter a positive amount or select Not Covered (0).');
+      return;
+    }
+    const resolvedWallet = medSettleWalletId || wallets[0]?.id || '';
+    if (amt > 0 && !resolvedWallet) {
+      setMedSettleError('Select a destination wallet.');
+      return;
+    }
+    setMedSettleBusy(true);
+    setMedSettleError(null);
+    try {
+      await dashboardService.settleDebt(
+        debtId,
+        amt,
+        token,
+        '🩺 Health & Medical',
+        amt > 0 ? resolvedWallet : undefined,
+        {
+          closeAsFinalSettlement: effectiveClose,
+          reason:
+            amt <= 0.001
+              ? 'Not covered by insurance'
+              : 'Non-reimbursed medicine / insurer deduction',
+        }
+      );
+      setMedSettleOpen(false);
+      await fetchData();
+    } catch (err: any) {
+      setMedSettleError(err?.message || 'Failed to settle medical claim.');
+    } finally {
+      setMedSettleBusy(false);
+    }
+  };
 
   // Declare Purchase as Physical / External Asset modal state
   const [declaringAssetTx, setDeclaringAssetTx] = useState<Transaction | null>(null);
@@ -1101,80 +1170,287 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
               )}
 
               {/* Medical Insurance Claim Details Card */}
-              {inspectingTx.medicalClaim && (
-                <div className="rounded-xl border border-rose-200/80 dark:border-rose-900/50 bg-rose-50/40 dark:bg-rose-950/20 p-4 space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-rose-800 dark:text-rose-300">
-                      Medical Insurance Claim · {inspectingTx.medicalClaim.insurerName}
-                    </span>
-                    <span className="text-xs font-semibold capitalize text-gray-700 dark:text-gray-300">
-                      {inspectingTx.medicalClaim.claimStatus.replace('_', ' ')}
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-3 gap-2 text-xs font-mono tabular-nums pt-1 border-t border-rose-200/60 dark:border-rose-900/40">
-                    <div>
-                      <span className="text-[11px] font-sans text-gray-500 block">Paid Gross</span>
-                      <span className="font-semibold text-gray-900 dark:text-gray-100">
-                        {Number.parseFloat(inspectingTx.amount).toFixed(2)} MAD
+              {inspectingTx.medicalClaim && (() => {
+                const claim = inspectingTx.medicalClaim;
+                const openRecSplit = (inspectingTx.splits || []).find(
+                  (s) =>
+                    s.linkedDebtType === 'Receivable' &&
+                    s.linkedContactId &&
+                    Number.parseFloat(s.remainingBalance || '0') > 0.01
+                );
+                const isClaimPending =
+                  claim.claimStatus === 'draft' || claim.claimStatus === 'submitted';
+                const grossPaid = Number.parseFloat(inspectingTx.amount) || 0;
+                const openRemaining = openRecSplit
+                  ? Number.parseFloat(openRecSplit.remainingBalance || '0')
+                  : 0;
+                const openSplitReimb = openRecSplit
+                  ? Number.parseFloat(openRecSplit.reimbursableAmount || '0')
+                  : claim.expectedReimbursementMad;
+                const alreadyReceived = Math.max(0, openSplitReimb - openRemaining);
+                const maxAllowedNow = Math.max(openRemaining, Math.max(0, grossPaid - alreadyReceived));
+                const parsedAmt =
+                  medSettleOutcome === 'not_covered' ? 0 : Number.parseFloat(medSettleAmount);
+                const validAmt = Number.isFinite(parsedAmt) && parsedAmt >= 0 ? parsedAmt : 0;
+                const diffFromEstimate = openRemaining - validAmt;
+                const projectedNetCost = Math.max(0, grossPaid - (alreadyReceived + validAmt));
+
+                return (
+                  <div className="rounded-xl border border-rose-200/80 dark:border-rose-900/50 bg-rose-50/40 dark:bg-rose-950/20 p-4 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="text-xs font-semibold text-rose-800 dark:text-rose-300">
+                          Medical Insurance Claim · {claim.insurerName}
+                        </span>
+                        {claim.coveragePendingVerification && isClaimPending && (
+                          <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300">
+                            Verify coverage at settlement
+                          </span>
+                        )}
+                      </div>
+                      <span className="text-xs font-semibold capitalize text-gray-700 dark:text-gray-300">
+                        {claim.claimStatus.replace('_', ' ')}
                       </span>
                     </div>
-                    <div>
-                      <span className="text-[11px] font-sans text-gray-500 block">
-                        {inspectingTx.medicalClaim.claimStatus === 'reimbursed' &&
-                        inspectingTx.medicalClaim.actualReimbursedMad != null
-                          ? 'Actual Reimb.'
-                          : 'Expected Reimb.'}
-                      </span>
-                      <span className="font-semibold text-emerald-700 dark:text-emerald-400">
-                        {(inspectingTx.medicalClaim.claimStatus === 'reimbursed' &&
-                        inspectingTx.medicalClaim.actualReimbursedMad != null
-                          ? inspectingTx.medicalClaim.actualReimbursedMad
-                          : inspectingTx.medicalClaim.expectedReimbursementMad
-                        ).toFixed(2)}{' '}
-                        MAD
-                      </span>
+                    <div className="grid grid-cols-3 gap-2 text-xs font-mono tabular-nums pt-1 border-t border-rose-200/60 dark:border-rose-900/40">
+                      <div>
+                        <span className="text-[11px] font-sans text-gray-500 block">Paid Gross</span>
+                        <span className="font-semibold text-gray-900 dark:text-gray-100">
+                          {grossPaid.toFixed(2)} MAD
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-[11px] font-sans text-gray-500 block">
+                          {(claim.claimStatus === 'reimbursed' || claim.claimStatus === 'rejected') &&
+                          claim.actualReimbursedMad != null
+                            ? 'Actual Reimb.'
+                            : 'Expected Reimb.'}
+                        </span>
+                        <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                          {((claim.claimStatus === 'reimbursed' || claim.claimStatus === 'rejected') &&
+                          claim.actualReimbursedMad != null
+                            ? claim.actualReimbursedMad
+                            : claim.expectedReimbursementMad
+                          ).toFixed(2)}{' '}
+                          MAD
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-[11px] font-sans text-gray-500 block">Your Net Cost</span>
+                        <span className="font-semibold text-rose-700 dark:text-rose-300">
+                          {netExpenseOf(inspectingTx).toFixed(2)} MAD
+                        </span>
+                      </div>
                     </div>
-                    <div>
-                      <span className="text-[11px] font-sans text-gray-500 block">Your Net Cost</span>
-                      <span className="font-semibold text-rose-700 dark:text-rose-300">
-                        {netExpenseOf(inspectingTx).toFixed(2)} MAD
-                      </span>
-                    </div>
-                  </div>
-                  {((inspectingTx.medicalClaim.nonReimbursableAmountMad ?? 0) > 0 ||
-                    inspectingTx.medicalClaim.claimStatus === 'uncovered' ||
-                    inspectingTx.medicalClaim.medicineTier === 'otc') && (
-                    <div className="flex items-center justify-between text-[11px] pt-1 border-t border-rose-200/50 dark:border-rose-900/30">
-                      <span className="text-rose-700 dark:text-rose-300 font-medium">
-                        Non-reimbursed / uncovered portion (0%)
-                      </span>
-                      <span className="font-mono tabular-nums font-semibold text-rose-700 dark:text-rose-300">
-                        {(
-                          (inspectingTx.medicalClaim.nonReimbursableAmountMad ?? 0) > 0
-                            ? inspectingTx.medicalClaim.nonReimbursableAmountMad!
-                            : Number.parseFloat(inspectingTx.amount) || 0
-                        ).toFixed(2)}{' '}
-                        MAD
-                      </span>
-                    </div>
-                  )}
-                  {inspectingTx.medicalClaim.calculationBasis && (
-                    <p className="text-[11px] text-gray-600 dark:text-gray-400 leading-relaxed">
-                      {inspectingTx.medicalClaim.calculationBasis}
-                    </p>
-                  )}
-                  {inspectingTx.medicalClaim.dossierDeadlineDate &&
-                    inspectingTx.medicalClaim.claimStatus !== 'reimbursed' &&
-                    inspectingTx.medicalClaim.claimStatus !== 'rejected' && (
-                      <p className="text-[11px] text-gray-600 dark:text-gray-400">
-                        Dossier submission deadline:{' '}
-                        <strong className="font-mono tabular-nums text-gray-900 dark:text-gray-100">
-                          {inspectingTx.medicalClaim.dossierDeadlineDate}
-                        </strong>
+                    {((claim.nonReimbursableAmountMad ?? 0) > 0 ||
+                      claim.claimStatus === 'uncovered' ||
+                      claim.claimStatus === 'rejected' ||
+                      claim.medicineTier === 'otc') && (
+                      <div className="flex items-center justify-between text-[11px] pt-1 border-t border-rose-200/50 dark:border-rose-900/30">
+                        <span className="text-rose-700 dark:text-rose-300 font-medium">
+                          Non-reimbursed / uncovered portion (0%)
+                        </span>
+                        <span className="font-mono tabular-nums font-semibold text-rose-700 dark:text-rose-300">
+                          {(
+                            (claim.nonReimbursableAmountMad ?? 0) > 0
+                              ? claim.nonReimbursableAmountMad!
+                              : grossPaid
+                          ).toFixed(2)}{' '}
+                          MAD
+                        </span>
+                      </div>
+                    )}
+                    {claim.calculationBasis && (
+                      <p className="text-[11px] text-gray-600 dark:text-gray-400 leading-relaxed">
+                        {claim.calculationBasis}
                       </p>
                     )}
-                </div>
-              )}
+                    {claim.dossierDeadlineDate &&
+                      claim.claimStatus !== 'reimbursed' &&
+                      claim.claimStatus !== 'rejected' && (
+                        <p className="text-[11px] text-gray-600 dark:text-gray-400">
+                          Dossier submission deadline:{' '}
+                          <strong className="font-mono tabular-nums text-gray-900 dark:text-gray-100">
+                            {claim.dossierDeadlineDate}
+                          </strong>
+                        </p>
+                      )}
+
+                    {/* Inline Coverage Verification & Settlement inside Transaction Details */}
+                    {isClaimPending && openRecSplit && openRecSplit.linkedContactId && (
+                      <div className="pt-2 border-t border-rose-200/60 dark:border-rose-900/40">
+                        {!medSettleOpen ? (
+                          <button
+                            type="button"
+                            data-testid="tx-inspector-settle-medical-btn"
+                            onClick={() => {
+                              setMedSettleOpen(true);
+                              setMedSettleOutcome('covered');
+                              setMedSettleAmount(openRemaining.toFixed(2));
+                              setMedSettleCloseClaim(true);
+                              setMedSettleError(null);
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white transition-colors cursor-pointer"
+                          >
+                            <CheckCircle2 className="h-3.5 w-3.5" />
+                            Settle / Check Coverage
+                          </button>
+                        ) : (
+                          <div className="space-y-2.5 rounded-lg bg-white/90 dark:bg-gray-900/80 border border-rose-200/70 dark:border-rose-800/60 p-3">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-semibold text-gray-900 dark:text-gray-100">
+                                Verify Coverage &amp; Settle Claim
+                              </span>
+                              <button
+                                type="button"
+                                disabled={medSettleBusy}
+                                onClick={() => setMedSettleOpen(false)}
+                                className="text-xs text-gray-500 hover:text-gray-800 dark:hover:text-gray-200 cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                            <div className="grid grid-cols-3 gap-1.5">
+                              <button
+                                type="button"
+                                disabled={medSettleBusy}
+                                onClick={() => {
+                                  setMedSettleOutcome('covered');
+                                  setMedSettleAmount(openRemaining.toFixed(2));
+                                  setMedSettleCloseClaim(true);
+                                }}
+                                className={`px-2 py-1.5 rounded text-[11px] font-semibold cursor-pointer ${
+                                  medSettleOutcome === 'covered'
+                                    ? 'bg-emerald-600 text-white'
+                                    : 'bg-gray-100 dark:bg-gray-800 text-gray-700 dark:text-gray-300'
+                                }`}
+                              >
+                                Covered ({openRemaining.toFixed(0)})
+                              </button>
+                              <button
+                                type="button"
+                                disabled={medSettleBusy}
+                                onClick={() => {
+                                  setMedSettleOutcome('partial');
+                                  if (!medSettleAmount || Number.parseFloat(medSettleAmount) <= 0) {
+                                    setMedSettleAmount((openRemaining / 2).toFixed(2));
+                                  }
+                                  setMedSettleCloseClaim(true);
+                                }}
+                                className={`px-2 py-1.5 rounded text-[11px] font-semibold cursor-pointer ${
+                                  medSettleOutcome === 'partial'
+                                    ? 'bg-amber-600 text-white'
+                                    : 'bg-gray-100 dark:bg-gray-800 text-gray-700 dark:text-gray-300'
+                                }`}
+                              >
+                                Partial
+                              </button>
+                              <button
+                                type="button"
+                                disabled={medSettleBusy}
+                                onClick={() => {
+                                  setMedSettleOutcome('not_covered');
+                                  setMedSettleAmount('0');
+                                  setMedSettleCloseClaim(true);
+                                }}
+                                className={`px-2 py-1.5 rounded text-[11px] font-semibold cursor-pointer ${
+                                  medSettleOutcome === 'not_covered'
+                                    ? 'bg-rose-600 text-white'
+                                    : 'bg-gray-100 dark:bg-gray-800 text-gray-700 dark:text-gray-300'
+                                }`}
+                              >
+                                Not Covered (0)
+                              </button>
+                            </div>
+
+                            {medSettleOutcome !== 'not_covered' ? (
+                              <div className="flex flex-wrap items-center gap-2">
+                                <Input
+                                  type="number"
+                                  step="0.01"
+                                  min="0"
+                                  max={maxAllowedNow.toFixed(2)}
+                                  aria-label="Actual reimbursement received"
+                                  value={medSettleAmount}
+                                  onChange={(e) => {
+                                    setMedSettleAmount(e.target.value);
+                                    const n = Number.parseFloat(e.target.value);
+                                    if (Number.isFinite(n)) {
+                                      if (n <= 0) setMedSettleOutcome('not_covered');
+                                      else if (Math.abs(n - openRemaining) <= 0.01) setMedSettleOutcome('covered');
+                                      else setMedSettleOutcome('partial');
+                                    }
+                                  }}
+                                  className="w-28 h-8 text-xs font-mono tabular-nums"
+                                />
+                                <Select
+                                  aria-label="Destination wallet"
+                                  value={medSettleWalletId}
+                                  onChange={(e) => setMedSettleWalletId(e.target.value)}
+                                  className="h-8 text-xs flex-1 min-w-[130px]"
+                                >
+                                  {wallets.map((w) => (
+                                    <option key={w.id} value={w.id}>
+                                      {w.name}
+                                    </option>
+                                  ))}
+                                </Select>
+                              </div>
+                            ) : (
+                              <p className="text-[11px] text-rose-700 dark:text-rose-300">
+                                <strong className="font-mono">0 MAD</strong> added to wallet · clears{' '}
+                                <strong className="font-mono">{openRemaining.toFixed(0)} MAD</strong> receivable · full{' '}
+                                <strong className="font-mono">{projectedNetCost.toFixed(0)} MAD</strong> counted in Health budget.
+                              </p>
+                            )}
+
+                            {medSettleOutcome !== 'not_covered' && diffFromEstimate > 0.01 && (
+                              <label className="flex items-start gap-1.5 text-[11px] text-amber-700 dark:text-amber-300 cursor-pointer select-none">
+                                <input
+                                  type="checkbox"
+                                  checked={medSettleCloseClaim}
+                                  onChange={(e) => setMedSettleCloseClaim(e.target.checked)}
+                                  className="mt-0.5 rounded border-amber-400 text-rose-600 focus:ring-rose-500"
+                                />
+                                <span>
+                                  Close claim &amp; count remaining{' '}
+                                  <strong className="font-mono">{diffFromEstimate.toFixed(2)} MAD</strong> as non-covered out-of-pocket
+                                </span>
+                              </label>
+                            )}
+
+                            {medSettleError && (
+                              <p className="text-[11px] text-rose-600 dark:text-rose-400">{medSettleError}</p>
+                            )}
+
+                            <div className="flex items-center justify-between gap-2 pt-1">
+                              <span className="text-[11px] font-mono text-gray-500">
+                                Net Health cost: {projectedNetCost.toFixed(0)} MAD
+                              </span>
+                              <button
+                                type="button"
+                                disabled={medSettleBusy || (medSettleOutcome !== 'not_covered' && validAmt <= 0)}
+                                onClick={() => handleConfirmInspectorMedicalSettle(openRecSplit.linkedContactId!)}
+                                className={`px-3 py-1.5 rounded-lg text-xs font-semibold text-white cursor-pointer ${
+                                  medSettleOutcome === 'not_covered'
+                                    ? 'bg-rose-600 hover:bg-rose-700'
+                                    : 'bg-emerald-600 hover:bg-emerald-700'
+                                }`}
+                              >
+                                {medSettleBusy
+                                  ? 'Settling…'
+                                  : medSettleOutcome === 'not_covered'
+                                  ? 'Confirm Not Covered'
+                                  : 'Confirm Settlement'}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* Split & Debt Breakdown Card */}
               {((inspectingTx.splits && inspectingTx.splits.length > 0) ||

@@ -10,18 +10,33 @@ export function useDebtActions({ token, refreshLedger }: UseDebtActionsParams) {
     debtId: string,
     amount: number,
     category?: string,
-    walletId?: string
+    walletId?: string,
+    options?: { closeAsFinalSettlement?: boolean; reason?: string; note?: string }
   ) => {
     try {
-      await dashboardService.settleDebt(debtId, amount, token, category, walletId);
+      const res = await dashboardService.settleDebt(debtId, amount, token, category, walletId, options);
       await refreshLedger();
+      const settledAmt = res?.settledAmount ?? amount;
+      const waivedAmt = res?.waivedAmount ?? 0;
+      const toastMsg =
+        settledAmt <= 0.001 && options?.closeAsFinalSettlement
+          ? 'Marked not covered (0 MAD) — receivable cleared & full cost counted in Health budget.'
+          : waivedAmt > 0.01
+            ? `Received ${settledAmt.toFixed(2)} MAD; ${waivedAmt.toFixed(2)} MAD non-covered moved to out-of-pocket spend.`
+            : `Settled ${settledAmt.toFixed(2)} MAD in wallet.`;
       window.dispatchEvent(
         new CustomEvent('truespend:toast', {
-          detail: { message: `Settled ${amount.toFixed(2)} MAD in wallet.`, type: 'success' },
+          detail: { message: toastMsg, type: 'success' },
         })
       );
-    } catch (e) {
+    } catch (e: any) {
       console.error('Error settling debt:', e);
+      window.dispatchEvent(
+        new CustomEvent('truespend:toast', {
+          detail: { message: e?.message || 'Failed to settle debt.', type: 'error' },
+        })
+      );
+      throw e;
     }
   };
 

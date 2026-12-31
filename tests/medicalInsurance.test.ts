@@ -8,9 +8,11 @@ import {
   getInsurerDisplayName,
   parseMedicalClaimJson,
   parseMedicalInsuranceJson,
+  reconcileMedicalClaimSettlement,
   sanitizeMedicalClaim,
   sanitizeMedicalInsuranceProfile,
   summarizeMedicalPeriod,
+  type MedicalClaimMetadata,
   type MedicalInsuranceProfile,
 } from '../src/lib/medicalInsurance.js';
 import { computeSmartPatternBudget } from '../src/lib/smartPatternBudget.js';
@@ -646,5 +648,133 @@ test('sanitizeMedicalClaim and summarizeMedicalPeriod accurately aggregate non-r
   assert.equal(summary.pendingClaims[0].nonReimbursableAmountMad, 150);
   assert.equal(summary.byCareType[0].nonReimbursableMad, 330);
 });
+
+test('reconcileMedicalClaimSettlement handles 300 MAD prescription across Not Covered, Partial, Full, Excess, and Two-Step payouts', () => {
+  const baseClaim: MedicalClaimMetadata = {
+    careType: 'pharmacy',
+    settlementMode: 'advance_claim',
+    planId: 'sanlam_amc_executive',
+    insurerName: 'Sanlam Maroc (AMC)',
+    medicineTier: 'standard',
+    expectedReimbursementMad: 270,
+    estimatedRatePct: 90,
+    calculationBasis: 'Estimated 90% on 300 MAD prescription (verify coverage at settlement)',
+    dossierDeadlineDate: '2026-09-10',
+    claimStatus: 'draft',
+    coveragePendingVerification: true,
+  };
+
+  // 1. Not Covered (0 MAD): full 300 MAD becomes out-of-pocket Health spend, receivable cleared, claim rejected
+  const notCovered = reconcileMedicalClaimSettlement({
+    grossPaidMad: 300,
+    currentSplitReimbursableMad: 270,
+    currentDebtRemainingMad: 270,
+    receivedNowMad: 0,
+    closeAsFinalSettlement: true,
+    existingClaim: baseClaim,
+  });
+  assert.equal(notCovered.effectiveReceivedNowMad, 0);
+  assert.equal(notCovered.cumulativeReimbursedMad, 0);
+  assert.equal(notCovered.nextDebtRemainingMad, 0);
+  assert.equal(notCovered.nextDebtStatus, 'Cleared');
+  assert.equal(notCovered.nextSplitReimbursableMad, 0);
+  assert.equal(notCovered.waivedVarianceMad, 270);
+  assert.equal(notCovered.netOutOfPocketMad, 300);
+  assert.equal(notCovered.nonReimbursableAmountMad, 300);
+  assert.equal(notCovered.nextClaimStatus, 'rejected');
+  assert.equal(Boolean(notCovered.updatedClaim?.coveragePendingVerification), false);
+  assert.equal(notCovered.updatedClaim?.actualReimbursedMad, 0);
+
+  // 2. Partial (180 MAD received) & Closed: 90 MAD waived as non-covered, net out-of-pocket = 120 MAD
+  const partialClosed = reconcileMedicalClaimSettlement({
+    grossPaidMad: 300,
+    currentSplitReimbursableMad: 270,
+    currentDebtRemainingMad: 270,
+    receivedNowMad: 180,
+    closeAsFinalSettlement: true,
+    existingClaim: baseClaim,
+  });
+  assert.equal(partialClosed.effectiveReceivedNowMad, 180);
+  assert.equal(partialClosed.cumulativeReimbursedMad, 180);
+  assert.equal(partialClosed.nextDebtRemainingMad, 0);
+  assert.equal(partialClosed.nextDebtStatus, 'Cleared');
+  assert.equal(partialClosed.nextSplitReimbursableMad, 180);
+  assert.equal(partialClosed.waivedVarianceMad, 90);
+  assert.equal(partialClosed.netOutOfPocketMad, 120);
+  assert.equal(partialClosed.nonReimbursableAmountMad, 90);
+  assert.equal(partialClosed.nextClaimStatus, 'reimbursed');
+  assert.equal(Boolean(partialClosed.updatedClaim?.coveragePendingVerification), false);
+
+  // 3. Full (270 MAD received): net out-of-pocket = 30 MAD, 0 waived
+  const fullPaid = reconcileMedicalClaimSettlement({
+    grossPaidMad: 300,
+    currentSplitReimbursableMad: 270,
+    currentDebtRemainingMad: 270,
+    receivedNowMad: 270,
+    closeAsFinalSettlement: true,
+    existingClaim: baseClaim,
+  });
+  assert.equal(fullPaid.effectiveReceivedNowMad, 270);
+  assert.equal(fullPaid.nextDebtRemainingMad, 0);
+  assert.equal(fullPaid.nextDebtStatus, 'Cleared');
+  assert.equal(fullPaid.nextSplitReimbursableMad, 270);
+  assert.equal(fullPaid.waivedVarianceMad, 0);
+  assert.equal(fullPaid.netOutOfPocketMad, 30);
+  assert.equal(fullPaid.nextClaimStatus, 'reimbursed');
+  assert.equal(Boolean(fullPaid.updatedClaim?.coveragePendingVerification), false);
+
+  // 4. Higher-than-estimated payout (estimated 180 MAD, insurer actually paid 270 MAD on 300 MAD bill)
+  const higherPayout = reconcileMedicalClaimSettlement({
+    grossPaidMad: 300,
+    currentSplitReimbursableMad: 180,
+    currentDebtRemainingMad: 180,
+    receivedNowMad: 270,
+    closeAsFinalSettlement: true,
+    existingClaim: { ...baseClaim, expectedReimbursementMad: 180, nonReimbursableAmountMad: 100 },
+  });
+  assert.equal(higherPayout.effectiveReceivedNowMad, 270);
+  assert.equal(higherPayout.excessTopUpMad, 90);
+  assert.equal(higherPayout.nextSplitReimbursableMad, 270);
+  assert.equal(higherPayout.nextDebtRemainingMad, 0);
+  assert.equal(higherPayout.nextDebtStatus, 'Cleared');
+  assert.equal(higherPayout.netOutOfPocketMad, 30);
+  assert.equal(higherPayout.nextClaimStatus, 'reimbursed');
+
+  // 5. Two-step AMO + Mutuelle payout: Step 1 receives 150 MAD (keep open), Step 2 receives 50 MAD & closes
+  const step1 = reconcileMedicalClaimSettlement({
+    grossPaidMad: 300,
+    currentSplitReimbursableMad: 270,
+    currentDebtRemainingMad: 270,
+    receivedNowMad: 150,
+    closeAsFinalSettlement: false,
+    existingClaim: baseClaim,
+  });
+  assert.equal(step1.effectiveReceivedNowMad, 150);
+  assert.equal(step1.nextDebtRemainingMad, 120);
+  assert.equal(step1.nextDebtStatus, 'Pending');
+  assert.equal(step1.nextSplitReimbursableMad, 270);
+  assert.equal(step1.waivedVarianceMad, 0);
+  assert.equal(step1.nextClaimStatus, 'submitted');
+
+  const step2 = reconcileMedicalClaimSettlement({
+    grossPaidMad: 300,
+    currentSplitReimbursableMad: step1.nextSplitReimbursableMad,
+    currentDebtRemainingMad: step1.nextDebtRemainingMad,
+    receivedNowMad: 50,
+    closeAsFinalSettlement: true,
+    existingClaim: step1.updatedClaim,
+  });
+  assert.equal(step2.effectiveReceivedNowMad, 50);
+  assert.equal(step2.cumulativeReimbursedMad, 200);
+  assert.equal(step2.nextDebtRemainingMad, 0);
+  assert.equal(step2.nextDebtStatus, 'Cleared');
+  assert.equal(step2.nextSplitReimbursableMad, 200);
+  assert.equal(step2.waivedVarianceMad, 70);
+  assert.equal(step2.netOutOfPocketMad, 100);
+  assert.equal(step2.nonReimbursableAmountMad, 70);
+  assert.equal(step2.nextClaimStatus, 'reimbursed');
+  assert.equal(Boolean(step2.updatedClaim?.coveragePendingVerification), false);
+});
+
 
 

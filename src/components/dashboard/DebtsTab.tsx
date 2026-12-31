@@ -34,7 +34,13 @@ interface DebtsTabProps {
   wallets?: DebtFormWalletOption[];
   budgets?: CategoryBudget[];
   fetchData: () => void;
-  handleSettle: (debtId: string, amount: number, category?: string, walletId?: string) => Promise<void> | void;
+  handleSettle: (
+    debtId: string,
+    amount: number,
+    category?: string,
+    walletId?: string,
+    options?: { closeAsFinalSettlement?: boolean; reason?: string; note?: string }
+  ) => Promise<void> | void;
   handleForgive?: (debtId: string, amount: number, reason?: string, note?: string) => Promise<void>;
   handleEditDebt: (debtId: string, currentAmount: string, currentContact: string, currentType: string) => void;
   handleDeleteDebt: (debtId: string) => void;
@@ -1079,8 +1085,8 @@ export const DebtsTab: React.FC<DebtsTabProps> = ({
         initialMode={settleModalMode}
         wallets={wallets}
         onClose={() => setSettlingDebt(null)}
-        onConfirm={async (debtId, amount, category, walletId) => {
-          await handleSettle(debtId, amount, category, walletId);
+        onConfirm={async (debtId, amount, category, walletId, options) => {
+          await handleSettle(debtId, amount, category, walletId, options);
         }}
         onForgive={
           handleForgive

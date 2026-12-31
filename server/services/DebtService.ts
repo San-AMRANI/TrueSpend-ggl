@@ -5,6 +5,11 @@ import { debtRepository } from '../repositories/DebtRepository.js';
 import { transactionRepository } from '../repositories/TransactionRepository.js';
 import { walletService } from './WalletService.js';
 import { coreAuditService } from './CoreAuditService.js';
+import { normalizeCategory } from '../../src/lib/categories.js';
+import {
+  parseMedicalClaimJson,
+  reconcileMedicalClaimSettlement,
+} from '../../src/lib/medicalInsurance.js';
 
 export interface SettleDebtDTO {
   amount: number;
@@ -28,6 +33,12 @@ export interface SettleDebtDTO {
   category?: string;
   /** If true, waives/forgives the debt without creating a wallet reimbursement/repayment transaction. */
   isForgiven?: boolean;
+  /**
+   * When settling a Receivable (e.g. medical insurance claim), if true and actual received amount
+   * is less than remaining (including 0 MAD when not covered), atomically closes the receivable,
+   * rolls the unpaid difference into out-of-pocket budget spend, and updates the medical claim.
+   */
+  closeAsFinalSettlement?: boolean;
   reason?: string;
   note?: string;
 }
@@ -69,6 +80,8 @@ export class DebtService {
       //   while settlement is Expense with split.reimbursableAmount == 0.
       let originTransactionId: string | null = null;
       let originDescription: string | null = null;
+      let originGrossAmount: string | null = null;
+      let hasMedicalClaim = false;
 
       const cashSettlements = debtSplits
         .map((s) => {
@@ -83,6 +96,10 @@ export class DebtService {
 
           if (isOrigin) {
             originTransactionId = tx.id;
+            originGrossAmount = String(tx.amount || '0');
+            hasMedicalClaim =
+              Boolean((tx as any).medicalClaimJson) ||
+              normalizeCategory(tx.category) === '🩺 Health & Medical';
             if (debt.type === 'Payable' && tx.type === 'Expense') {
               const paidNow = parseFloat(tx.amount as unknown as string) || 0;
               const origDebt = parseFloat(debt.originalAmount as unknown as string) || splitAmountNum;
@@ -197,6 +214,8 @@ export class DebtService {
         forgivenAmount: totalForgivenNum > 0.001 ? totalForgivenNum.toFixed(2) : undefined,
         originTransactionId,
         originDescription,
+        originGrossAmount,
+        hasMedicalClaim,
         earlySettlementSavingsMad: projectedRemainingInterest,
         estimatedMonthsRemaining: monthsRemaining,
         totalPayoffWithFeesMad: Number((remainingNum + feesAmt + projectedRemainingInterest).toFixed(2)),
@@ -233,7 +252,7 @@ export class DebtService {
     });
 
     // If this is a Receivable debt linked to an original Expense split, reduce the split's reimbursableAmount
-    // so the forgiven portion is no longer treated as a pending reimbursement.
+    // and synchronize any linked medical insurance claim so budgets immediately reflect out-of-pocket spend.
     if (debt.type === 'Receivable') {
       try {
         const linkedSplits = await transactionRepository.findSplitsByDebtId(debtId);
@@ -246,6 +265,23 @@ export class DebtService {
             await transactionRepository.updateSplit(s.id, {
               reimbursableAmount: String(nextReimb),
             });
+
+            const existingClaim = parseMedicalClaimJson((tx as any).medicalClaimJson);
+            if (existingClaim || normalizeCategory(tx.category) === '🩺 Health & Medical') {
+              const grossPaid = parseFloat(tx.amount as unknown as string) || 0;
+              const reconciled = reconcileMedicalClaimSettlement({
+                grossPaidMad: grossPaid,
+                currentDebtRemainingMad: currentRemaining,
+                currentSplitReimbursableMad: currentReimb,
+                receivedNowMad: 0,
+                closeAsFinalSettlement: newRemaining <= 0.001,
+                existingClaim,
+                insurerNameFallback: debt.contactName,
+              });
+              await transactionRepository.update(tx.id, userId, {
+                medicalClaimJson: JSON.stringify(reconciled.updatedClaim),
+              });
+            }
           }
         }
       } catch (e) {
@@ -294,21 +330,172 @@ export class DebtService {
         });
       }
 
-      const settleAmount = Number(dto.amount);
-      if (!Number.isFinite(settleAmount) || settleAmount <= 0) {
-        throw new Error('Settlement amount must be greater than zero.');
-      }
-
       const debt = await debtRepository.findByIdAndUserId(dto.debt_id, userId);
       if (!debt) {
         throw new Error('Debt not found');
       }
 
-      const currentRemaining = parseFloat(debt.remainingBalance as unknown as string);
-      const newRemaining = Math.max(0, Number((currentRemaining - settleAmount).toFixed(2)));
+      const rawAmount = Number(dto.amount);
+      const closeAsFinal = Boolean(dto.closeAsFinalSettlement);
+      if (!Number.isFinite(rawAmount) || rawAmount < 0) {
+        throw new Error('Settlement amount must be a valid non-negative number.');
+      }
+      if (rawAmount === 0 && !(debt.type === 'Receivable' && closeAsFinal)) {
+        throw new Error('Settlement amount must be greater than zero.');
+      }
+
+      const currentRemaining = parseFloat(debt.remainingBalance as unknown as string) || 0;
+      const currentOriginal = parseFloat(debt.originalAmount as unknown as string) || currentRemaining;
       const txType: 'Income' | 'Expense' = debt.type === 'Receivable' ? 'Income' : 'Expense';
       const txCategory = dto.category || (debt.type === 'Receivable' ? '🔙 Reimbursement' : '💳 Debt & Obligations');
-      const targetWalletId = await this.resolveOwnedWalletId(userId, dto.walletId);
+      const targetWalletId = rawAmount > 0 ? await this.resolveOwnedWalletId(userId, dto.walletId) : null;
+
+      // Inspect linked original Expense (if this is a Receivable such as a medical insurance claim)
+      let originExpenseTx: any = null;
+      let originExpenseSplit: any = null;
+      if (debt.type === 'Receivable') {
+        const linkedSplits = await transactionRepository.findSplitsByDebtId(dto.debt_id);
+        if (linkedSplits.length > 0) {
+          const allTxs = await transactionRepository.findAllByUserId(userId);
+          for (const s of linkedSplits) {
+            const candidate = allTxs.find((t) => t.id === s.transactionId);
+            if (candidate && candidate.type === 'Expense') {
+              originExpenseTx = candidate;
+              originExpenseSplit = s;
+              break;
+            }
+          }
+        }
+      }
+
+      const isMedicalOrInstitutionReceivable =
+        debt.type === 'Receivable' &&
+        (Boolean(originExpenseTx?.medicalClaimJson) ||
+          normalizeCategory(originExpenseTx?.category) === '🩺 Health & Medical' ||
+          String(debt.counterpartyType || '').toLowerCase() === 'institution');
+
+      if (debt.type === 'Receivable' && (isMedicalOrInstitutionReceivable || closeAsFinal)) {
+        const grossPaid = originExpenseTx
+          ? parseFloat(originExpenseTx.amount as unknown as string) || 0
+          : currentOriginal;
+        const currentSplitReimb = originExpenseSplit
+          ? parseFloat(originExpenseSplit.reimbursableAmount as unknown as string) || currentRemaining
+          : currentOriginal;
+        const existingClaim = originExpenseTx
+          ? parseMedicalClaimJson(originExpenseTx.medicalClaimJson)
+          : null;
+
+        const reconciled = reconcileMedicalClaimSettlement({
+          grossPaidMad: grossPaid,
+          currentDebtRemainingMad: currentRemaining,
+          currentSplitReimbursableMad: currentSplitReimb,
+          receivedNowMad: rawAmount,
+          closeAsFinalSettlement: closeAsFinal,
+          existingClaim,
+          insurerNameFallback: debt.contactName,
+        });
+
+        await db.transaction(async (txDb) => {
+          const nextOriginalAmount =
+            reconciled.excessTopUpMad > 0.001
+              ? Number((currentOriginal + reconciled.excessTopUpMad).toFixed(2))
+              : currentOriginal;
+
+          await debtRepository.update(
+            dto.debt_id!,
+            userId,
+            {
+              ...(reconciled.excessTopUpMad > 0.001 ? { originalAmount: String(nextOriginalAmount) } : {}),
+              remainingBalance: reconciled.nextDebtRemainingMad <= 0.001 ? '0' : String(reconciled.nextDebtRemainingMad),
+              status: reconciled.nextDebtStatus,
+            },
+            txDb
+          );
+
+          if (reconciled.effectiveReceivedNowMad > 0.001) {
+            const newTx = await transactionRepository.create(
+              {
+                userId,
+                amount: String(reconciled.effectiveReceivedNowMad),
+                type: txType,
+                walletId: targetWalletId,
+                category: txCategory,
+                notes: `Settlement for ${debt.contactName}`,
+              },
+              txDb
+            );
+
+            await transactionRepository.createSplit(
+              {
+                transactionId: newTx.id,
+                reimbursableAmount: String(reconciled.effectiveReceivedNowMad),
+                linkedContactId: dto.debt_id,
+              },
+              txDb
+            );
+
+            await coreAuditService.postJournalEntryForTransaction(
+              userId,
+              newTx,
+              {
+                idempotencyKey: `debt-settle-${newTx.id}`,
+                memo: `Debt settlement for ${debt.contactName}`,
+              },
+              txDb
+            );
+          }
+
+          if (originExpenseSplit) {
+            await transactionRepository.updateSplit(
+              originExpenseSplit.id,
+              { reimbursableAmount: String(reconciled.nextSplitReimbursableMad) },
+              txDb
+            );
+          }
+
+          if (
+            originExpenseTx &&
+            (existingClaim || normalizeCategory(originExpenseTx.category) === '🩺 Health & Medical')
+          ) {
+            await transactionRepository.update(
+              originExpenseTx.id,
+              userId,
+              { medicalClaimJson: JSON.stringify(reconciled.updatedClaim) },
+              txDb
+            );
+          }
+        });
+
+        if (reconciled.waivedVarianceMad > 0.001) {
+          await debtRepository.recordDebtForgiveness({
+            userId,
+            debtId: dto.debt_id,
+            contactName: debt.contactName,
+            amount: reconciled.waivedVarianceMad,
+            reason:
+              dto.reason ||
+              (reconciled.cumulativeReimbursedMad <= 0.001
+                ? 'Not covered by insurance'
+                : 'Non-reimbursed medicine / insurer deduction'),
+            note: dto.note,
+          });
+        }
+
+        return {
+          message:
+            reconciled.cumulativeReimbursedMad <= 0.001
+              ? 'Claim marked not covered — full cost counted in Health budget'
+              : 'Reimbursement settled and reconciled',
+          settledAmount: reconciled.effectiveReceivedNowMad,
+          waivedAmount: reconciled.waivedVarianceMad,
+          remainingBalance: reconciled.nextDebtRemainingMad,
+          status: reconciled.nextDebtStatus,
+          medicalClaim: reconciled.updatedClaim,
+        };
+      }
+
+      const settleAmount = rawAmount;
+      const newRemaining = Math.max(0, Number((currentRemaining - settleAmount).toFixed(2)));
 
       await db.transaction(async (txDb) => {
         await debtRepository.update(

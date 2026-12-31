@@ -11,12 +11,19 @@ interface SettleDebtModalProps {
   debt: Debt | null;
   initialMode?: 'settle' | 'forgive';
   onClose: () => void;
-  onConfirm: (debtId: string, amount: number, category?: string, walletId?: string) => Promise<void>;
+  onConfirm: (
+    debtId: string,
+    amount: number,
+    category?: string,
+    walletId?: string,
+    options?: { closeAsFinalSettlement?: boolean; reason?: string; note?: string }
+  ) => Promise<void>;
   onForgive?: (debtId: string, amount: number, reason?: string, note?: string) => Promise<void>;
   wallets?: { id: string; name: string }[];
 }
 
 const FORGIVENESS_REASONS = [
+  'Not covered by insurance',
   'Did me a favor / Mutual exchange',
   'Gave it up / Forgiven',
   'Gift / Treated them',
@@ -37,18 +44,33 @@ export const SettleDebtModal: React.FC<SettleDebtModalProps> = ({
   const [wallet, setWallet] = useState<string>(wallets?.[0]?.id || '');
   const [forgiveReason, setForgiveReason] = useState<string>(FORGIVENESS_REASONS[0]);
   const [forgiveNote, setForgiveNote] = useState<string>('');
+  const [closeAsFinalSettlement, setCloseAsFinalSettlement] = useState<boolean>(true);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+
+  const isInsuranceReceivable = Boolean(
+    debt &&
+      debt.type === 'Receivable' &&
+      (debt.hasMedicalClaim || String(debt.counterpartyType || '').toLowerCase() === 'institution')
+  );
 
   useEffect(() => {
     if (debt) {
       setMode(initialMode);
       setAmount(debt.remainingBalance);
-      const defaultCat = debt.type === 'Receivable' ? 'Reimbursement' : 'Debt Repayment';
+      const isIns =
+        debt.type === 'Receivable' &&
+        (debt.hasMedicalClaim || String(debt.counterpartyType || '').toLowerCase() === 'institution');
+      const defaultCat = isIns
+        ? '🩺 Health & Medical'
+        : debt.type === 'Receivable'
+          ? 'Reimbursement'
+          : 'Debt Repayment';
       setCategory(defaultCat);
       setWallet(wallets?.[0]?.id || '');
-      setForgiveReason(FORGIVENESS_REASONS[0]);
+      setForgiveReason(isIns ? 'Not covered by insurance' : FORGIVENESS_REASONS[1]);
       setForgiveNote('');
+      setCloseAsFinalSettlement(true);
       setError('');
     }
   }, [debt, wallets, initialMode]);
@@ -56,19 +78,47 @@ export const SettleDebtModal: React.FC<SettleDebtModalProps> = ({
   if (!debt) return null;
 
   const remaining = parseFloat(debt.remainingBalance) || 0;
-  const defaultCategoryLabel = debt.type === 'Receivable' ? 'Reimbursement' : 'Debt Repayment';
+  const originGross = parseFloat(debt.originGrossAmount || '0') || 0;
+  const maxSettleAllowed = isInsuranceReceivable && originGross > remaining ? originGross : remaining;
+  const defaultCategoryLabel = isInsuranceReceivable
+    ? '🩺 Health & Medical'
+    : debt.type === 'Receivable'
+      ? 'Reimbursement'
+      : 'Debt Repayment';
+
+  const parsedNumAmount = parseFloat(amount);
+  const unpaidDiff =
+    Number.isFinite(parsedNumAmount) && parsedNumAmount >= 0
+      ? Math.max(0, Number((remaining - parsedNumAmount).toFixed(2)))
+      : 0;
+  const isZeroNotCovered = isInsuranceReceivable && mode === 'settle' && Number.isFinite(parsedNumAmount) && parsedNumAmount === 0;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const numAmount = parseFloat(amount);
 
-    if (!Number.isFinite(numAmount) || numAmount <= 0) {
-      setError('Please enter an amount greater than 0');
-      return;
-    }
-    if (numAmount > remaining + 0.001) {
-      setError(`Amount cannot exceed remaining balance (${remaining.toFixed(2)} MAD)`);
-      return;
+    if (mode === 'forgive') {
+      if (!Number.isFinite(numAmount) || numAmount <= 0) {
+        setError('Please enter an amount greater than 0');
+        return;
+      }
+      if (numAmount > remaining + 0.001) {
+        setError(`Amount cannot exceed remaining balance (${remaining.toFixed(2)} MAD)`);
+        return;
+      }
+    } else {
+      if (!Number.isFinite(numAmount) || numAmount < 0) {
+        setError('Please enter a valid amount');
+        return;
+      }
+      if (numAmount === 0 && !isInsuranceReceivable) {
+        setError('Please enter an amount greater than 0');
+        return;
+      }
+      if (numAmount > maxSettleAllowed + 0.001) {
+        setError(`Amount cannot exceed ${maxSettleAllowed.toFixed(2)} MAD`);
+        return;
+      }
     }
 
     setLoading(true);
@@ -80,7 +130,25 @@ export const SettleDebtModal: React.FC<SettleDebtModalProps> = ({
         }
         await onForgive(debt.id, numAmount, forgiveReason, forgiveNote.trim() || undefined);
       } else {
-        await onConfirm(debt.id, numAmount, category || defaultCategoryLabel, wallet);
+        const shouldCloseFinal =
+          isInsuranceReceivable && (numAmount === 0 || (unpaidDiff > 0.01 && closeAsFinalSettlement) || numAmount >= remaining - 0.01);
+        await onConfirm(
+          debt.id,
+          numAmount,
+          category || defaultCategoryLabel,
+          wallet,
+          isInsuranceReceivable
+            ? {
+                closeAsFinalSettlement: shouldCloseFinal,
+                reason:
+                  numAmount === 0
+                    ? 'Not covered by insurance'
+                    : unpaidDiff > 0.01 && shouldCloseFinal
+                      ? 'Non-reimbursed medicine / insurer deduction'
+                      : undefined,
+              }
+            : undefined
+        );
       }
       onClose();
     } catch (err: any) {
@@ -144,24 +212,40 @@ export const SettleDebtModal: React.FC<SettleDebtModalProps> = ({
           )}
 
           <form onSubmit={handleSubmit} className="space-y-4">
-            {/* Amount + Quick Full/Half Buttons */}
+            {/* Amount + Quick Full/Half/Not Covered Buttons */}
             <div>
-              <div className="flex items-center justify-between mb-1">
+              <div className="flex flex-wrap items-center justify-between gap-1 mb-1">
                 <label className="text-xs font-medium text-gray-700 dark:text-gray-300">
-                  {mode === 'forgive' ? 'Amount to Free / Waive (MAD)' : 'Settlement Amount (MAD)'}
+                  {mode === 'forgive'
+                    ? 'Amount to Free / Waive (MAD)'
+                    : isInsuranceReceivable
+                      ? 'Actual Reimbursed by Insurer (MAD)'
+                      : 'Settlement Amount (MAD)'}
                 </label>
                 <div className="flex items-center gap-1">
+                  {isInsuranceReceivable && mode === 'settle' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAmount('0');
+                        setCloseAsFinalSettlement(true);
+                      }}
+                      className="text-[11px] font-medium px-2 py-0.5 rounded bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-900/50 transition-colors cursor-pointer"
+                    >
+                      Not Covered (0)
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => setAmount((remaining / 2).toFixed(2))}
-                    className="text-[11px] font-medium px-2 py-0.5 rounded bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-300 hover:bg-gray-200 dark:hover:bg-gray-700 transition-colors"
+                    className="text-[11px] font-medium px-2 py-0.5 rounded bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-300 hover:bg-gray-200 dark:hover:bg-gray-700 transition-colors cursor-pointer"
                   >
                     50% ({(remaining / 2).toFixed(0)} MAD)
                   </button>
                   <button
                     type="button"
                     onClick={() => setAmount(remaining.toFixed(2))}
-                    className="text-[11px] font-medium px-2 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-100 transition-colors"
+                    className="text-[11px] font-medium px-2 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-100 transition-colors cursor-pointer"
                   >
                     Full ({remaining.toFixed(0)} MAD)
                   </button>
@@ -170,13 +254,37 @@ export const SettleDebtModal: React.FC<SettleDebtModalProps> = ({
               <Input
                 type="number"
                 step="0.01"
-                min="0.01"
-                max={debt.remainingBalance}
+                min={isInsuranceReceivable && mode === 'settle' ? '0' : '0.01'}
+                max={mode === 'forgive' ? debt.remainingBalance : String(maxSettleAllowed)}
                 value={amount}
                 onChange={(e) => setAmount(e.target.value)}
                 required
               />
             </div>
+
+            {isInsuranceReceivable && mode === 'settle' && isZeroNotCovered && (
+              <div className="rounded-xl border border-rose-200/80 dark:border-rose-900/50 bg-rose-50/50 dark:bg-rose-950/20 p-3 text-xs text-rose-900 dark:text-rose-200 space-y-1">
+                <p className="font-semibold">Not Covered by {debt.contactName} (0 MAD)</p>
+                <p className="text-[11px] leading-relaxed">
+                  Clears this {remaining.toFixed(2)} MAD receivable without adding cash to your wallet, marks the medical claim as not covered, and counts the full expense in your Health &amp; Medical budget.
+                </p>
+              </div>
+            )}
+
+            {isInsuranceReceivable && mode === 'settle' && !isZeroNotCovered && unpaidDiff > 0.01 && (
+              <label className="flex items-start gap-2 rounded-xl border border-amber-200/80 dark:border-amber-900/50 bg-amber-50/50 dark:bg-amber-950/20 p-3 text-xs text-amber-900 dark:text-amber-200 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={closeAsFinalSettlement}
+                  onChange={(e) => setCloseAsFinalSettlement(e.target.checked)}
+                  className="mt-0.5 rounded border-amber-400 text-rose-600 focus:ring-rose-500"
+                />
+                <span className="leading-relaxed">
+                  Insurer excluded non-covered medicine(s): close claim &amp; count remaining{' '}
+                  <strong className="font-mono tabular-nums">{unpaidDiff.toFixed(2)} MAD</strong> as out-of-pocket Health spend (uncheck if waiting for a second AMO/Mutuelle payment).
+                </span>
+              </label>
+            )}
 
             {mode === 'forgive' ? (
               <>
@@ -217,7 +325,7 @@ export const SettleDebtModal: React.FC<SettleDebtModalProps> = ({
                   />
                 </div>
               </>
-            ) : (
+            ) : !isZeroNotCovered ? (
               <>
                 {/* Wallet */}
                 <div>
@@ -286,7 +394,7 @@ export const SettleDebtModal: React.FC<SettleDebtModalProps> = ({
                   </p>
                 </div>
               </>
-            )}
+            ) : null}
 
             {error && <p className="text-xs text-red-600 font-medium">{error}</p>}
 

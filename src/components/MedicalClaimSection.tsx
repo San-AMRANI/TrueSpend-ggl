@@ -42,6 +42,8 @@ interface MedicalClaimSectionProps {
   onChangeMedicineTier: (next: MedicalMedicineTier) => void;
   nonReimbursableAmountInput: string;
   onChangeNonReimbursableAmount: (next: string) => void;
+  coveragePendingVerification: boolean;
+  onChangeCoveragePendingVerification: (next: boolean) => void;
   reimbursementOverride: string | null;
   onChangeReimbursementOverride: (next: string | null) => void;
   transactions?: Transaction[];
@@ -64,6 +66,8 @@ export function MedicalClaimSection({
   onChangeMedicineTier,
   nonReimbursableAmountInput,
   onChangeNonReimbursableAmount,
+  coveragePendingVerification,
+  onChangeCoveragePendingVerification,
   reimbursementOverride,
   onChangeReimbursementOverride,
   transactions = [],
@@ -627,6 +631,21 @@ export function MedicalClaimSection({
 
         {canClaim && settlementMode === 'advance_claim' && (
           <>
+            {/* Uncertain Coverage Toggle (Check Coverage When Settling Reimbursement) */}
+            <label className="flex items-start gap-2 rounded-lg border border-amber-200/80 dark:border-amber-900/50 bg-amber-50/45 dark:bg-amber-950/20 px-2.5 py-2 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                disabled={disabled}
+                data-testid="medical-verify-at-settlement-checkbox"
+                checked={coveragePendingVerification}
+                onChange={(e) => onChangeCoveragePendingVerification(e.target.checked)}
+                className="mt-0.5 rounded border-amber-400 text-rose-600 focus:ring-rose-500"
+              />
+              <span className="text-[11px] text-amber-900 dark:text-amber-200 leading-snug">
+                <strong className="font-semibold">Not sure yet which medicines are covered</strong> — flag to verify &amp; reconcile when {insurerName} settles (full, partial, or 0 MAD not covered).
+              </span>
+            </label>
+
             {/* Mixed Receipt: Non-Reimbursed / Non-Covered Portion (0%) */}
             <div className="flex items-center justify-between gap-3">
               <div className="min-w-0">

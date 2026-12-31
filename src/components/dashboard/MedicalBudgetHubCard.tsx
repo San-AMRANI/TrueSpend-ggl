@@ -71,6 +71,7 @@ export function MedicalBudgetHubCard({
 }: MedicalBudgetHubCardProps) {
   const [busyTxId, setBusyTxId] = useState<string | null>(null);
   const [reimbursingTxId, setReimbursingTxId] = useState<string | null>(null);
+  const [reimburseOutcome, setReimburseOutcome] = useState<'covered' | 'partial' | 'not_covered'>('covered');
   const [actualAmountInput, setActualAmountInput] = useState('');
   const [closeClaimOnPartial, setCloseClaimOnPartial] = useState(true);
   const [configModalOpen, setConfigModalOpen] = useState(false);
@@ -116,15 +117,18 @@ export function MedicalBudgetHubCard({
   };
 
   const handleConfirmReimbursement = async (transactionId: string, debtId: string) => {
-    const amt = Number.parseFloat(actualAmountInput);
-    if (!Number.isFinite(amt) || amt <= 0) return;
+    const amt = reimburseOutcome === 'not_covered' ? 0 : Number.parseFloat(actualAmountInput);
+    const effectiveClose = reimburseOutcome === 'not_covered' ? true : closeClaimOnPartial;
+    if (!Number.isFinite(amt) || amt < 0) return;
+    if (amt <= 0 && !effectiveClose) return;
+
     const resolvedWallet =
       targetWalletId ||
       wallets.find((w) => w.isMain)?.id ||
       wallets.find((w) => w.type === 'Bank')?.id ||
       wallets[0]?.id ||
       '';
-    if (!resolvedWallet) return;
+    if (amt > 0 && !resolvedWallet) return;
 
     setBusyTxId(transactionId);
     try {
@@ -133,9 +137,10 @@ export function MedicalBudgetHubCard({
         debtId,
         amount: amt,
         walletId: resolvedWallet,
-        closeClaim: closeClaimOnPartial,
+        closeClaim: effectiveClose,
       });
       setReimbursingTxId(null);
+      setReimburseOutcome('covered');
       setActualAmountInput('');
       setCloseClaimOnPartial(true);
     } finally {
@@ -336,6 +341,25 @@ export function MedicalBudgetHubCard({
                   claim.daysLeftToSubmit !== null &&
                   claim.daysLeftToSubmit <= 14;
 
+                const parsedAmt =
+                  reimburseOutcome === 'not_covered'
+                    ? 0
+                    : Number.parseFloat(actualAmountInput);
+                const validAmt = Number.isFinite(parsedAmt) && parsedAmt >= 0 ? parsedAmt : 0;
+                const alreadyReceived = Math.max(
+                  0,
+                  claim.expectedReimbursementMad - claim.remainingReimbursementMad
+                );
+                const maxAllowedNow = Math.max(
+                  claim.remainingReimbursementMad,
+                  Math.max(0, claim.grossPaidMad - alreadyReceived)
+                );
+                const diffFromEstimate = claim.remainingReimbursementMad - validAmt;
+                const projectedNetHealthCost = Math.max(
+                  0,
+                  claim.grossPaidMad - (alreadyReceived + validAmt)
+                );
+
                 return (
                   <div
                     key={claim.transactionId}
@@ -344,11 +368,21 @@ export function MedicalBudgetHubCard({
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
-                        <p className="text-xs font-semibold text-gray-900 dark:text-gray-100 truncate">
-                          {claim.notes && claim.notes.trim().toLowerCase() !== claim.careTypeLabel.trim().toLowerCase()
-                            ? `${claim.careTypeLabel} · ${claim.notes}`
-                            : claim.careTypeLabel}
-                        </p>
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <p className="text-xs font-semibold text-gray-900 dark:text-gray-100 truncate">
+                            {claim.notes && claim.notes.trim().toLowerCase() !== claim.careTypeLabel.trim().toLowerCase()
+                              ? `${claim.careTypeLabel} · ${claim.notes}`
+                              : claim.careTypeLabel}
+                          </p>
+                          {claim.coveragePendingVerification && (
+                            <span
+                              data-testid={`verify-coverage-badge-${claim.transactionId}`}
+                              className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300 whitespace-nowrap"
+                            >
+                              Verify coverage
+                            </span>
+                          )}
+                        </div>
                         <p className="text-[11px] text-gray-500 dark:text-gray-400">
                           {claim.insurerName} ·{' '}
                           <span className="capitalize">
@@ -376,72 +410,160 @@ export function MedicalBudgetHubCard({
                     </div>
 
                     {isReimbursing && claim.debtId ? (
-                      <div className="space-y-1.5 pt-1">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <Input
-                            type="number"
-                            step="0.01"
-                            min="0.01"
-                            aria-label="Actual reimbursed amount in MAD"
-                            value={actualAmountInput}
-                            onChange={(e) => setActualAmountInput(e.target.value)}
-                            className="w-24 h-7 text-xs font-mono tabular-nums"
-                          />
-                          <Select
-                            aria-label="Destination wallet for reimbursement"
-                            value={targetWalletId}
-                            onChange={(e) => setTargetWalletId(e.target.value)}
-                            className="h-7 text-xs flex-1 min-w-[110px]"
-                          >
-                            {wallets.map((w) => (
-                              <option key={w.id} value={w.id}>
-                                {w.name}
-                              </option>
-                            ))}
-                          </Select>
+                      <div className="space-y-2 pt-1.5 rounded-lg bg-gray-50 dark:bg-gray-800/60 border border-gray-200/80 dark:border-gray-700/80 p-2.5">
+                        {/* 3-option coverage verification switcher */}
+                        <div className="grid grid-cols-3 gap-1">
                           <button
                             type="button"
                             disabled={isBusy}
-                            data-testid="confirm-receive-medical-reimb-btn"
-                            onClick={() => handleConfirmReimbursement(claim.transactionId, claim.debtId!)}
-                            className="px-2.5 h-7 rounded-md text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white whitespace-nowrap cursor-pointer"
+                            data-testid="med-settle-opt-covered"
+                            onClick={() => {
+                              setReimburseOutcome('covered');
+                              setActualAmountInput(claim.remainingReimbursementMad.toFixed(2));
+                              setCloseClaimOnPartial(true);
+                            }}
+                            className={`px-2 py-1 rounded text-[11px] font-semibold transition-colors cursor-pointer ${
+                              reimburseOutcome === 'covered'
+                                ? 'bg-emerald-600 text-white'
+                                : 'bg-white dark:bg-gray-900 text-gray-700 dark:text-gray-300 border border-gray-200 dark:border-gray-700 hover:bg-gray-100 dark:hover:bg-gray-800'
+                            }`}
                           >
-                            Confirm
+                            Covered ({claim.remainingReimbursementMad.toFixed(0)})
                           </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            data-testid="med-settle-opt-partial"
+                            onClick={() => {
+                              setReimburseOutcome('partial');
+                              if (!actualAmountInput || Number.parseFloat(actualAmountInput) <= 0) {
+                                setActualAmountInput((claim.remainingReimbursementMad / 2).toFixed(2));
+                              }
+                              setCloseClaimOnPartial(true);
+                            }}
+                            className={`px-2 py-1 rounded text-[11px] font-semibold transition-colors cursor-pointer ${
+                              reimburseOutcome === 'partial'
+                                ? 'bg-amber-600 text-white'
+                                : 'bg-white dark:bg-gray-900 text-gray-700 dark:text-gray-300 border border-gray-200 dark:border-gray-700 hover:bg-gray-100 dark:hover:bg-gray-800'
+                            }`}
+                          >
+                            Partial
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            data-testid="med-settle-opt-not-covered"
+                            onClick={() => {
+                              setReimburseOutcome('not_covered');
+                              setActualAmountInput('0');
+                              setCloseClaimOnPartial(true);
+                            }}
+                            className={`px-2 py-1 rounded text-[11px] font-semibold transition-colors cursor-pointer ${
+                              reimburseOutcome === 'not_covered'
+                                ? 'bg-rose-600 text-white'
+                                : 'bg-white dark:bg-gray-900 text-gray-700 dark:text-gray-300 border border-gray-200 dark:border-gray-700 hover:bg-gray-100 dark:hover:bg-gray-800'
+                            }`}
+                          >
+                            Not Covered (0)
+                          </button>
+                        </div>
+
+                        {reimburseOutcome !== 'not_covered' ? (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Input
+                              type="number"
+                              step="0.01"
+                              min="0"
+                              max={maxAllowedNow.toFixed(2)}
+                              aria-label="Actual reimbursed amount in MAD"
+                              value={actualAmountInput}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setActualAmountInput(val);
+                                const n = Number.parseFloat(val);
+                                if (Number.isFinite(n)) {
+                                  if (n <= 0) setReimburseOutcome('not_covered');
+                                  else if (Math.abs(n - claim.remainingReimbursementMad) <= 0.01) setReimburseOutcome('covered');
+                                  else setReimburseOutcome('partial');
+                                }
+                              }}
+                              className="w-24 h-7 text-xs font-mono tabular-nums"
+                            />
+                            <Select
+                              aria-label="Destination wallet for reimbursement"
+                              value={targetWalletId}
+                              onChange={(e) => setTargetWalletId(e.target.value)}
+                              className="h-7 text-xs flex-1 min-w-[110px]"
+                            >
+                              {wallets.map((w) => (
+                                <option key={w.id} value={w.id}>
+                                  {w.name}
+                                </option>
+                              ))}
+                            </Select>
+                          </div>
+                        ) : (
+                          <p className="text-[11px] text-rose-700 dark:text-rose-300 leading-relaxed">
+                            <strong className="font-mono tabular-nums">0 MAD</strong> added to wallet · clears{' '}
+                            <strong className="font-mono tabular-nums">{claim.remainingReimbursementMad.toFixed(0)} MAD</strong>{' '}
+                            receivable · full{' '}
+                            <strong className="font-mono tabular-nums">{projectedNetHealthCost.toFixed(0)} MAD</strong>{' '}
+                            counted in Health budget.
+                          </p>
+                        )}
+
+                        {reimburseOutcome !== 'not_covered' && diffFromEstimate > 0.01 && (
+                          <label className="flex items-start gap-1.5 text-[11px] text-amber-700 dark:text-amber-300 cursor-pointer select-none">
+                            <input
+                              type="checkbox"
+                              checked={closeClaimOnPartial}
+                              onChange={(e) => setCloseClaimOnPartial(e.target.checked)}
+                              className="mt-0.5 rounded border-amber-400 text-rose-600 focus:ring-rose-500"
+                            />
+                            <span>
+                              Close claim &amp; count remaining{' '}
+                              <strong className="font-mono tabular-nums">{diffFromEstimate.toFixed(2)} MAD</strong> as non-covered / out-of-pocket (uncheck if waiting for a second payment)
+                            </span>
+                          </label>
+                        )}
+
+                        {reimburseOutcome !== 'not_covered' && validAmt > 0 && (
+                          <p className="text-[11px] text-gray-600 dark:text-gray-400 font-mono tabular-nums">
+                            +{validAmt.toFixed(0)} MAD to wallet
+                            {diffFromEstimate < -0.01
+                              ? ` (+${Math.abs(diffFromEstimate).toFixed(0)} above est.)`
+                              : ''}
+                            {' · '}net Health cost {projectedNetHealthCost.toFixed(0)} MAD
+                          </p>
+                        )}
+
+                        <div className="flex items-center justify-end gap-1.5 pt-0.5">
                           <button
                             type="button"
                             disabled={isBusy}
                             onClick={() => {
                               setReimbursingTxId(null);
+                              setReimburseOutcome('covered');
                               setCloseClaimOnPartial(true);
                             }}
                             className="px-2 h-7 rounded-md text-xs text-gray-500 hover:text-gray-800 dark:hover:text-gray-200 cursor-pointer"
                           >
                             Cancel
                           </button>
+                          <button
+                            type="button"
+                            disabled={isBusy || (reimburseOutcome !== 'not_covered' && validAmt <= 0)}
+                            data-testid="confirm-receive-medical-reimb-btn"
+                            onClick={() => handleConfirmReimbursement(claim.transactionId, claim.debtId!)}
+                            className={`px-2.5 h-7 rounded-md text-xs font-semibold text-white whitespace-nowrap cursor-pointer ${
+                              reimburseOutcome === 'not_covered'
+                                ? 'bg-rose-600 hover:bg-rose-700'
+                                : 'bg-emerald-600 hover:bg-emerald-700'
+                            }`}
+                          >
+                            {reimburseOutcome === 'not_covered' ? 'Confirm Not Covered' : 'Confirm Settlement'}
+                          </button>
                         </div>
-                        {(() => {
-                          const parsedAmt = Number.parseFloat(actualAmountInput);
-                          const diff =
-                            Number.isFinite(parsedAmt) && parsedAmt > 0
-                              ? claim.remainingReimbursementMad - parsedAmt
-                              : 0;
-                          if (diff <= 0.01) return null;
-                          return (
-                            <label className="flex items-start gap-1.5 text-[11px] text-amber-700 dark:text-amber-300 cursor-pointer select-none">
-                              <input
-                                type="checkbox"
-                                checked={closeClaimOnPartial}
-                                onChange={(e) => setCloseClaimOnPartial(e.target.checked)}
-                                className="mt-0.5 rounded border-amber-400 text-rose-600 focus:ring-rose-500"
-                              />
-                              <span>
-                                Close claim &amp; count remaining{' '}
-                                <strong className="font-mono tabular-nums">{diff.toFixed(2)} MAD</strong> as non-covered / out-of-pocket (uncheck if waiting for a second payment)
-                              </span>
-                            </label>
-                          );
-                        })()}
                       </div>
                     ) : (
                       <div className="flex flex-wrap items-center gap-2 pt-0.5">
@@ -470,12 +592,13 @@ export function MedicalBudgetHubCard({
                             data-testid={`receive-reimb-${claim.transactionId}`}
                             onClick={() => {
                               setReimbursingTxId(claim.transactionId);
+                              setReimburseOutcome('covered');
                               setActualAmountInput(claim.remainingReimbursementMad.toFixed(2));
                               setCloseClaimOnPartial(true);
                             }}
                             className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 hover:underline whitespace-nowrap cursor-pointer"
                           >
-                            <Check className="h-3 w-3" /> Receive Reimbursement
+                            <Check className="h-3 w-3" /> Settle / Check Coverage
                           </button>
                         )}
                         <button

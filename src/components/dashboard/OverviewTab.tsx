@@ -136,6 +136,7 @@ interface OverviewTabProps {
     amount: number,
     category?: string,
     walletId?: string,
+    options?: { closeAsFinalSettlement?: boolean; reason?: string; note?: string },
   ) => Promise<void> | void;
   payrolls: Payroll[];
   handleCreateWallet?: (payload: {

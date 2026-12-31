@@ -1117,7 +1117,6 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
 
   const handleReceiveMedicalReimbursement = useCallback(
     async ({
-      transactionId,
       debtId,
       amount,
       walletId,
@@ -1131,83 +1130,45 @@ export const BudgetsTab: React.FC<BudgetsTabProps> = ({
     }) => {
       if (!token) return;
       try {
-        const medSummary = summarizeMedicalPeriod({
-          transactions,
-          year: monthRef.year,
-          month: monthRef.month,
-          payrolls,
-        });
-        const matchedClaim = medSummary.pendingClaims.find((c) => c.transactionId === transactionId);
-        const expectedRemaining = matchedClaim?.remainingReimbursementMad ?? amount;
-        const alreadyReceived = matchedClaim
-          ? Math.max(0, matchedClaim.expectedReimbursementMad - matchedClaim.remainingReimbursementMad)
-          : 0;
-        const settleAmt = Math.min(amount, expectedRemaining > 0 ? expectedRemaining : amount);
-        const varianceMad = Math.max(0, Number((expectedRemaining - settleAmt).toFixed(2)));
-        const cumulativeReceived = Number((alreadyReceived + settleAmt).toFixed(2));
-
-        if (settleAmt > 0) {
-          await dashboardService.settleDebt(
-            debtId,
-            settleAmt,
-            token,
-            '🩺 Health & Medical',
-            walletId
-          );
-        }
-
-        if (varianceMad > 0.01 && closeClaim) {
-          // Insurer deducted non-reimbursed medicine(s) or co-pay variance: waive remainder so net Health budget updates cleanly
-          try {
-            await dashboardService.forgiveDebt(
-              debtId,
-              { reason: 'Non-reimbursed medicine / insurer deduction' },
-              token
-            );
-          } catch {
-            // Ignore if already cleared
+        const res = await dashboardService.settleDebt(
+          debtId,
+          amount,
+          token,
+          '🩺 Health & Medical',
+          amount > 0 ? walletId : undefined,
+          {
+            closeAsFinalSettlement: closeClaim,
+            reason:
+              amount <= 0.001
+                ? 'Not covered by insurance'
+                : 'Non-reimbursed medicine / insurer deduction',
           }
-          await dashboardService.updateMedicalClaimStatus(
-            transactionId,
-            {
-              claimStatus: 'reimbursed',
-              actualReimbursedMad: cumulativeReceived,
-              nonReimbursableDeltaMad: varianceMad,
-            },
-            token
-          );
-          await onRefreshData?.();
+        );
+        await onRefreshData?.();
+        const settled = res.settledAmount ?? amount;
+        const waived = res.waivedAmount ?? 0;
+        const remaining = res.remainingBalance ?? 0;
+
+        if (settled <= 0.001 && waived > 0.01) {
           showToast(
-            `Reimbursement of ${settleAmt.toFixed(0)} MAD received; ${varianceMad.toFixed(0)} MAD non-covered counted in Health budget.`
+            `Marked not covered — 0 MAD added to wallet; full cost (${waived.toFixed(0)} MAD released) counted in Health & Medical budget.`
           );
-        } else if (varianceMad > 0.01 && !closeClaim) {
-          // Partial payout received (e.g., AMO paid first, awaiting Mutuelle top-up)
-          await dashboardService.updateMedicalClaimStatus(
-            transactionId,
-            {
-              claimStatus: 'submitted',
-              actualReimbursedMad: cumulativeReceived,
-            },
-            token
-          );
-          await onRefreshData?.();
+        } else if (waived > 0.01) {
           showToast(
-            `Partial reimbursement of ${settleAmt.toFixed(0)} MAD recorded (${varianceMad.toFixed(0)} MAD still pending).`
+            `Reimbursement of ${settled.toFixed(0)} MAD received; ${waived.toFixed(0)} MAD non-covered counted in Health & Medical budget.`
+          );
+        } else if (remaining > 0.01) {
+          showToast(
+            `Partial reimbursement of ${settled.toFixed(0)} MAD recorded (${remaining.toFixed(0)} MAD still pending).`
           );
         } else {
-          await dashboardService.updateMedicalClaimStatus(
-            transactionId,
-            { claimStatus: 'reimbursed', actualReimbursedMad: cumulativeReceived },
-            token
-          );
-          await onRefreshData?.();
-          showToast(`Reimbursement of ${settleAmt.toFixed(0)} MAD received into wallet.`);
+          showToast(`Reimbursement of ${settled.toFixed(0)} MAD received into wallet.`);
         }
       } catch (err: any) {
         showToast(err?.message || 'Failed to record insurance reimbursement.', 'error');
       }
     },
-    [token, transactions, monthRef.year, monthRef.month, payrolls, onRefreshData, showToast]
+    [token, onRefreshData, showToast]
   );
 
   const getCalibratedFixedPlanRules = useCallback(

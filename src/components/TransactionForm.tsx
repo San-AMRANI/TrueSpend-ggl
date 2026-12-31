@@ -186,6 +186,8 @@ export default function TransactionForm({
     useState<MedicalSettlementMode>('advance_claim');
   const [medicalMedicineTier, setMedicalMedicineTier] = useState<MedicalMedicineTier>('standard');
   const [medicalNonReimbursableInput, setMedicalNonReimbursableInput] = useState<string>('');
+  const [medicalCoveragePendingVerification, setMedicalCoveragePendingVerification] =
+    useState<boolean>(false);
   const [medicalReimbursementOverride, setMedicalReimbursementOverride] = useState<string | null>(
     null
   );
@@ -450,6 +452,7 @@ export default function TransactionForm({
       setMedicalSettlementMode('advance_claim');
       setMedicalMedicineTier('standard');
       setMedicalNonReimbursableInput('');
+      setMedicalCoveragePendingVerification(false);
       setMedicalReimbursementOverride(null);
       setExistingMedicalSplitId(undefined);
       return;
@@ -501,6 +504,7 @@ export default function TransactionForm({
       setMedicalSettlementMode(nextSettlementMode);
       setMedicalMedicineTier(nextTier);
       setMedicalNonReimbursableInput(nextNonReimb > 0 ? String(nextNonReimb) : '');
+      setMedicalCoveragePendingVerification(Boolean(existingClaim.coveragePendingVerification));
       const autoEst = estimateMedicalReimbursement({
         grossPaidMad: Number.parseFloat(sourceTx.amount) || 0,
         careType: nextCareType,
@@ -523,6 +527,7 @@ export default function TransactionForm({
       setMedicalSettlementMode('advance_claim');
       setMedicalMedicineTier('standard');
       setMedicalNonReimbursableInput('');
+      setMedicalCoveragePendingVerification(false);
       setMedicalReimbursementOverride(null);
       setExistingMedicalSplitId(undefined);
     }
@@ -867,6 +872,9 @@ export default function TransactionForm({
           ...(est.nonReimbursableAmountMad > 0
             ? { nonReimbursableAmountMad: est.nonReimbursableAmountMad }
             : {}),
+          ...(medicalCoveragePendingVerification && expectedInsuranceMad > 0
+            ? { coveragePendingVerification: true }
+            : {}),
           expectedReimbursementMad: expectedInsuranceMad,
           estimatedRatePct: amount > 0 ? Math.round((expectedInsuranceMad / amount) * 1000) / 10 : 0,
           calculationBasis: est.calculationBasis,
@@ -1042,6 +1050,7 @@ export default function TransactionForm({
         setAssetValuationInput('');
         setAssetIsLiquid(false);
         setMedicalNonReimbursableInput('');
+        setMedicalCoveragePendingVerification(false);
         setMedicalReimbursementOverride(null);
       }
     } catch (err) {
@@ -1505,6 +1514,8 @@ export default function TransactionForm({
                       onChangeMedicineTier={setMedicalMedicineTier}
                       nonReimbursableAmountInput={medicalNonReimbursableInput}
                       onChangeNonReimbursableAmount={setMedicalNonReimbursableInput}
+                      coveragePendingVerification={medicalCoveragePendingVerification}
+                      onChangeCoveragePendingVerification={setMedicalCoveragePendingVerification}
                       reimbursementOverride={medicalReimbursementOverride}
                       onChangeReimbursementOverride={setMedicalReimbursementOverride}
                       transactions={transactions}

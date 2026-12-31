@@ -78,6 +78,8 @@ export interface MedicalClaimMetadata {
   medicineTier?: MedicalMedicineTier;
   /** Portion of the receipt (in MAD) that is non-reimbursable / excluded from insurance coverage (0%) */
   nonReimbursableAmountMad?: number;
+  /** True when the user does not know yet which medicines are covered until the insurer settles the claim */
+  coveragePendingVerification?: boolean;
   expectedReimbursementMad: number;
   actualReimbursedMad?: number | null;
   estimatedRatePct: number;
@@ -764,6 +766,7 @@ export function sanitizeMedicalClaim(raw: unknown): MedicalClaimMetadata | null 
       : undefined;
 
   const nonReimbursableAmountMad = Math.max(0, Number(obj.nonReimbursableAmountMad) || 0);
+  const coveragePendingVerification = Boolean(obj.coveragePendingVerification);
 
   return {
     careType,
@@ -774,6 +777,7 @@ export function sanitizeMedicalClaim(raw: unknown): MedicalClaimMetadata | null 
     ...(nonReimbursableAmountMad > 0
       ? { nonReimbursableAmountMad: Math.round(nonReimbursableAmountMad * 100) / 100 }
       : {}),
+    ...(coveragePendingVerification ? { coveragePendingVerification: true } : {}),
     expectedReimbursementMad: Math.round(expectedReimbursementMad * 100) / 100,
     actualReimbursedMad: actualReimbursedMad !== null ? Math.round(actualReimbursedMad * 100) / 100 : null,
     estimatedRatePct: Math.round(estimatedRatePct * 10) / 10,
@@ -1162,6 +1166,7 @@ export interface PendingMedicalClaimItem {
   insurerName: string;
   grossPaidMad: number;
   nonReimbursableAmountMad: number;
+  coveragePendingVerification?: boolean;
   expectedReimbursementMad: number;
   remainingReimbursementMad: number;
   netOutOfPocketMad: number;
@@ -1315,6 +1320,7 @@ export function summarizeMedicalPeriod({
         insurerName: claim?.insurerName || recSplit?.linkedContactName || tx.linkedContactName || 'Insurance',
         grossPaidMad: round2(gross),
         nonReimbursableAmountMad: round2(txNonReimb),
+        ...(claim?.coveragePendingVerification ? { coveragePendingVerification: true } : {}),
         expectedReimbursementMad: round2(reimb),
         remainingReimbursementMad: round2(pendingForTx),
         netOutOfPocketMad: round2(net),
@@ -1359,6 +1365,142 @@ export function summarizeMedicalPeriod({
     expiringSoonCount,
     pendingClaims,
     byCareType,
+  };
+}
+
+export interface MedicalSettlementReconciliation {
+  effectiveReceivedNowMad: number;
+  cumulativeReimbursedMad: number;
+  nextDebtRemainingMad: number;
+  nextDebtStatus: 'Pending' | 'Cleared';
+  nextSplitReimbursableMad: number;
+  waivedVarianceMad: number;
+  excessTopUpMad: number;
+  netOutOfPocketMad: number;
+  nonReimbursableAmountMad: number;
+  nextClaimStatus: MedicalClaimStatus;
+  updatedClaim: MedicalClaimMetadata;
+}
+
+/**
+ * Pure reconciliation engine for settling a pending medical insurance claim once the insurer
+ * confirms what was actually covered (full, partial with non-covered meds, 0 MAD not covered,
+ * higher-than-estimated payout, or a first partial tranche awaiting a second payment).
+ */
+export function reconcileMedicalClaimSettlement({
+  grossPaidMad,
+  currentDebtRemainingMad,
+  currentSplitReimbursableMad,
+  receivedNowMad,
+  closeAsFinalSettlement = true,
+  existingClaim,
+  insurerNameFallback = 'Insurance',
+  nowIso = new Date().toISOString(),
+}: {
+  grossPaidMad: number;
+  currentDebtRemainingMad: number;
+  currentSplitReimbursableMad: number;
+  receivedNowMad: number;
+  closeAsFinalSettlement?: boolean;
+  existingClaim?: MedicalClaimMetadata | null;
+  insurerNameFallback?: string;
+  nowIso?: string;
+}): MedicalSettlementReconciliation {
+  const gross = round2(Math.max(0, Number.isFinite(grossPaidMad) ? grossPaidMad : 0));
+  const debtRem = round2(Math.max(0, Number.isFinite(currentDebtRemainingMad) ? currentDebtRemainingMad : 0));
+  const splitReimb = round2(
+    Math.max(0, Number.isFinite(currentSplitReimbursableMad) ? currentSplitReimbursableMad : debtRem)
+  );
+  const alreadyReimbursed = round2(Math.max(0, splitReimb - debtRem));
+  const maxAllowedNow =
+    gross > 0 ? round2(Math.max(debtRem, Math.max(0, gross - alreadyReimbursed))) : round2(Math.max(debtRem, receivedNowMad));
+  const rawReceived = Number.isFinite(receivedNowMad) ? Math.max(0, receivedNowMad) : 0;
+  const effectiveReceivedNowMad = round2(Math.min(maxAllowedNow, rawReceived));
+  const cumulativeReimbursedMad = round2(alreadyReimbursed + effectiveReceivedNowMad);
+
+  const excessTopUpMad = round2(Math.max(0, effectiveReceivedNowMad - debtRem));
+  const rawRemainingAfterCash = round2(Math.max(0, debtRem - effectiveReceivedNowMad));
+  const shouldClose = closeAsFinalSettlement || rawRemainingAfterCash <= 0.01;
+  const waivedVarianceMad = shouldClose ? rawRemainingAfterCash : 0;
+  const nextDebtRemainingMad = shouldClose ? 0 : rawRemainingAfterCash;
+  const nextDebtStatus: 'Pending' | 'Cleared' = nextDebtRemainingMad <= 0.01 ? 'Cleared' : 'Pending';
+  const nextSplitReimbursableMad = shouldClose
+    ? cumulativeReimbursedMad
+    : round2(Math.max(splitReimb, cumulativeReimbursedMad));
+  const netOutOfPocketMad = gross > 0 ? round2(Math.max(0, gross - nextSplitReimbursableMad)) : 0;
+
+  const baseClaim: MedicalClaimMetadata = existingClaim
+    ? { ...existingClaim }
+    : {
+        careType: 'pharmacy',
+        settlementMode: 'advance_claim',
+        planId: 'amo_mutuelle_standard',
+        insurerName: insurerNameFallback,
+        expectedReimbursementMad: splitReimb,
+        estimatedRatePct: gross > 0 ? Math.round((splitReimb / gross) * 1000) / 10 : 0,
+        calculationBasis: '',
+        claimStatus: 'draft',
+      };
+
+  const prevNonReimb = Math.max(0, Number(baseClaim.nonReimbursableAmountMad) || 0);
+  let nextClaimStatus: MedicalClaimStatus;
+  let nonReimbursableAmountMad = prevNonReimb;
+  let nextBasis = baseClaim.calculationBasis || '';
+
+  if (shouldClose && cumulativeReimbursedMad <= 0.01) {
+    nextClaimStatus = 'rejected';
+    nonReimbursableAmountMad = gross > 0 ? gross : prevNonReimb;
+    nextBasis = `Verified with ${baseClaim.insurerName}: not covered (0 MAD reimbursed; full ${gross.toFixed(2)} MAD counted out-of-pocket).`;
+  } else if (shouldClose) {
+    nextClaimStatus = 'reimbursed';
+    if (waivedVarianceMad > 0.01) {
+      nonReimbursableAmountMad = round2(Math.min(netOutOfPocketMad, prevNonReimb + waivedVarianceMad));
+      nextBasis = `Verified with ${baseClaim.insurerName}: ${cumulativeReimbursedMad.toFixed(2)} MAD reimbursed (${waivedVarianceMad.toFixed(2)} MAD non-covered/deducted; ${netOutOfPocketMad.toFixed(2)} MAD net out-of-pocket).`;
+    } else if (excessTopUpMad > 0.01) {
+      nonReimbursableAmountMad = round2(Math.max(0, prevNonReimb - excessTopUpMad));
+      nextBasis = `Verified with ${baseClaim.insurerName}: ${cumulativeReimbursedMad.toFixed(2)} MAD reimbursed (+${excessTopUpMad.toFixed(2)} MAD above initial estimate; ${netOutOfPocketMad.toFixed(2)} MAD net out-of-pocket).`;
+    }
+  } else {
+    nextClaimStatus = 'submitted';
+  }
+
+  const nextExpectedMad =
+    nextClaimStatus === 'rejected'
+      ? 0
+      : excessTopUpMad > 0.01
+        ? cumulativeReimbursedMad
+        : baseClaim.expectedReimbursementMad;
+
+  const updatedClaim: MedicalClaimMetadata = {
+    ...baseClaim,
+    expectedReimbursementMad: round2(nextExpectedMad),
+    actualReimbursedMad: cumulativeReimbursedMad,
+    estimatedRatePct:
+      gross > 0 ? Math.round((cumulativeReimbursedMad / gross) * 1000) / 10 : baseClaim.estimatedRatePct,
+    calculationBasis: nextBasis.slice(0, 240),
+    claimStatus: nextClaimStatus,
+    ...(nonReimbursableAmountMad > 0 ? { nonReimbursableAmountMad: round2(nonReimbursableAmountMad) } : {}),
+    ...(shouldClose ? { coveragePendingVerification: false, reimbursedAt: nowIso } : {}),
+  };
+  if (nonReimbursableAmountMad <= 0) {
+    delete updatedClaim.nonReimbursableAmountMad;
+  }
+  if (shouldClose) {
+    delete updatedClaim.coveragePendingVerification;
+  }
+
+  return {
+    effectiveReceivedNowMad,
+    cumulativeReimbursedMad,
+    nextDebtRemainingMad,
+    nextDebtStatus,
+    nextSplitReimbursableMad,
+    waivedVarianceMad,
+    excessTopUpMad,
+    netOutOfPocketMad,
+    nonReimbursableAmountMad: round2(nonReimbursableAmountMad),
+    nextClaimStatus,
+    updatedClaim,
   };
 }
 
