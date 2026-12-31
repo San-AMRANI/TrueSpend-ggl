@@ -437,8 +437,36 @@ export const dashboardService = {
       fallbackNotice?: string;
     }>('/api/category-budgets/ai-plan', payload, token),
   getDebts: (token: string | null) => apiClient.get<Debt[]>('/api/debts', token),
-  settleDebt: (debtId: string, amount: number, token: string | null, category?: string, walletId?: string) =>
-    apiClient.post<{ message: string }>('/api/debts', { debt_id: debtId, amount, category, walletId }, token),
+  settleDebt: (
+    debtId: string,
+    amount: number,
+    token: string | null,
+    category?: string,
+    walletId?: string,
+    options?: { closeAsFinalSettlement?: boolean; reason?: string; note?: string }
+  ) =>
+    apiClient.post<{
+      message: string;
+      settledAmount?: number;
+      waivedAmount?: number;
+      remainingBalance?: number;
+      status?: string;
+      medicalClaim?: any;
+    }>(
+      '/api/debts',
+      {
+        debt_id: debtId,
+        amount,
+        category,
+        walletId,
+        ...(options?.closeAsFinalSettlement !== undefined
+          ? { closeAsFinalSettlement: options.closeAsFinalSettlement }
+          : {}),
+        ...(options?.reason ? { reason: options.reason } : {}),
+        ...(options?.note ? { note: options.note } : {}),
+      },
+      token
+    ),
   forgiveDebt: (
     debtId: string,
     payload: { amount?: number; reason?: string; note?: string },
@@ -477,7 +505,11 @@ export const dashboardService = {
     }>('/api/settings', payload, token),
   updateMedicalClaimStatus: (
     transactionId: string,
-    payload: { claimStatus: string; actualReimbursedMad?: number | null },
+    payload: {
+      claimStatus: string;
+      actualReimbursedMad?: number | null;
+      nonReimbursableDeltaMad?: number | null;
+    },
     token: string | null
   ) =>
     apiClient.patch<{ message: string; transactionId: string; medicalClaim: any }>(

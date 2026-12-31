@@ -339,7 +339,7 @@ Your task is to generate a personalized, bespoke monthly budget plan for **${mon
 2. **Strict Net-of-Reimbursement & Moroccan Medical Insurance Law**:
    - Friend reimbursements, insurance payouts (AMO CNSS/CNOPS, Mutuelle), and debt settlements are NEVER income.
    - Reimbursed portions of shared expenses and covered medical claims are ALREADY deducted in \`netSpentMad\`. Base every category budget strictly on true personal **Net Spend** and **Net Income** (${targetIncome.toFixed(2)} MAD).
-   - For \`🩺 Health & Medical\`, the user is on **${getInsurerDisplayName(medicalInsurance)}** (${medicalPreset.label}; recommended net budget baseline ~${Math.round(medicalPreset.recommendedBudgetIncomePct * 100)}% of income). Size \`🩺 Health & Medical\` for their net out-of-pocket share (co-pays, OTC meds, dental/optical gaps), NOT gross fronted bills that will be reimbursed.
+   - For \`🩺 Health & Medical\`, the user is on **${getInsurerDisplayName(medicalInsurance)}** (${medicalPreset.label}; recommended net budget baseline ~${Math.round(medicalPreset.recommendedBudgetIncomePct * 100)}% of income). Size \`🩺 Health & Medical\` for their net out-of-pocket share (co-pays, non-reimbursed / hors-liste ANAM medicines at 0%, OTC/parapharmacy, dental/optical gaps), NOT gross fronted bills that will be reimbursed.
 3. **Obligations, Variable Utilities & Subscriptions Floor Protection Law**:
    - Essential obligations (\`🏢 Housing & Utilities\`, \`🛒 Groceries\`, \`🚗 Transportation\`, \`📱 Telecom & Subscriptions\`, \`🏠 Household & Family\`, \`🩺 Health & Medical\`, \`🛡️ Insurance / Annual Costs\`) must cover the user's proven multi-period net need and active recurring subscriptions (for \`variable\` utility bills, cushion toward the upper seasonal expectation when appropriate).
    - \`💳 Debt & Obligations\` must reflect actual pending Payable debts (${pendingPayableDebts.length > 0 ? pendingPayableDebts.map((d) => `${d.contactName}: ${d.remainingMad} MAD`).join(', ') : '0 MAD active payable debt'}). Do not allocate money to \`💳 Debt & Obligations\` if all payable debts are cleared unless requested by the user.
@@ -364,6 +364,7 @@ ${expenseCategories.map((c) => `- "${c}"`).join('\n')}`;
           insurerName: getInsurerDisplayName(medicalInsurance),
           recommendedNetHealthBudgetPct: Math.round(medicalPreset.recommendedBudgetIncomePct * 100),
           cycleGrossMedicalPaidMad: medicalSummary.grossPaidMad,
+          cycleNonReimbursableMad: medicalSummary.nonReimbursableMad,
           cycleReimbursableMad: medicalSummary.totalReimbursableMad,
           cycleNetOutOfPocketMad: medicalSummary.netOutOfPocketMad,
           pendingClaimsCount: medicalSummary.pendingClaimsCount,

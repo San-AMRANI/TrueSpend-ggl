@@ -1197,7 +1197,11 @@ export class TransactionService {
   async updateMedicalClaimStatus(
     userId: string,
     transactionId: string,
-    dto: { claimStatus: MedicalClaimStatus; actualReimbursedMad?: number | null }
+    dto: {
+      claimStatus: MedicalClaimStatus;
+      actualReimbursedMad?: number | null;
+      nonReimbursableDeltaMad?: number | null;
+    }
   ) {
     const current = await transactionRepository.findByIdAndUserId(transactionId, userId);
     if (!current) throw new Error('Transaction not found');
@@ -1226,10 +1230,27 @@ export class TransactionService {
         claimStatus: 'draft',
       })!;
 
+    const grossAmount = Math.max(0, parseFloat(current.amount as unknown as string) || 0);
+    const prevNonReimb = Math.max(0, Number(existingClaim.nonReimbursableAmountMad) || 0);
+    const parsedDelta =
+      dto.nonReimbursableDeltaMad !== undefined &&
+      dto.nonReimbursableDeltaMad !== null &&
+      Number.isFinite(Number(dto.nonReimbursableDeltaMad)) &&
+      Number(dto.nonReimbursableDeltaMad) > 0
+        ? Number(dto.nonReimbursableDeltaMad)
+        : 0;
+    const nextNonReimb =
+      dto.claimStatus === 'rejected'
+        ? Math.round(grossAmount * 100) / 100
+        : parsedDelta > 0
+          ? Math.min(grossAmount, Math.round((prevNonReimb + parsedDelta) * 100) / 100)
+          : prevNonReimb;
+
     const nowIso = new Date().toISOString();
     const nextClaim: MedicalClaimMetadata = {
       ...existingClaim,
       claimStatus: dto.claimStatus,
+      ...(nextNonReimb > 0 ? { nonReimbursableAmountMad: nextNonReimb } : {}),
       ...(dto.claimStatus === 'submitted' ? { submittedAt: existingClaim.submittedAt || nowIso } : {}),
       ...(dto.claimStatus === 'reimbursed' ? { reimbursedAt: nowIso } : {}),
       ...(dto.actualReimbursedMad !== undefined ? { actualReimbursedMad: dto.actualReimbursedMad } : {}),

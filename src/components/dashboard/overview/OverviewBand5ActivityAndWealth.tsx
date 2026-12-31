@@ -40,6 +40,7 @@ interface OverviewBand5Props {
     amount: number,
     category?: string,
     walletId?: string,
+    options?: { closeAsFinalSettlement?: boolean; reason?: string; note?: string },
   ) => Promise<void> | void;
 }
 
@@ -313,8 +314,8 @@ export const OverviewBand5ActivityAndWealth: React.FC<OverviewBand5Props> = ({
         debt={settlingDebt}
         wallets={kpis?.accounts}
         onClose={() => setSettlingDebt(null)}
-        onConfirm={async (debtId, amount, category, walletId) => {
-          await handleSettle(debtId, amount, category, walletId);
+        onConfirm={async (debtId, amount, category, walletId, options) => {
+          await handleSettle(debtId, amount, category, walletId, options);
         }}
       />
     </>

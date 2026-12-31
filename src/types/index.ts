@@ -565,6 +565,8 @@ export interface Debt {
   forgivenAmount?: string;
   originTransactionId?: string | null;
   originDescription?: string | null;
+  originGrossAmount?: string | null;
+  hasMedicalClaim?: boolean;
   earlySettlementSavingsMad?: number;
   estimatedMonthsRemaining?: number;
   totalPayoffWithFeesMad?: number;

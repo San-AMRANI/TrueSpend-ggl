@@ -840,7 +840,7 @@ export function computeSmartPatternBudget({
   });
   if (medProfile.planId !== 'none' && (medPeriodSummary.pendingClaimsCount > 0 || medPeriodSummary.grossPaidMad > 0)) {
     insights.push(
-      `Health & Medical uses net out-of-pocket cost under ${medInsurerName} (${Math.round(medPeriodSummary.grossPaidMad)} MAD gross → ${Math.round(medPeriodSummary.netOutOfPocketMad)} MAD net${medPeriodSummary.pendingClaimsCount > 0 ? `, ${medPeriodSummary.pendingClaimsCount} open dossier${medPeriodSummary.pendingClaimsCount === 1 ? '' : 's'} totaling ${Math.round(medPeriodSummary.pendingReimbursementMad)} MAD` : ''}).`,
+      `Health & Medical uses net out-of-pocket cost under ${medInsurerName} (${Math.round(medPeriodSummary.grossPaidMad)} MAD gross → ${Math.round(medPeriodSummary.netOutOfPocketMad)} MAD net${medPeriodSummary.nonReimbursableMad > 0 ? `, incl. ${Math.round(medPeriodSummary.nonReimbursableMad)} MAD non-covered` : ''}${medPeriodSummary.pendingClaimsCount > 0 ? `, ${medPeriodSummary.pendingClaimsCount} open dossier${medPeriodSummary.pendingClaimsCount === 1 ? '' : 's'} totaling ${Math.round(medPeriodSummary.pendingReimbursementMad)} MAD` : ''}).`,
     );
   }
   if (totalOutliersDampened > 0) {
