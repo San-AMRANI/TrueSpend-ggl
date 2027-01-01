@@ -3,11 +3,14 @@ package com.truespend.app.security;
 import android.app.Activity;
 import android.app.KeyguardManager;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.hardware.biometrics.BiometricManager;
 import android.hardware.biometrics.BiometricPrompt;
+import android.net.Uri;
 import android.os.Build;
 import android.os.CancellationSignal;
+import android.provider.Settings;
 import android.view.WindowManager;
 
 import androidx.core.content.ContextCompat;
@@ -191,5 +194,34 @@ public class SecurityBridgePlugin extends Plugin {
                 call.resolve(res);
             }
         });
+    }
+
+    @PluginMethod
+    public void openAppSettings(PluginCall call) {
+        Activity activity = getActivity();
+        Context context = getContext();
+        if (context == null) {
+            call.reject("Context unavailable");
+            return;
+        }
+        try {
+            Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+            Uri uri = Uri.fromParts("package", context.getPackageName(), null);
+            intent.setData(uri);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            if (activity != null) {
+                activity.startActivity(intent);
+            } else {
+                context.startActivity(intent);
+            }
+            JSObject res = new JSObject();
+            res.put("opened", true);
+            call.resolve(res);
+        } catch (Exception e) {
+            JSObject res = new JSObject();
+            res.put("opened", false);
+            res.put("reason", e.getMessage() != null ? e.getMessage() : "OPEN_SETTINGS_FAILED");
+            call.resolve(res);
+        }
     }
 }

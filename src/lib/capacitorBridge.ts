@@ -19,6 +19,7 @@ interface TrueSpendSecurityPlugin {
     authenticated: boolean;
     reason?: string;
   }>;
+  openAppSettings(): Promise<{ opened: boolean; reason?: string }>;
 }
 
 const TrueSpendSecurity = registerPlugin<TrueSpendSecurityPlugin>('TrueSpendSecurity');
@@ -109,6 +110,16 @@ export function setCapacitorApiBaseUrl(url: string): void {
       localStorage.setItem(STORAGE_KEY_API_BASE, cleaned);
     }
   } catch {}
+}
+
+export async function openNativeAppSettings(): Promise<boolean> {
+  if (!isNativePlatform()) return false;
+  try {
+    const res = await TrueSpendSecurity.openAppSettings();
+    return Boolean(res?.opened);
+  } catch {
+    return false;
+  }
 }
 
 export async function triggerNativeHaptic(style: 'light' | 'medium' | 'heavy' = 'light') {
@@ -357,6 +368,10 @@ export async function initCapacitorBridge(): Promise<void> {
 
   try {
     CapApp.addListener('backButton', ({ canGoBack }) => {
+      if (typeof document !== 'undefined' && document.querySelector('[data-camera-modal-open="true"]')) {
+        window.dispatchEvent(new CustomEvent('truespend:closeCameraModal'));
+        return;
+      }
       if (canGoBack && window.history.length > 1) {
         window.history.back();
       } else {
