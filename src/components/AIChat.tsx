@@ -17,6 +17,7 @@ import {
   Sparkles,
   Menu,
   Camera,
+  ImagePlus,
   X,
   Volume2,
   VolumeX,
@@ -90,6 +91,7 @@ import type { AiActionImpactSimulation } from '../types';
 import { getApiUrl } from '../lib/capacitorBridge';
 import { generateProactiveSpexRoutines } from '../lib/spexRoutines';
 import { LiveVoiceSessionModal } from './chat/LiveVoiceSessionModal';
+import { ReceiptCameraModal } from './chat/ReceiptCameraModal';
 import {
   AiModelRoutingPanel,
   DEFAULT_AI_PROVIDER_META,
@@ -1592,8 +1594,10 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
     mimeType: string;
     previewUrl: string;
     sizeLabel?: string;
+    source?: 'camera' | 'file';
   } | null>(null);
   const [isProcessingImage, setIsProcessingImage] = useState(false);
+  const [showReceiptCamera, setShowReceiptCamera] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [voiceSupported] = useState(
@@ -2268,11 +2272,20 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
   );
 
   const handleSend = useCallback(
-    async (draft = input) => {
+    async (
+      draft = input,
+      overrideImage?: {
+        data: string;
+        mimeType: string;
+        previewUrl: string;
+        sizeLabel?: string;
+        source?: 'camera' | 'file';
+      } | null,
+    ) => {
       const content = draft.trim();
-      if ((!content && !selectedImage) || isLoading) return;
+      const currentImage = overrideImage !== undefined ? overrideImage : selectedImage;
+      if ((!content && !currentImage) || isLoading) return;
 
-      const currentImage = selectedImage;
       const userMsg: Message = {
         role: 'user',
         content: content || 'Please analyze this receipt and propose a transaction.',
@@ -2610,36 +2623,55 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
     ta.style.height = `${Math.min(ta.scrollHeight, 150)}px`;
   };
 
-  const processSelectedImageFile = useCallback(async (file: File | Blob) => {
-    setIsProcessingImage(true);
-    try {
-      const prepared = await prepareImageForAiUpload(file);
-      setSelectedImage({
-        data: prepared.data,
-        mimeType: prepared.mimeType,
-        previewUrl: prepared.previewUrl,
-        sizeLabel: formatImageBytes(prepared.compressedBytes),
-      });
-    } catch (err: any) {
-      console.error('Image upload processing failed:', err);
-      window.dispatchEvent(
-        new CustomEvent('truespend:toast', {
-          detail: {
-            message: err?.message || 'Could not process this image. Please try a PNG or JPG screenshot/photo.',
-            type: 'error',
-          },
-        }),
-      );
-    } finally {
-      setIsProcessingImage(false);
-    }
-  }, []);
+  const processSelectedImageFile = useCallback(
+    async (file: File | Blob, source: 'camera' | 'file' = 'file') => {
+      setIsProcessingImage(true);
+      try {
+        const prepared = await prepareImageForAiUpload(file);
+        const nextImage = {
+          data: prepared.data,
+          mimeType: prepared.mimeType,
+          previewUrl: prepared.previewUrl,
+          sizeLabel: formatImageBytes(prepared.compressedBytes),
+          source,
+        };
+        setSelectedImage(nextImage);
+        return nextImage;
+      } catch (err: any) {
+        console.error('Image upload processing failed:', err);
+        window.dispatchEvent(
+          new CustomEvent('truespend:toast', {
+            detail: {
+              message:
+                err?.message ||
+                'Could not process this image. Please try a PNG or JPG screenshot/photo.',
+              type: 'error',
+            },
+          }),
+        );
+        return null;
+      } finally {
+        setIsProcessingImage(false);
+      }
+    },
+    [],
+  );
+
+  const handleCameraCapture = useCallback(
+    async (blob: Blob, mode: 'attach' | 'send') => {
+      const prepared = await processSelectedImageFile(blob, 'camera');
+      if (prepared && mode === 'send') {
+        await handleSend(input, prepared);
+      }
+    },
+    [handleSend, input, processSelectedImageFile],
+  );
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (fileInputRef.current) fileInputRef.current.value = '';
     if (!file) return;
-    void processSelectedImageFile(file);
+    void processSelectedImageFile(file, 'file');
   };
 
   const handleTextareaPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
@@ -4093,12 +4125,18 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
                           <button
                             key={prompt}
                             type="button"
-                            onClick={() => void handleSend(prompt)}
+                            onClick={() => {
+                              if (prompt.includes('receipt to scan')) {
+                                setShowReceiptCamera(true);
+                              } else {
+                                void handleSend(prompt);
+                              }
+                            }}
                             className="group flex flex-col justify-between gap-2 rounded-xl border border-gray-200 dark:border-gray-800 bg-gray-50/70 dark:bg-gray-900/70 hover:bg-indigo-50/50 dark:hover:bg-indigo-950/30 hover:border-indigo-300 dark:hover:border-indigo-700 p-3.5 text-left text-xs text-gray-700 dark:text-gray-200 transition-colors"
                           >
                             <span className="leading-relaxed">{cleanLabel || prompt}</span>
                             <span className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400 opacity-80 group-hover:opacity-100">
-                              Ask Spex →
+                              {prompt.includes('receipt to scan') ? 'Open Camera →' : 'Ask Spex →'}
                             </span>
                           </button>
                         );
@@ -4160,7 +4198,13 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
                         key={prompt}
                         type="button"
                         disabled={isLoading}
-                        onClick={() => void handleSend(prompt)}
+                        onClick={() => {
+                          if (prompt.includes('receipt to scan')) {
+                            setShowReceiptCamera(true);
+                          } else {
+                            void handleSend(prompt);
+                          }
+                        }}
                         className="whitespace-nowrap rounded-lg border border-gray-200 dark:border-gray-800 bg-gray-50 dark:bg-gray-900 px-2.5 py-1.5 text-xs font-medium text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 hover:border-gray-300 dark:hover:border-gray-700 transition-colors disabled:opacity-50 flex-shrink-0"
                       >
                         {cleanLabel || prompt}
@@ -4180,7 +4224,8 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
                 <div className="flex flex-col">
                   <span className="text-[11px] font-semibold text-indigo-900 dark:text-indigo-200 flex items-center gap-1">
                     <Sparkles className="w-3 h-3 text-indigo-600 dark:text-indigo-400" />
-                    Image Ready{selectedImage.sizeLabel ? ` · ${selectedImage.sizeLabel}` : ''}
+                    {selectedImage.source === 'camera' ? 'Captured In-App' : 'Image Ready'}
+                    {selectedImage.sizeLabel ? ` · ${selectedImage.sizeLabel}` : ''}
                   </span>
                   <span className="text-[10px] text-indigo-600 dark:text-indigo-400">
                     {!isProviderAutoSelection(selectedModel) &&
@@ -4188,13 +4233,25 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
                       ? allowFallback
                         ? 'Auto-routing through Vision VLM model'
                         : 'Selected model is text-only — switch model or enable Auto-Fallback'
-                      : 'Vision will analyze details & propose action'}
+                      : selectedImage.source === 'camera'
+                        ? 'Not saved to gallery · Vision will read & propose action'
+                        : 'Vision will analyze details & propose action'}
                   </span>
                 </div>
+                {selectedImage.source === 'camera' && (
+                  <button
+                    type="button"
+                    onClick={() => setShowReceiptCamera(true)}
+                    className="rounded-lg px-2 py-1 text-[11px] font-medium text-indigo-700 dark:text-indigo-300 hover:bg-white/80 dark:hover:bg-gray-800 transition-colors cursor-pointer"
+                    title="Retake photo"
+                  >
+                    Retake
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setSelectedImage(null)}
-                  className="ml-1 rounded-full p-1 text-gray-400 hover:bg-white hover:text-gray-700 dark:hover:bg-gray-800 dark:hover:text-gray-200 transition-colors"
+                  className="ml-0.5 rounded-full p-1 text-gray-400 hover:bg-white hover:text-gray-700 dark:hover:bg-gray-800 dark:hover:text-gray-200 transition-colors"
                   title="Remove image"
                 >
                   <X className="w-3.5 h-3.5" />
@@ -4252,16 +4309,29 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
                 />
                 <button
                   type="button"
-                  onClick={() => fileInputRef.current?.click()}
+                  data-testid="ai-chat-open-camera-btn"
+                  onClick={() => setShowReceiptCamera(true)}
                   disabled={isLoading || isProcessingImage}
-                  title="Upload or scan receipt image (JPG, PNG, WebP)"
-                  className="p-2 rounded-full transition-colors text-gray-400 dark:text-gray-500 hover:text-indigo-500 dark:hover:text-indigo-400 hover:bg-gray-100 dark:hover:bg-gray-800 disabled:opacity-50"
+                  title="Snap bill/receipt with in-app camera (not saved to gallery)"
+                  aria-label="Take receipt photo with in-app camera"
+                  className="p-2 rounded-full transition-colors text-gray-400 dark:text-gray-500 hover:text-indigo-500 dark:hover:text-indigo-400 hover:bg-gray-100 dark:hover:bg-gray-800 disabled:opacity-50 cursor-pointer"
                 >
                   {isProcessingImage ? (
                     <Loader2 className="w-4 h-4 animate-spin text-indigo-500" />
                   ) : (
                     <Camera className="w-4 h-4" />
                   )}
+                </button>
+                <button
+                  type="button"
+                  data-testid="ai-chat-upload-gallery-btn"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={isLoading || isProcessingImage}
+                  title="Upload existing receipt or screenshot from gallery/files"
+                  aria-label="Upload image from gallery or files"
+                  className="p-2 rounded-full transition-colors text-gray-400 dark:text-gray-500 hover:text-indigo-500 dark:hover:text-indigo-400 hover:bg-gray-100 dark:hover:bg-gray-800 disabled:opacity-50 cursor-pointer"
+                >
+                  <ImagePlus className="w-4 h-4" />
                 </button>
 
                 {voiceSupported && (
@@ -4526,6 +4596,12 @@ export function AIChat({ onDataChange, setActiveTab, evidenceContext }: AIChatPr
           </div>
         </div>
       )}
+      <ReceiptCameraModal
+        open={showReceiptCamera}
+        onClose={() => setShowReceiptCamera(false)}
+        onCapture={handleCameraCapture}
+        onPickFromGallery={() => fileInputRef.current?.click()}
+      />
     </>
   );
 }
